@@ -99,8 +99,16 @@ export async function verifyFrozenNpmInputs(packageRoot, baseCommit = BRIDGE_BAS
     ? ['ls-tree', '-r', '-z', baseCommit, '--', ...FROZEN_NPM_PATHSPECS]
     : ['ls-tree', '-r', '-z', baseCommit];
   const tree = (await sourceGit(packageRoot, lsArgs)).toString('utf8')
-    .split('\0').filter(Boolean).map((line) => line.slice(line.indexOf('\t') + 1));
+    .split('\0').filter(Boolean).map((line) => line.slice(line.indexOf('\t') + 1)).sort();
   assert(tree.length > 0, 'frozen npm baseline unavailable');
+  if (hasWorkspaceLayout) {
+    const tracked = (await sourceGit(packageRoot, ['ls-files', '-z', '--', ...FROZEN_NPM_PATHSPECS])).toString('utf8')
+      .split('\0').filter(Boolean).sort();
+    const untracked = (await sourceGit(packageRoot, ['ls-files', '-z', '--others', '--exclude-standard', '--', ...FROZEN_NPM_PATHSPECS])).toString('utf8')
+      .split('\0').filter(Boolean).sort();
+    matches(tracked, tree, 'frozen npm/source roster differs');
+    assert(untracked.length === 0, 'frozen npm/source unexpected untracked file: ' + untracked[0]);
+  }
   const hashes = [];
   for (const path of tree) {
     const expected = await sourceGit(packageRoot, ['cat-file', 'blob', baseCommit + ':' + path]);

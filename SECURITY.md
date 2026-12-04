@@ -16,11 +16,25 @@ keeps an `aigora.env` (including a key) that you configured yourself. A URL with
 ## Opt-in local burner wallet (`@aigora/mcp wallet`)
 
 When you explicitly opt in via `npx @aigora/mcp wallet init` from an interactive local terminal, `@aigora/mcp` creates
-a dedicated petty-cash burner EOA (`<= 5 USDC` total cap, `<= 1 USDC/24h`, `<= 0.10 USDC/call`, `0 CELO` gas) stored in
-your OS keystore (`macOS Keychain`, Linux `secret-tool`, Windows DPAPI, or an explicit `0600` AES-256-GCM + `scrypt`
-passphrase keystore). Private keys are held only inside the isolated `pay-signer` child process (scrubbed environment,
-AD-15 runtime isolation refusing debugger/preload/config-file flags, no network access) and never leave the local machine
-or reach the remote MCP server. Remote tool names attempting to shadow `wallet_status`, `buy_service`, or `get_purchase`
-are hard-rejected. Optional `AIGORA_RECEIPT_FEEDBACK_URL` attestations use DNS-pinned public HTTPS only (refusing private
-IPs, non-443 ports, redirects, and proxy env vars). Please include exact OS, Node version, and repro steps when reporting
-any keystore, signer-isolation, spend-cap, or bridge vulnerability via GitHub private vulnerability reporting.
+a dedicated petty-cash burner EOA (`<= 5 USDC` total window cap, `<= 1 USDC/24h` rolling daily cap, `<= 0.10 USDC/call`
+automatic-payment threshold — higher single calls within the daily/total caps require explicit human browser approval;
+`wallet caps --renew` starts a new window; `0 CELO` gas) stored in your OS keystore (`macOS Keychain`, Linux
+`secret-tool`, Windows DPAPI, or an explicit `0600` AES-256-GCM + `scrypt` passphrase keystore).
+
+**Process & trust boundaries:**
+- During setup (`wallet init`), the interactive CLI generates the key, writes it to the keystore, and verifies key derivation.
+- At runtime (`run`), private key bytes live only inside the isolated `pay-signer` child process (scrubbed env allowlist,
+  AD-15 runtime isolation refusing debugger/preload/config-file flags; the signer code makes no network calls, though no
+  OS-level network sandbox is applied). When using `--keystore file`, the parent server collects the passphrase over a
+  one-shot `127.0.0.1` loopback page and forwards it to the signer over stdio.
+- Keys never leave the local machine and never reach the remote MCP server. Remote tool names attempting to shadow
+  `wallet_status`, `buy_service`, or `get_purchase` are hard-rejected in wallet mode.
+- Local browser approval and passphrase URLs (`http://127.0.0.1:<port>/#<capability>`) assume a single-user desktop
+  environment because the URL is passed to the OS browser launcher in argv; on shared multi-user Linux hosts, use
+  `--keystore file` so every approval also requires your passphrase.
+- Document/descriptor fetches and optional `AIGORA_RECEIPT_FEEDBACK_URL` attestations use DNS-pinned public HTTPS only
+  (refusing private IPs, non-443 ports, redirects, and proxy env vars); x402 seller calls use HTTPS with TLS hostname
+  verification and `redirect: 'error'`.
+
+Please include exact OS, Node version, and repro steps when reporting any keystore, signer-isolation, spend-cap,
+plugin-distribution, or bridge vulnerability via GitHub private vulnerability reporting.

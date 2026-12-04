@@ -1,6 +1,8 @@
 {
   "schema_version": 1,
-  "status": "local-release-candidate",
+  "status": "published",
+  "published_at": "2026-12-04T02:49:21Z",
+  "publish_method": "owner-2fa-no-provenance",
   "package": "@aigora/mcp@0.2.1",
   "filename": "aigora-mcp-0.2.1.tgz",
   "sha256": "d49049a2790af87e4a29bc2ef3ef854a556c6c827f7d8debc429cb5689cf9f4b",
