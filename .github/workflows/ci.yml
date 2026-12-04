@@ -29,4 +29,8 @@ jobs:
       - run: npm test
       # The tarball packed here, as release.yml packs it, must equal the committed release evidence.
       - run: npm run verify:release
+      - name: Verify no committed dist/ artifacts or drift
+        run: |
+          test -z "$(git ls-files -- packages/mcp/dist)"
+          git diff --exit-code -- packages/mcp/dist
       - run: npm run test:plugin
