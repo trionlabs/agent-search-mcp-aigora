@@ -51,9 +51,9 @@ jobs:
         run: |
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
           test "v$(node -p "require('./packages/mcp/package.json').version")" = "$GITHUB_REF_NAME"
-      - run: npm --prefix packages/sdk ci
-      - run: npm --prefix packages/pay ci
-      - run: npm --prefix packages/mcp ci
+      - run: npm --prefix packages/sdk ci --ignore-scripts
+      - run: npm --prefix packages/pay ci --ignore-scripts
+      - run: npm --prefix packages/mcp ci --ignore-scripts
       - run: npm run typecheck
       - run: npm test
       - run: npm run verify:release
@@ -142,7 +142,12 @@ jobs:
           V="${GITHUB_REF_NAME#v}"
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
           got="$(npm view "@aigora/mcp@$V" dist.integrity)"
-          want="$(node -p "require('./packages/mcp/release/$V.json').integrity")"
+          want="$(node -p 'require(process.argv[1]).integrity' "./packages/mcp/release/$V.json")"
           [[ "$want" =~ ^sha512-[A-Za-z0-9+/]+=*$ ]] || { echo "invalid evidence integrity"; exit 1; }
           [[ "$got" =~ ^sha512-[A-Za-z0-9+/]+=*$ ]] || { echo "invalid registry integrity"; exit 1; }
           test "$got" = "$want"
+          method="$(node -p 'require(process.argv[1]).publish_method || ""' "./packages/mcp/release/$V.json")"
+          case "$V:$method" in
+            0.1.0:*|0.1.2:*|0.2.1:*|*:owner-2fa-no-provenance) ;;
+            *) npm view "@aigora/mcp@$V" dist.attestations.provenance.predicateType | grep -q 'slsa.dev/provenance' ;;
+          esac

@@ -19,9 +19,9 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.21.0
-      - run: npm --prefix packages/sdk ci
-      - run: npm --prefix packages/pay ci
-      - run: npm --prefix packages/mcp ci
+      - run: npm --prefix packages/sdk ci --ignore-scripts
+      - run: npm --prefix packages/pay ci --ignore-scripts
+      - run: npm --prefix packages/mcp ci --ignore-scripts
       - run: npm run typecheck
       - run: npm test
       # The tarball packed here, as release.yml packs it, must equal the committed release evidence.

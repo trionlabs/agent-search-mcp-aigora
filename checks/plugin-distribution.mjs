@@ -361,6 +361,27 @@ test('workspace_layout_frozen_npm_inputs_and_roster', async (t) => {
   // Any mutation to a frozen npm package file fails closed.
   await writeFile(join(root, 'packages/mcp/README.md'), 'unreviewed mcp README\n');
   await assert.rejects(verifyFrozenNpmInputs(root, base), /frozen|npm/i);
+  await writeFile(join(root, 'packages/mcp/README.md'), await readFile(join(ROOT, 'packages/mcp/README.md')));
+
+  // Any added file (tracked or untracked) inside the frozen npm scope also fails closed.
+  await writeFile(join(root, 'packages/mcp/injected.js'), '// unexpected\n');
+  await assert.rejects(verifyFrozenNpmInputs(root, base), /frozen|npm|untracked|roster/i);
+  git(root, ['add', '--', 'packages/mcp/injected.js']);
+  await assert.rejects(verifyFrozenNpmInputs(root, base), /frozen|npm|roster/i);
+});
+
+test('live_plugin_payload_matches_recorded_hashes', async () => {
+  const { readRegularTree } = await generator();
+  const liveFiles = await readRegularTree(join(ROOT, 'plugins/aigora'));
+  const manifest = JSON.parse(liveFiles.get('skills-source.json').toString('utf8'));
+  assert.equal(manifest.repository, 'https://github.com/trionlabs/aigora-skills');
+  assert.match(manifest.commit, /^[a-f0-9]{40}$/);
+  assert.deepEqual(manifest.files.map((file) => file.path), PATHS);
+  const expectedRoster = [...PATHS, '.claude-plugin/plugin.json', '.mcp.json', 'mcp.json', 'plugin.json', 'skills-source.json'].sort();
+  assert.deepEqual([...liveFiles.keys()].sort(), expectedRoster);
+  for (const { path, sha256: want } of manifest.files) {
+    assert.equal(hash(liveFiles.get(path)), want, 'live plugin skill hash mismatch: ' + path);
+  }
 });
 
 test('malformed_manifest_errors_do_not_echo_content', async (t) => {
