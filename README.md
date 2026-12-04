@@ -100,7 +100,7 @@ openclaw mcp add aigora --command npx --arg @aigora/mcp@latest --arg run
 
 ## Development & reproducible release verification
 
-`@aigora/mcp@0.3.0` publishes through `.github/workflows/release.yml` using npm OIDC trusted publishing with SLSA `--provenance` attestation (gated by the `npm-publish` environment approval); earlier releases (`0.1.0`, `0.1.2`, `0.2.1`) were published from the maintainer's machine with npm 2FA without provenance. Reproducing the exact `0.3.0` tarball integrity requires installing all three workspace lockfiles under Node `24.21.0`:
+`@aigora/mcp@0.3.0` (like `0.1.0`, `0.1.2`, and `0.2.1`) was published from the maintainer's machine with npm 2FA (without SLSA provenance attestation); future versions (`0.3.1+`) target `.github/workflows/release.yml` npm OIDC trusted publishing with SLSA `--provenance` (gated by the `npm-publish` environment approval). Reproducing the exact `0.3.0` tarball integrity requires installing all three workspace lockfiles under Node `24.21.0`:
 
 ```bash
 npm --prefix packages/sdk ci --ignore-scripts
