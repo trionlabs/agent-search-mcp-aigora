@@ -1,0 +1,24 @@
+[
+  {
+    "serviceKey": "extract-v2",
+    "operationId": "extract",
+    "serviceVersion": "2",
+    "path": "/extract",
+    "inputSchemaHash": "8873a29546a1a0fb26f4c15b2bb3ea0032837ceecdb0f2100d74514ad33502c9",
+    "outputSchemaHash": "803a06daa69d5682c22d644812394c4141fd91723290addd46c3cec97d3a1b92",
+    "maxTimeoutSeconds": 120,
+    "deliveryPolicy": "canonical_receipt",
+    "recoveryProfile": "aigora-private-get-v1",
+    "providers": [
+      {
+        "chainId": 42220,
+        "identityRegistry": "0x8004a169fb4a3325136eb29fa0ceb6d2e539a432",
+        "registryAgentId": "9993",
+        "origin": "https://agents.aigora.org",
+        "payTo": "0x9478b729d8fe37575fe79fde6259e0179a839d15",
+        "amountAtomic": "10000",
+        "selfAgentId": "197"
+      }
+    ]
+  }
+]

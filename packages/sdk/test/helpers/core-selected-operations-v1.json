@@ -1,0 +1,2311 @@
+{
+  "scope": "Pure current-source declarations in a synthetic public environment; no enabled/live service, authoritative registration or provider/payment evidence.",
+  "fixtures": [
+    {
+      "operationId": "extract",
+      "serviceVersion": "1",
+      "path": "/extract",
+      "metadataEndpoint": {
+        "transport": "rest",
+        "url": "https://synthetic-seller.invalid/extract",
+        "version": "1"
+      },
+      "card": {
+        "operation_id": "extract",
+        "service_version": "1",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string",
+              "format": "uri",
+              "maxLength": 2048,
+              "description": "Absolute public http(s) URL"
+            },
+            "request_id": {
+              "type": "string",
+              "description": "Optional idempotency key; also accepted as X-IDEMPOTENCY-KEY"
+            }
+          },
+          "required": [
+            "url"
+          ],
+          "additionalProperties": false
+        },
+        "output_schema": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string"
+            },
+            "final_url": {
+              "type": "string"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 4096
+            },
+            "markdown": {
+              "type": "string",
+              "maxLength": 200000
+            },
+            "truncated": {
+              "type": "boolean"
+            },
+            "status_code": {
+              "type": "integer"
+            },
+            "engine": {
+              "type": "string"
+            },
+            "fetched_at": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          "required": [
+            "url",
+            "final_url",
+            "title",
+            "markdown",
+            "truncated",
+            "status_code",
+            "engine",
+            "fetched_at"
+          ]
+        },
+        "seller_declaration": {
+          "descriptor_version": 1,
+          "origin": "https://synthetic-seller.invalid",
+          "registration": {
+            "chain_id": 11142220,
+            "identity_registry": "0x8004A818BFB912233c491871b3d84c89A494BD9e",
+            "agent_id": "42"
+          },
+          "payment": {
+            "protocol": "x402",
+            "version": 2,
+            "scheme": "exact",
+            "network": "eip155:11142220",
+            "asset": "0x01C5C0122039549AD1493B8220cABEdD739BC44E",
+            "decimals": 6,
+            "amount_atomic": "10000",
+            "pay_to": "0x1111111111111111111111111111111111111111"
+          },
+          "observed_at": 1700000000,
+          "price_provenance": {
+            "source": "deployment-baseline",
+            "revision": "0",
+            "updated_at": null
+          }
+        },
+        "method": "POST",
+        "url": "https://synthetic-seller.invalid/extract",
+        "price_usd": "0.01",
+        "summary": "Public web page to clean markdown",
+        "description": "Converts one public http(s) page's static HTML or text to markdown. JavaScript rendering and authenticated pages are outside scope. Fetch errors, empty content and detected script-only shells return unpaid problems. Nonempty HTTP-200 responses are converted as returned, so undetected sign-in or bot-challenge pages can appear in the result.",
+        "input_example": {
+          "url": "https://docs.celo.org/"
+        },
+        "output_example": {
+          "url": "https://docs.celo.org/",
+          "final_url": "https://docs.celo.org/",
+          "title": "Celo Documentation",
+          "markdown": "# Celo Documentation\n\n...",
+          "truncated": false,
+          "status_code": 200,
+          "engine": "fetch",
+          "fetched_at": "2026-09-29T12:00:00.000Z"
+        }
+      }
+    },
+    {
+      "operationId": "celo",
+      "serviceVersion": "1",
+      "path": "/celo/explain",
+      "metadataEndpoint": {
+        "transport": "rest",
+        "url": "https://synthetic-seller.invalid/celo/explain",
+        "version": "1"
+      },
+      "card": {
+        "operation_id": "celo",
+        "service_version": "1",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "tx_hash": {
+              "type": "string",
+              "pattern": "^0x[0-9a-fA-F]{64}$",
+              "maxLength": 66
+            },
+            "request_id": {
+              "type": "string",
+              "maxLength": 128,
+              "description": "Optional idempotency key; also accepted as X-IDEMPOTENCY-KEY"
+            }
+          },
+          "required": [
+            "tx_hash"
+          ],
+          "additionalProperties": false
+        },
+        "output_schema": {
+          "type": "object",
+          "properties": {
+            "network": {
+              "enum": [
+                "eip155:42220",
+                "eip155:11142220"
+              ]
+            },
+            "tx_hash": {
+              "type": "string",
+              "maxLength": 66,
+              "pattern": "^0x[0-9a-f]{64}$"
+            },
+            "status": {
+              "enum": [
+                "success",
+                "reverted"
+              ]
+            },
+            "from": {
+              "type": "string",
+              "maxLength": 42,
+              "pattern": "^0x[0-9a-f]{40}$"
+            },
+            "to": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 42,
+                  "pattern": "^0x[0-9a-f]{40}$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "value_atomic": {
+              "type": "string",
+              "maxLength": 156,
+              "pattern": "^(0|[1-9][0-9]{0,155})$"
+            },
+            "block": {
+              "type": "object",
+              "properties": {
+                "number": {
+                  "type": "string",
+                  "maxLength": 156,
+                  "pattern": "^(0|[1-9][0-9]{0,155})$"
+                },
+                "hash": {
+                  "type": "string",
+                  "maxLength": 66,
+                  "pattern": "^0x[0-9a-f]{64}$"
+                },
+                "timestamp": {
+                  "type": "string",
+                  "format": "date-time",
+                  "maxLength": 30
+                }
+              },
+              "required": [
+                "number",
+                "hash",
+                "timestamp"
+              ],
+              "additionalProperties": false
+            },
+            "finality": {
+              "type": "object",
+              "properties": {
+                "level": {
+                  "enum": [
+                    "included",
+                    "finalized",
+                    "unknown"
+                  ]
+                },
+                "confirmations": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 156,
+                      "pattern": "^(0|[1-9][0-9]{0,155})$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "finalized_block": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "number": {
+                          "type": "string",
+                          "maxLength": 156,
+                          "pattern": "^(0|[1-9][0-9]{0,155})$"
+                        },
+                        "hash": {
+                          "type": "string",
+                          "maxLength": 66,
+                          "pattern": "^0x[0-9a-f]{64}$"
+                        }
+                      },
+                      "required": [
+                        "number",
+                        "hash"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "level",
+                "confirmations",
+                "finalized_block"
+              ],
+              "additionalProperties": false
+            },
+            "decoded_call": {
+              "type": "object",
+              "properties": {
+                "selector": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 10,
+                      "pattern": "^0x[0-9a-f]{8}$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "signature": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 512
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "verification": {
+                  "enum": [
+                    "standard_abi",
+                    "explorer_reported",
+                    "unresolved",
+                    "none"
+                  ]
+                },
+                "parameters": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "maxLength": 128
+                      },
+                      "type": {
+                        "type": "string",
+                        "maxLength": 128
+                      },
+                      "value": {
+                        "type": "string",
+                        "maxLength": 2048
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "type",
+                      "value"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "minItems": 0,
+                  "maxItems": 16
+                }
+              },
+              "required": [
+                "selector",
+                "signature",
+                "verification",
+                "parameters"
+              ],
+              "additionalProperties": false
+            },
+            "token_transfers": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "log_index": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "standard": {
+                    "enum": [
+                      "erc20",
+                      "erc721",
+                      "erc1155"
+                    ]
+                  },
+                  "token_address": {
+                    "type": "string",
+                    "maxLength": 42,
+                    "pattern": "^0x[0-9a-f]{40}$"
+                  },
+                  "from": {
+                    "type": "string",
+                    "maxLength": 42,
+                    "pattern": "^0x[0-9a-f]{40}$"
+                  },
+                  "to": {
+                    "type": "string",
+                    "maxLength": 42,
+                    "pattern": "^0x[0-9a-f]{40}$"
+                  },
+                  "amount_atomic": {
+                    "type": "string",
+                    "maxLength": 156,
+                    "pattern": "^(0|[1-9][0-9]{0,155})$"
+                  },
+                  "token_id": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 156,
+                        "pattern": "^(0|[1-9][0-9]{0,155})$"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "log_index",
+                  "standard",
+                  "token_address",
+                  "from",
+                  "to",
+                  "amount_atomic",
+                  "token_id"
+                ],
+                "additionalProperties": false
+              },
+              "minItems": 0,
+              "maxItems": 100
+            },
+            "transfer_coverage": {
+              "type": "object",
+              "properties": {
+                "complete": {
+                  "enum": [
+                    true
+                  ]
+                },
+                "scope": {
+                  "enum": [
+                    "supported_standard_event_shapes"
+                  ]
+                },
+                "supported_standards": {
+                  "type": "array",
+                  "items": {
+                    "enum": [
+                      "erc20",
+                      "erc721",
+                      "erc1155"
+                    ]
+                  },
+                  "minItems": 3,
+                  "maxItems": 3
+                },
+                "logs_inspected": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 512
+                },
+                "max_logs": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 512
+                },
+                "max_transfers": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 100
+                },
+                "internal_native_transfers": {
+                  "enum": [
+                    "not_inspected"
+                  ]
+                }
+              },
+              "required": [
+                "complete",
+                "scope",
+                "supported_standards",
+                "logs_inspected",
+                "max_logs",
+                "max_transfers",
+                "internal_native_transfers"
+              ],
+              "additionalProperties": false
+            },
+            "fee": {
+              "type": "object",
+              "properties": {
+                "gas_used": {
+                  "type": "string",
+                  "maxLength": 156,
+                  "pattern": "^(0|[1-9][0-9]{0,155})$"
+                },
+                "effective_gas_price_atomic": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 156,
+                      "pattern": "^(0|[1-9][0-9]{0,155})$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "execution_fee_atomic": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 156,
+                      "pattern": "^(0|[1-9][0-9]{0,155})$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "l1_fee_atomic": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 156,
+                      "pattern": "^(0|[1-9][0-9]{0,155})$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "operator_fee_atomic": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 156,
+                      "pattern": "^(0|[1-9][0-9]{0,155})$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "total_fee_atomic": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 156,
+                      "pattern": "^(0|[1-9][0-9]{0,155})$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "l1_fee_currency": {
+                  "enum": [
+                    "native",
+                    "unknown"
+                  ]
+                },
+                "operator_fee_currency": {
+                  "enum": [
+                    "native",
+                    "unknown"
+                  ]
+                },
+                "currency": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "enum": [
+                        "native",
+                        "fee_currency",
+                        "unknown"
+                      ]
+                    },
+                    "address": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "maxLength": 42,
+                          "pattern": "^0x[0-9a-f]{40}$"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "decimals": {
+                      "anyOf": [
+                        {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 255
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "symbol": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "maxLength": 32
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "address",
+                    "decimals",
+                    "symbol"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "required": [
+                "gas_used",
+                "effective_gas_price_atomic",
+                "execution_fee_atomic",
+                "l1_fee_atomic",
+                "operator_fee_atomic",
+                "total_fee_atomic",
+                "l1_fee_currency",
+                "operator_fee_currency",
+                "currency"
+              ],
+              "additionalProperties": false
+            },
+            "failure": {
+              "type": "object",
+              "properties": {
+                "reason": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 2048
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "source": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "blockscout"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "reason",
+                "source"
+              ],
+              "additionalProperties": false
+            },
+            "sources": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "provider": {
+                    "enum": [
+                      "blockscout",
+                      "rpc"
+                    ]
+                  },
+                  "reference": {
+                    "type": "string",
+                    "maxLength": 512,
+                    "pattern": "\\S",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "provider",
+                  "reference"
+                ],
+                "additionalProperties": false
+              },
+              "minItems": 1,
+              "maxItems": 12
+            },
+            "warnings": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 512
+              },
+              "minItems": 0,
+              "maxItems": 32
+            },
+            "explanation": {
+              "type": "string",
+              "maxLength": 4096,
+              "pattern": "\\S",
+              "minLength": 1
+            },
+            "observed_at": {
+              "type": "string",
+              "format": "date-time",
+              "maxLength": 30
+            }
+          },
+          "required": [
+            "network",
+            "tx_hash",
+            "status",
+            "from",
+            "to",
+            "value_atomic",
+            "block",
+            "finality",
+            "decoded_call",
+            "token_transfers",
+            "transfer_coverage",
+            "fee",
+            "failure",
+            "sources",
+            "warnings",
+            "explanation",
+            "observed_at"
+          ],
+          "additionalProperties": false
+        },
+        "seller_declaration": {
+          "descriptor_version": 1,
+          "origin": "https://synthetic-seller.invalid",
+          "registration": {
+            "chain_id": 11142220,
+            "identity_registry": "0x8004A818BFB912233c491871b3d84c89A494BD9e",
+            "agent_id": "46"
+          },
+          "payment": {
+            "protocol": "x402",
+            "version": 2,
+            "scheme": "exact",
+            "network": "eip155:11142220",
+            "asset": "0x01C5C0122039549AD1493B8220cABEdD739BC44E",
+            "decimals": 6,
+            "amount_atomic": "10000",
+            "pay_to": "0x1111111111111111111111111111111111111111"
+          },
+          "observed_at": 1700000000,
+          "price_provenance": {
+            "source": "deployment-baseline",
+            "revision": "0",
+            "updated_at": null
+          }
+        },
+        "method": "POST",
+        "url": "https://synthetic-seller.invalid/celo/explain",
+        "price_usd": "0.01",
+        "summary": "Celo transaction facts with sources and explicit uncertainty",
+        "description": "Explains one mined transaction on the configured Celo network using bounded Blockscout metadata and canonical RPC evidence. Returns execution status, decoded or unresolved call, standard-shaped transfer events, fee components and observed finality. Pending, missing, conflicting or oversized evidence returns an unpaid problem. No model inference, internal trace, intent, fulfillment or net balance guarantee.",
+        "input_example": {
+          "tx_hash": "0xabababababababababababababababababababababababababababababababab"
+        },
+        "output_example": {
+          "network": "eip155:42220",
+          "tx_hash": "0xabababababababababababababababababababababababababababababababab",
+          "status": "success",
+          "from": "0x1111111111111111111111111111111111111111",
+          "to": "0x2222222222222222222222222222222222222222",
+          "value_atomic": "0",
+          "block": {
+            "number": "50000000",
+            "hash": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+            "timestamp": "2026-10-01T12:00:00.000Z"
+          },
+          "finality": {
+            "level": "unknown",
+            "confirmations": null,
+            "finalized_block": null
+          },
+          "decoded_call": {
+            "selector": "0x12345678",
+            "signature": null,
+            "verification": "unresolved",
+            "parameters": []
+          },
+          "token_transfers": [],
+          "transfer_coverage": {
+            "complete": true,
+            "scope": "supported_standard_event_shapes",
+            "supported_standards": [
+              "erc20",
+              "erc721",
+              "erc1155"
+            ],
+            "logs_inspected": 0,
+            "max_logs": 512,
+            "max_transfers": 100,
+            "internal_native_transfers": "not_inspected"
+          },
+          "fee": {
+            "gas_used": "21000",
+            "effective_gas_price_atomic": "1000000000",
+            "execution_fee_atomic": "21000000000000",
+            "l1_fee_atomic": null,
+            "operator_fee_atomic": null,
+            "l1_fee_currency": "unknown",
+            "operator_fee_currency": "unknown",
+            "total_fee_atomic": null,
+            "currency": {
+              "kind": "native",
+              "address": null,
+              "decimals": 18,
+              "symbol": "CELO"
+            }
+          },
+          "failure": {
+            "reason": null,
+            "source": null
+          },
+          "sources": [
+            {
+              "provider": "rpc",
+              "reference": "eip155:42220 eth_getTransactionReceipt"
+            }
+          ],
+          "warnings": [
+            "Example only. Finality and total fees are unresolved; emitted logs do not establish net balance changes."
+          ],
+          "explanation": "The observed transaction succeeded. Its method is unresolved. No supported transfer events were found; internal native transfers were not inspected.",
+          "observed_at": "2026-10-01T12:00:05.000Z"
+        }
+      }
+    },
+    {
+      "operationId": "extract_json",
+      "serviceVersion": "1",
+      "path": "/extract/json",
+      "metadataEndpoint": {
+        "transport": "rest",
+        "url": "https://synthetic-seller.invalid/extract/json",
+        "version": "1"
+      },
+      "card": {
+        "operation_id": "extract_json",
+        "service_version": "1",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string",
+              "format": "uri",
+              "maxLength": 2048,
+              "description": "Public HTTPS URL on port 443"
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 16384,
+              "description": "Literal nonblank source text, at most 16 KiB in UTF-8; whitespace is preserved"
+            },
+            "schema": {
+              "type": "object",
+              "description": "Bounded JSON Schema subset: object, array, scalar, nullable type pair, enum and size bounds; depth 5, 50 total properties, 100 schema nodes, 16 KiB. Objects are closed. Unsupported keywords are rejected."
+            },
+            "request_id": {
+              "type": "string",
+              "maxLength": 128,
+              "description": "Optional idempotency key; also accepted as X-IDEMPOTENCY-KEY"
+            }
+          },
+          "required": [
+            "schema"
+          ],
+          "oneOf": [
+            {
+              "required": [
+                "url"
+              ],
+              "not": {
+                "required": [
+                  "text"
+                ]
+              }
+            },
+            {
+              "required": [
+                "text"
+              ],
+              "not": {
+                "required": [
+                  "url"
+                ]
+              }
+            }
+          ],
+          "additionalProperties": false
+        },
+        "output_schema": {
+          "type": "object",
+          "properties": {
+            "result": {
+              "description": "Matches the request schema; the complete envelope must fit within 128 KiB"
+            },
+            "evidence": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "pointer": {
+                    "maxLength": 512,
+                    "minLength": 0,
+                    "type": "string"
+                  },
+                  "quote": {
+                    "maxLength": 512,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "source_id": {
+                    "enum": [
+                      "source"
+                    ],
+                    "maxLength": 8192,
+                    "minLength": 0,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "pointer",
+                  "quote",
+                  "source_id"
+                ],
+                "type": "object"
+              },
+              "maxItems": 100,
+              "minItems": 0,
+              "type": "array"
+            },
+            "provider": {
+              "enum": [
+                "cloudflare",
+                "firecrawl"
+              ],
+              "maxLength": 8192,
+              "minLength": 0,
+              "type": "string"
+            },
+            "sources": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "authority": {
+                    "enum": [
+                      "local_fetch",
+                      "provider_reported",
+                      "supplied_text"
+                    ],
+                    "maxLength": 8192,
+                    "minLength": 0,
+                    "type": "string"
+                  },
+                  "id": {
+                    "enum": [
+                      "source"
+                    ],
+                    "maxLength": 8192,
+                    "minLength": 0,
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": [
+                      "text",
+                      "url"
+                    ],
+                    "maxLength": 8192,
+                    "minLength": 0,
+                    "type": "string"
+                  },
+                  "observed_at": {
+                    "maxLength": 24,
+                    "minLength": 24,
+                    "type": "string"
+                  },
+                  "observed_url": {
+                    "maxLength": 2048,
+                    "minLength": 0,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "requested_url": {
+                    "maxLength": 2048,
+                    "minLength": 0,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "sha256": {
+                    "maxLength": 64,
+                    "minLength": 64,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "authority",
+                  "id",
+                  "kind",
+                  "observed_at",
+                  "observed_url",
+                  "requested_url",
+                  "sha256"
+                ],
+                "type": "object"
+              },
+              "maxItems": 1,
+              "minItems": 1,
+              "type": "array"
+            },
+            "usage": {
+              "additionalProperties": false,
+              "properties": {
+                "billing_complete": {
+                  "enum": [
+                    false
+                  ],
+                  "type": "boolean"
+                },
+                "browser_ms": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "credits": {
+                  "type": "null"
+                },
+                "inference_requests": {
+                  "enum": [
+                    1
+                  ],
+                  "maximum": 9007199254740991,
+                  "minimum": -9007199254740991,
+                  "type": "integer"
+                },
+                "model_tokens": {
+                  "type": "null"
+                }
+              },
+              "required": [
+                "billing_complete",
+                "browser_ms",
+                "credits",
+                "inference_requests",
+                "model_tokens"
+              ],
+              "type": "object"
+            },
+            "warnings": {
+              "items": {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 32,
+              "minItems": 1,
+              "type": "array"
+            }
+          },
+          "required": [
+            "result",
+            "evidence",
+            "provider",
+            "sources",
+            "usage",
+            "warnings"
+          ],
+          "additionalProperties": false
+        },
+        "seller_declaration": {
+          "descriptor_version": 1,
+          "origin": "https://synthetic-seller.invalid",
+          "registration": {
+            "chain_id": 11142220,
+            "identity_registry": "0x8004A818BFB912233c491871b3d84c89A494BD9e",
+            "agent_id": "42"
+          },
+          "payment": {
+            "protocol": "x402",
+            "version": 2,
+            "scheme": "exact",
+            "network": "eip155:11142220",
+            "asset": "0x01C5C0122039549AD1493B8220cABEdD739BC44E",
+            "decimals": 6,
+            "amount_atomic": "50000",
+            "pay_to": "0x1111111111111111111111111111111111111111"
+          },
+          "observed_at": 1700000000,
+          "price_provenance": {
+            "source": "deployment-baseline",
+            "revision": "0",
+            "updated_at": null
+          }
+        },
+        "method": "POST",
+        "url": "https://synthetic-seller.invalid/extract/json",
+        "price_usd": "0.05",
+        "summary": "Bounded schema extraction from supplied text or one public page",
+        "description": "Extracts JSON matching a bounded customer schema from exactly one supplied text or public HTTPS page. Returns source observations and exact supporting quotes; these checks do not establish semantic accuracy. The complete paid request is limited to 32 KiB; supplied text and read source text to 16 KiB; the complete result to 128 KiB. Provider-reported missing required facts and invalid or oversized output return unpaid errors. Provider usage and final billing remain unverified. No fallback or repair requests are made.",
+        "input_example": {
+          "text": "The product is Aigora.",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "product": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "product"
+            ]
+          }
+        },
+        "output_example": {
+          "result": {
+            "product": "Aigora"
+          },
+          "sources": [
+            {
+              "id": "source",
+              "kind": "text",
+              "requested_url": null,
+              "observed_url": null,
+              "sha256": "7a16b28437b852ef301f8a9f63f899b17ecc0f20b06e2528b2dba017d0969cf1",
+              "observed_at": "2026-10-02T12:00:00.000Z",
+              "authority": "supplied_text"
+            }
+          ],
+          "evidence": [
+            {
+              "pointer": "/product",
+              "source_id": "source",
+              "quote": "Aigora"
+            }
+          ],
+          "warnings": [
+            "Schema validation and exact quote presence do not prove semantic accuracy.",
+            "Provider inference usage and final billing are unverified."
+          ],
+          "provider": "cloudflare",
+          "usage": {
+            "inference_requests": 1,
+            "browser_ms": null,
+            "credits": null,
+            "model_tokens": null,
+            "billing_complete": false
+          }
+        }
+      }
+    },
+    {
+      "operationId": "x_search",
+      "serviceVersion": "1",
+      "path": "/x/search",
+      "metadataEndpoint": {
+        "transport": "rest",
+        "url": "https://synthetic-seller.invalid/x/search",
+        "version": "1"
+      },
+      "card": {
+        "operation_id": "x_search",
+        "service_version": "1",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "pattern": "\\S",
+              "description": "Nonblank literal query; whitespace and case are preserved; well-formed Unicode is required. minLength/maxLength count Unicode code points. The server additionally enforces at most 4096 UTF-8 bytes; spelling is unchanged"
+            },
+            "request_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$",
+              "description": "Optional purchase identity; must match any supplied idempotency header or payment identifier. Payment identifiers require 16–128 characters."
+            }
+          },
+          "required": [
+            "query"
+          ],
+          "additionalProperties": false
+        },
+        "output_schema": {
+          "type": "object",
+          "properties": {
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "pattern": "\\S",
+                    "description": "Unique exact source ID; no numeric conversion; well-formed Unicode is required. minLength/maxLength count Unicode code points. The server additionally enforces at most 256 UTF-8 bytes; spelling is unchanged"
+                  },
+                  "text": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 262144,
+                    "pattern": "\\S",
+                    "description": "Full nonblank source post text; well-formed Unicode is required. minLength/maxLength count Unicode code points. The server additionally enforces at most 262144 UTF-8 bytes; spelling is unchanged"
+                  },
+                  "author_id": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "pattern": "\\S",
+                        "description": "Nonblank source author identifier; well-formed Unicode is required. minLength/maxLength count Unicode code points. The server additionally enforces at most 256 UTF-8 bytes; spelling is unchanged"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "published_at": {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+                    "minLength": 24,
+                    "maxLength": 24,
+                    "description": "Canonical YYYY-MM-DDTHH:mm:ss.sssZ; valid calendar date and ISO round-trip equality required"
+                  },
+                  "source_url": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 8192,
+                    "pattern": "^[Hh][Tt][Tt][Pp][Ss]://",
+                    "description": "Absolute HTTPS source URL parsed with WHATWG URL; original spelling is returned unchanged, including accepted Unicode and internal spaces. No credentials, control characters or surrounding whitespace; never fetched; well-formed Unicode is required. minLength/maxLength count Unicode code points. The server additionally enforces at most 8192 UTF-8 bytes; spelling is unchanged"
+                  },
+                  "missing_fields": {
+                    "type": "array",
+                    "items": {
+                      "const": "author_id"
+                    },
+                    "maxItems": 1,
+                    "uniqueItems": true,
+                    "description": "Exactly [author_id] when author_id is null, otherwise []"
+                  }
+                },
+                "required": [
+                  "id",
+                  "text",
+                  "author_id",
+                  "published_at",
+                  "source_url",
+                  "missing_fields"
+                ],
+                "additionalProperties": false,
+                "allOf": [
+                  {
+                    "if": {
+                      "properties": {
+                        "author_id": {
+                          "type": "null"
+                        }
+                      }
+                    },
+                    "then": {
+                      "properties": {
+                        "missing_fields": {
+                          "const": [
+                            "author_id"
+                          ]
+                        }
+                      }
+                    },
+                    "else": {
+                      "properties": {
+                        "missing_fields": {
+                          "const": []
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "maxItems": 20,
+              "description": "Dense source order with unique exact IDs; zero results completes a job"
+            },
+            "fetched_at": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+              "minLength": 24,
+              "maxLength": 24,
+              "description": "Server-generated canonical timestamp captured after the source promise resolves; not publication time or cache origin"
+            },
+            "cache_age_seconds": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Nonnegative safe integer source cache age, or explicit null when unavailable"
+            },
+            "missing_fields": {
+              "type": "array",
+              "items": {
+                "const": "cache_age_seconds"
+              },
+              "maxItems": 1,
+              "uniqueItems": true,
+              "description": "Exactly [cache_age_seconds] when cache age is null, otherwise []"
+            }
+          },
+          "required": [
+            "items",
+            "fetched_at",
+            "cache_age_seconds",
+            "missing_fields"
+          ],
+          "additionalProperties": false,
+          "description": "Complete serialized JSON envelope is limited to 1 MiB in UTF-8 including JSON escape expansion",
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "cache_age_seconds": {
+                    "type": "null"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "missing_fields": {
+                    "const": [
+                      "cache_age_seconds"
+                    ]
+                  }
+                }
+              },
+              "else": {
+                "properties": {
+                  "missing_fields": {
+                    "const": []
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "seller_declaration": {
+          "descriptor_version": 1,
+          "origin": "https://synthetic-seller.invalid",
+          "registration": {
+            "chain_id": 11142220,
+            "identity_registry": "0x8004A818BFB912233c491871b3d84c89A494BD9e",
+            "agent_id": "43"
+          },
+          "payment": {
+            "protocol": "x402",
+            "version": 2,
+            "scheme": "exact",
+            "network": "eip155:11142220",
+            "asset": "0x01C5C0122039549AD1493B8220cABEdD739BC44E",
+            "decimals": 6,
+            "amount_atomic": "20000",
+            "pay_to": "0x1111111111111111111111111111111111111111"
+          },
+          "observed_at": 1700000000,
+          "price_provenance": {
+            "source": "deployment-baseline",
+            "revision": "0",
+            "updated_at": null
+          }
+        },
+        "method": "POST",
+        "url": "https://synthetic-seller.invalid/x/search",
+        "price_usd": "0.02",
+        "summary": "One raw Social search page with source fields",
+        "description": "Returns one raw source page of up to 20 posts with unchanged IDs, full text, author identifiers or explicit missing markers, canonical publication times and HTTPS source URLs. Source order is preserved. The complete result is limited to 1 MiB of UTF-8 JSON including escapes; malformed, duplicate or oversized pages return unpaid errors. Zero results completes a job. No pagination, follower graph, summary, source-URL fetching, retries or repair requests. Source URLs do not establish authenticity or distribution rights. The capability and source quality, live availability, usage and final billing remain unverified.",
+        "input_example": {
+          "query": "example query"
+        },
+        "output_example": {
+          "items": [
+            {
+              "id": "example-post-1",
+              "text": "Synthetic raw post example.\nSource text is preserved.",
+              "author_id": null,
+              "published_at": "2026-10-07T12:00:00.000Z",
+              "source_url": "https://example.invalid/posts/1",
+              "missing_fields": [
+                "author_id"
+              ]
+            }
+          ],
+          "fetched_at": "2026-10-07T12:00:05.000Z",
+          "cache_age_seconds": null,
+          "missing_fields": [
+            "cache_age_seconds"
+          ]
+        }
+      }
+    },
+    {
+      "operationId": "x_user_posts",
+      "serviceVersion": "1",
+      "path": "/x/user/posts",
+      "metadataEndpoint": {
+        "transport": "rest",
+        "url": "https://synthetic-seller.invalid/x/user/posts",
+        "version": "1"
+      },
+      "card": {
+        "operation_id": "x_user_posts",
+        "service_version": "1",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "username": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "\\S",
+              "description": "Nonblank literal username; whitespace, case and @ are preserved; well-formed Unicode is required. minLength/maxLength count Unicode code points. The server additionally enforces at most 128 UTF-8 bytes; spelling is unchanged"
+            },
+            "request_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$",
+              "description": "Optional purchase identity; must match any supplied idempotency header or payment identifier. Payment identifiers require 16–128 characters."
+            }
+          },
+          "required": [
+            "username"
+          ],
+          "additionalProperties": false
+        },
+        "output_schema": {
+          "type": "object",
+          "properties": {
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "pattern": "\\S",
+                    "description": "Unique exact source ID; no numeric conversion; well-formed Unicode is required. minLength/maxLength count Unicode code points. The server additionally enforces at most 256 UTF-8 bytes; spelling is unchanged"
+                  },
+                  "text": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 262144,
+                    "pattern": "\\S",
+                    "description": "Full nonblank source post text; well-formed Unicode is required. minLength/maxLength count Unicode code points. The server additionally enforces at most 262144 UTF-8 bytes; spelling is unchanged"
+                  },
+                  "author_id": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "pattern": "\\S",
+                        "description": "Nonblank source author identifier; well-formed Unicode is required. minLength/maxLength count Unicode code points. The server additionally enforces at most 256 UTF-8 bytes; spelling is unchanged"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "published_at": {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+                    "minLength": 24,
+                    "maxLength": 24,
+                    "description": "Canonical YYYY-MM-DDTHH:mm:ss.sssZ; valid calendar date and ISO round-trip equality required"
+                  },
+                  "source_url": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 8192,
+                    "pattern": "^[Hh][Tt][Tt][Pp][Ss]://",
+                    "description": "Absolute HTTPS source URL parsed with WHATWG URL; original spelling is returned unchanged, including accepted Unicode and internal spaces. No credentials, control characters or surrounding whitespace; never fetched; well-formed Unicode is required. minLength/maxLength count Unicode code points. The server additionally enforces at most 8192 UTF-8 bytes; spelling is unchanged"
+                  },
+                  "missing_fields": {
+                    "type": "array",
+                    "items": {
+                      "const": "author_id"
+                    },
+                    "maxItems": 1,
+                    "uniqueItems": true,
+                    "description": "Exactly [author_id] when author_id is null, otherwise []"
+                  }
+                },
+                "required": [
+                  "id",
+                  "text",
+                  "author_id",
+                  "published_at",
+                  "source_url",
+                  "missing_fields"
+                ],
+                "additionalProperties": false,
+                "allOf": [
+                  {
+                    "if": {
+                      "properties": {
+                        "author_id": {
+                          "type": "null"
+                        }
+                      }
+                    },
+                    "then": {
+                      "properties": {
+                        "missing_fields": {
+                          "const": [
+                            "author_id"
+                          ]
+                        }
+                      }
+                    },
+                    "else": {
+                      "properties": {
+                        "missing_fields": {
+                          "const": []
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "maxItems": 20,
+              "description": "Dense source order with unique exact IDs; zero results completes a job"
+            },
+            "fetched_at": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+              "minLength": 24,
+              "maxLength": 24,
+              "description": "Server-generated canonical timestamp captured after the source promise resolves; not publication time or cache origin"
+            },
+            "cache_age_seconds": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Nonnegative safe integer source cache age, or explicit null when unavailable"
+            },
+            "missing_fields": {
+              "type": "array",
+              "items": {
+                "const": "cache_age_seconds"
+              },
+              "maxItems": 1,
+              "uniqueItems": true,
+              "description": "Exactly [cache_age_seconds] when cache age is null, otherwise []"
+            }
+          },
+          "required": [
+            "items",
+            "fetched_at",
+            "cache_age_seconds",
+            "missing_fields"
+          ],
+          "additionalProperties": false,
+          "description": "Complete serialized JSON envelope is limited to 1 MiB in UTF-8 including JSON escape expansion",
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "cache_age_seconds": {
+                    "type": "null"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "missing_fields": {
+                    "const": [
+                      "cache_age_seconds"
+                    ]
+                  }
+                }
+              },
+              "else": {
+                "properties": {
+                  "missing_fields": {
+                    "const": []
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "seller_declaration": {
+          "descriptor_version": 1,
+          "origin": "https://synthetic-seller.invalid",
+          "registration": {
+            "chain_id": 11142220,
+            "identity_registry": "0x8004A818BFB912233c491871b3d84c89A494BD9e",
+            "agent_id": "43"
+          },
+          "payment": {
+            "protocol": "x402",
+            "version": 2,
+            "scheme": "exact",
+            "network": "eip155:11142220",
+            "asset": "0x01C5C0122039549AD1493B8220cABEdD739BC44E",
+            "decimals": 6,
+            "amount_atomic": "30000",
+            "pay_to": "0x1111111111111111111111111111111111111111"
+          },
+          "observed_at": 1700000000,
+          "price_provenance": {
+            "source": "deployment-baseline",
+            "revision": "0",
+            "updated_at": null
+          }
+        },
+        "method": "POST",
+        "url": "https://synthetic-seller.invalid/x/user/posts",
+        "price_usd": "0.03",
+        "summary": "One raw Social account-post page with source fields",
+        "description": "Returns one raw source page of up to 20 posts with unchanged IDs, full text, author identifiers or explicit missing markers, canonical publication times and HTTPS source URLs. Source order is preserved. The complete result is limited to 1 MiB of UTF-8 JSON including escapes; malformed, duplicate or oversized pages return unpaid errors. Zero results completes a job. No pagination, follower graph, summary, source-URL fetching, retries or repair requests. Source URLs do not establish authenticity or distribution rights. The capability and source quality, live availability, usage and final billing remain unverified.",
+        "input_example": {
+          "username": "@example"
+        },
+        "output_example": {
+          "items": [
+            {
+              "id": "example-post-1",
+              "text": "Synthetic raw post example.\nSource text is preserved.",
+              "author_id": null,
+              "published_at": "2026-10-07T12:00:00.000Z",
+              "source_url": "https://example.invalid/posts/1",
+              "missing_fields": [
+                "author_id"
+              ]
+            }
+          ],
+          "fetched_at": "2026-10-07T12:00:05.000Z",
+          "cache_age_seconds": null,
+          "missing_fields": [
+            "cache_age_seconds"
+          ]
+        }
+      }
+    },
+    {
+      "operationId": "tube_summary",
+      "serviceVersion": "2",
+      "path": "/tube/summary",
+      "metadataEndpoint": {
+        "transport": "rest",
+        "url": "https://synthetic-seller.invalid/tube/summary",
+        "version": "2"
+      },
+      "card": {
+        "operation_id": "tube_summary",
+        "service_version": "2",
+        "input_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "url",
+            "language"
+          ],
+          "properties": {
+            "url": {
+              "type": "string",
+              "maxLength": 2048
+            },
+            "language": {
+              "type": "string",
+              "enum": [
+                "en",
+                "fr"
+              ]
+            },
+            "request_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$",
+              "description": "Optional idempotency key; must match any X-IDEMPOTENCY-KEY or payment identifier"
+            }
+          }
+        },
+        "output_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "video",
+            "source_language",
+            "language",
+            "summary",
+            "key_points",
+            "evidence",
+            "fetched_at",
+            "source_hash",
+            "provider",
+            "limitations"
+          ],
+          "properties": {
+            "video": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "url",
+                "title",
+                "duration_ms"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{11}$"
+                },
+                "url": {
+                  "type": "string",
+                  "format": "uri"
+                },
+                "title": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2048
+                },
+                "duration_ms": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1800000
+                }
+              }
+            },
+            "source_language": {
+              "type": "null"
+            },
+            "language": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "summary": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 3,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "text",
+                  "evidence_ids"
+                ],
+                "properties": {
+                  "text": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 400,
+                    "description": "At most 400 UTF-8 bytes; validated by the service."
+                  },
+                  "evidence_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 200,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^s[0-9]{4}$"
+                    }
+                  }
+                }
+              }
+            },
+            "key_points": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 5,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "text",
+                  "evidence_ids"
+                ],
+                "properties": {
+                  "text": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 320,
+                    "description": "At most 320 UTF-8 bytes; validated by the service."
+                  },
+                  "evidence_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 200,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^s[0-9]{4}$"
+                    }
+                  }
+                }
+              }
+            },
+            "evidence": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 200,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "id",
+                  "quote",
+                  "start_utf16",
+                  "end_utf16",
+                  "start_ms",
+                  "end_ms",
+                  "url"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^s[0-9]{4}$"
+                  },
+                  "quote": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4096
+                  },
+                  "start_utf16": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 524288
+                  },
+                  "end_utf16": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 524288
+                  },
+                  "start_ms": {
+                    "type": "null"
+                  },
+                  "end_ms": {
+                    "type": "null"
+                  },
+                  "url": {
+                    "type": "string",
+                    "format": "uri"
+                  }
+                }
+              }
+            },
+            "fetched_at": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "source_hash": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "provider": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "transcript",
+                "model"
+              ],
+              "properties": {
+                "transcript": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "model": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              }
+            },
+            "limitations": {
+              "type": "array",
+              "const": [
+                "Summarizes the retrieved Firecrawl transcript only; original caption language, native provenance and full-video coverage are unverified.",
+                "Passage offsets refer to the exact retrieved transcript in UTF-16 units. Timing is unavailable; links point to the video, without invented timestamps.",
+                "Audio and visuals were not inspected. Exact passages do not prove semantic support; quality and billing remain unaccepted and sales are closed."
+              ]
+            }
+          }
+        },
+        "seller_declaration": {
+          "descriptor_version": 1,
+          "origin": "https://synthetic-seller.invalid",
+          "registration": {
+            "chain_id": 11142220,
+            "identity_registry": "0x8004A818BFB912233c491871b3d84c89A494BD9e",
+            "agent_id": "44"
+          },
+          "payment": {
+            "protocol": "x402",
+            "version": 2,
+            "scheme": "exact",
+            "network": "eip155:11142220",
+            "asset": "0x01C5C0122039549AD1493B8220cABEdD739BC44E",
+            "decimals": 6,
+            "amount_atomic": "100000",
+            "pay_to": "0x1111111111111111111111111111111111111111"
+          },
+          "observed_at": 1700000000,
+          "price_provenance": {
+            "source": "deployment-baseline",
+            "revision": "0",
+            "updated_at": null
+          }
+        },
+        "method": "POST",
+        "url": "https://synthetic-seller.invalid/tube/summary",
+        "price_usd": "0.1",
+        "summary": "YouTube transcript summary with exact source passages",
+        "description": "Summarizes a retrieved transcript for a YouTube video up to30minutes in the requested qualified language. Evidence preserves exact source passages and video links. Timing, original language and full-video coverage may be unavailable; sales remain closed.",
+        "input_example": {
+          "url": "https://www.youtube.com/watch?v=abcdefghijk",
+          "language": "en"
+        },
+        "output_example": {
+          "video": {
+            "id": "abcdefghijk",
+            "url": "https://www.youtube.com/watch?v=abcdefghijk",
+            "title": "Synthetic transcript example",
+            "duration_ms": 1000
+          },
+          "source_language": null,
+          "language": "en",
+          "summary": [
+            {
+              "text": "Check the premise.",
+              "evidence_ids": [
+                "s0001"
+              ]
+            }
+          ],
+          "key_points": [
+            {
+              "text": "Check the premise.",
+              "evidence_ids": [
+                "s0001"
+              ]
+            }
+          ],
+          "evidence": [
+            {
+              "id": "s0001",
+              "quote": "Check the premise.",
+              "start_utf16": 0,
+              "end_utf16": 18,
+              "start_ms": null,
+              "end_ms": null,
+              "url": "https://www.youtube.com/watch?v=abcdefghijk"
+            }
+          ],
+          "fetched_at": "2026-10-17T00:00:00.000Z",
+          "source_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+          "provider": {
+            "transcript": "firecrawl",
+            "model": "@cf/deepseek-ai/deepseek-v4-flash-0731"
+          },
+          "limitations": [
+            "Summarizes the retrieved Firecrawl transcript only; original caption language, native provenance and full-video coverage are unverified.",
+            "Passage offsets refer to the exact retrieved transcript in UTF-16 units. Timing is unavailable; links point to the video, without invented timestamps.",
+            "Audio and visuals were not inspected. Exact passages do not prove semantic support; quality and billing remain unaccepted and sales are closed."
+          ]
+        }
+      }
+    },
+    {
+      "operationId": "site_brief",
+      "serviceVersion": "2",
+      "path": "/web/brief",
+      "metadataEndpoint": {
+        "transport": "rest",
+        "url": "https://synthetic-seller.invalid/web/brief",
+        "version": "2"
+      },
+      "card": {
+        "operation_id": "site_brief",
+        "service_version": "2",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string",
+              "format": "uri",
+              "maxLength": 2048
+            },
+            "request_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$",
+              "description": "Optional idempotency key; must match any X-IDEMPOTENCY-KEY or payment identifier"
+            }
+          },
+          "required": [
+            "url"
+          ],
+          "additionalProperties": false
+        },
+        "output_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "evidence": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "pointer": {
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "quote": {
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "source_id": {
+                    "maxLength": 16,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "pointer",
+                  "quote",
+                  "source_id"
+                ],
+                "type": "object"
+              },
+              "maxItems": 23,
+              "minItems": 0,
+              "type": "array"
+            },
+            "fetched_at": {
+              "maxLength": 24,
+              "minLength": 24,
+              "type": "string"
+            },
+            "missing": {
+              "items": {
+                "enum": [
+                  "description",
+                  "name",
+                  "pricing",
+                  "products"
+                ],
+                "maxLength": 8192,
+                "minLength": 0,
+                "type": "string"
+              },
+              "maxItems": 4,
+              "minItems": 0,
+              "type": "array"
+            },
+            "partial": {
+              "type": "boolean"
+            },
+            "result": {
+              "additionalProperties": false,
+              "properties": {
+                "description": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pricing": {
+                  "maxLength": 1024,
+                  "minLength": 1,
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "products": {
+                  "items": {
+                    "maxLength": 512,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "maxItems": 20,
+                  "minItems": 1,
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "description",
+                "name",
+                "pricing",
+                "products"
+              ],
+              "type": "object"
+            },
+            "sources": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "fetched_at": {
+                    "maxLength": 24,
+                    "minLength": 24,
+                    "type": "string"
+                  },
+                  "id": {
+                    "maxLength": 16,
+                    "minLength": 0,
+                    "type": "string"
+                  },
+                  "requested_url": {
+                    "maxLength": 2048,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "sha256": {
+                    "maxLength": 64,
+                    "minLength": 64,
+                    "type": "string"
+                  },
+                  "url": {
+                    "maxLength": 2048,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "fetched_at",
+                  "id",
+                  "requested_url",
+                  "sha256",
+                  "url"
+                ],
+                "type": "object"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "type": "array"
+            },
+            "unavailable_pages": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "code": {
+                    "enum": [
+                      "insufficient_source",
+                      "out_of_site",
+                      "source_unavailable",
+                      "too_large"
+                    ],
+                    "maxLength": 8192,
+                    "minLength": 0,
+                    "type": "string"
+                  },
+                  "url": {
+                    "maxLength": 2048,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code",
+                  "url"
+                ],
+                "type": "object"
+              },
+              "maxItems": 4,
+              "minItems": 0,
+              "type": "array"
+            },
+            "warnings": {
+              "items": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            }
+          },
+          "required": [
+            "evidence",
+            "fetched_at",
+            "missing",
+            "partial",
+            "result",
+            "sources",
+            "unavailable_pages",
+            "warnings"
+          ],
+          "type": "object"
+        },
+        "seller_declaration": {
+          "descriptor_version": 1,
+          "origin": "https://synthetic-seller.invalid",
+          "registration": {
+            "chain_id": 11142220,
+            "identity_registry": "0x8004A818BFB912233c491871b3d84c89A494BD9e",
+            "agent_id": "45"
+          },
+          "payment": {
+            "protocol": "x402",
+            "version": 2,
+            "scheme": "exact",
+            "network": "eip155:11142220",
+            "asset": "0x01C5C0122039549AD1493B8220cABEdD739BC44E",
+            "decimals": 6,
+            "amount_atomic": "100000",
+            "pay_to": "0x1111111111111111111111111111111111111111"
+          },
+          "observed_at": 1700000000,
+          "price_provenance": {
+            "source": "deployment-baseline",
+            "revision": "0",
+            "updated_at": null
+          }
+        },
+        "method": "POST",
+        "url": "https://synthetic-seller.invalid/web/brief",
+        "price_usd": "0.1",
+        "summary": "Bounded, source-linked profile of a public site",
+        "description": "Reads a public HTTPS page and at most four related same-origin pages. Returns site-stated name, description, products and published pricing with exact source passages, missing fields and partial page failures. No web search or independent verification. Sales are closed pending provider, cost and real-site acceptance.",
+        "input_example": {
+          "url": "https://acme.dev/"
+        },
+        "output_example": {
+          "result": {
+            "name": "Acme",
+            "description": "Planning software.",
+            "products": null,
+            "pricing": null
+          },
+          "sources": [
+            {
+              "id": "page_1",
+              "requested_url": "https://acme.dev/",
+              "url": "https://acme.dev/",
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+              "fetched_at": "2026-10-13T12:00:00.000Z"
+            }
+          ],
+          "evidence": [
+            {
+              "pointer": "/name",
+              "source_id": "page_1",
+              "quote": "Acme builds planning software."
+            },
+            {
+              "pointer": "/description",
+              "source_id": "page_1",
+              "quote": "Acme builds planning software."
+            }
+          ],
+          "missing": [
+            "products",
+            "pricing"
+          ],
+          "partial": false,
+          "unavailable_pages": [],
+          "fetched_at": "2026-10-13T12:00:00.000Z",
+          "warnings": [
+            "This profile reports provider-retrieved site statements; redirect history and source freshness are unverified.",
+            "Exact passage presence and schema checks do not prove semantic support.",
+            "Provider billing and real-site quality have not been accepted; sales remain closed."
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -85,18 +85,30 @@ async function validateCatalogs(packageRoot) {
   assert(typeof claude.plugins[0].description === 'string' && claude.plugins[0].description, 'catalog description required');
 }
 
-async function verifyFrozenNpmInputs(packageRoot) {
-  const tree = (await sourceGit(packageRoot, ['ls-tree', '-r', '-z', BRIDGE_BASE])).toString('utf8')
+export const FROZEN_NPM_PATHSPECS = [
+  'packages/',
+  'package.json',
+  'README.md',
+  '.github/workflows/ci.yml',
+  '.github/workflows/release.yml',
+];
+
+export async function verifyFrozenNpmInputs(packageRoot, baseCommit = BRIDGE_BASE) {
+  const hasWorkspaceLayout = (await sourceGit(packageRoot, ['ls-tree', '-r', '-z', baseCommit, '--', 'packages/mcp/package.json'])).length > 0;
+  const lsArgs = hasWorkspaceLayout
+    ? ['ls-tree', '-r', '-z', baseCommit, '--', ...FROZEN_NPM_PATHSPECS]
+    : ['ls-tree', '-r', '-z', baseCommit];
+  const tree = (await sourceGit(packageRoot, lsArgs)).toString('utf8')
     .split('\0').filter(Boolean).map((line) => line.slice(line.indexOf('\t') + 1));
   assert(tree.length > 0, 'frozen npm baseline unavailable');
   const hashes = [];
   for (const path of tree) {
-    const expected = await sourceGit(packageRoot, ['cat-file', 'blob', BRIDGE_BASE + ':' + path]);
+    const expected = await sourceGit(packageRoot, ['cat-file', 'blob', baseCommit + ':' + path]);
     const actual = await regularFile(packageRoot, path);
     assert(actual.equals(expected), 'frozen npm/source input differs: ' + path);
     hashes.push({ path, sha256: sha256(actual) });
   }
-  return { baseCommit: BRIDGE_BASE, filesChecked: hashes.length, sha256: payloadDigest(hashes) };
+  return { baseCommit, filesChecked: hashes.length, sha256: payloadDigest(hashes) };
 }
 
 function validatePriorReceipt(receipt, filePaths) {

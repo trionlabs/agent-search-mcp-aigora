@@ -12,4 +12,4 @@ The URL plugin bundles three Skills and connects directly over HTTPS; it does no
 
 **New-home compatibility: locally qualified.** Fresh installation, changed-content update and legacy-source update passed in Claude Code 2.1.311 and Codex 0.164.0, with a live read completed in each client. Public GitHub installation and read smoke checks are required before announcement. Claude Desktop/Cowork uses the separate connector described in the guide.
 
-This is the GitHub entry page. The npm package retains its own unchanged bridge README.
+This is the GitHub entry page. The `@aigora/mcp` npm package source lives under `packages/mcp/` with its published README and release receipts.

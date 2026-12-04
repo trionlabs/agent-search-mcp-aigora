@@ -1,0 +1,14 @@
+{
+  "scope": "Synthetic pure source-generated contracts, not availability/registration/payment evidence",
+  "coreBase": "1d65fe2a43a7ff6882cdd56423c9f155b80d1700",
+  "fixtureSha256": "616f0233676f5c40ae073c3c8cd4e06aa7c4ec1643faf5f659f4b4dfef76f68c",
+  "sourcePins": {
+    "apps/api/src/app.ts": "57dd8e0739a5cb64836c0cadfebf8a4e50887757ff0c899148047b6d8735b2f0",
+    "apps/api/src/catalog.ts": "f509f00719c761e0326b703ae50f233c34f966200047ff49857c857b6695920a",
+    "apps/api/src/seller/assets.ts": "6bb256f82bee434f49f4b3b2bf33ce98a5cc46d164cecf9ab44cef74280abd1e",
+    "apps/api/src/seller/commercial-controls.ts": "f682b005bc3b09217de773ee1381e162f17b6e0affa8432b4ecffa49d319f55c",
+    "apps/api/src/seller/discovery.ts": "defc73c6dd0c892156bc57f8a71642fb45f44deeb06dd6832c58118d470f427a"
+  },
+  "generationNode": "24.20.0",
+  "recipeSha256": "0e58320f55e784867dea247fc9bb35bcf8db278db0b59b22dd0da2c6f77a7f9a"
+}

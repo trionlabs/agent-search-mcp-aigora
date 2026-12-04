@@ -14,12 +14,16 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.21.0
-      - run: npm ci
+      - run: npm --prefix packages/sdk ci
+      - run: npm --prefix packages/pay ci
+      - run: npm --prefix packages/mcp ci
       - run: npm run typecheck
       - run: npm test
       # The tarball packed here, as release.yml packs it, must equal the committed release evidence.
       - run: npm run verify:release
+      - run: npm run test:plugin

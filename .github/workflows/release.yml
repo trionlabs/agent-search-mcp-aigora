@@ -1,7 +1,7 @@
 name: release
 # A v* tag on main publishes that version through npm trusted publishing (OIDC) with provenance, after the
-# npm-publish environment's approval. A tag for an already published version (v0.1.0, published from the owner's
-# machine) only reads the registry back against the committed evidence.
+# npm-publish environment's approval. A tag for an already published version (v0.1.0, v0.1.2, v0.2.1, published
+# from the owner's machine with npm 2FA) only reads the registry back against the committed evidence.
 # Jobs run on Blacksmith, except publish: npm trusted publishing supports only GitHub-hosted runners. publish checks
 # the artifact against the committed evidence itself, so where verify built it does not matter.
 on:
@@ -50,12 +50,15 @@ jobs:
       - name: Tag is on main and matches package.json
         run: |
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
-          test "v$(node -p "require('./package.json').version")" = "$GITHUB_REF_NAME"
-      - run: npm ci
+          test "v$(node -p "require('./packages/mcp/package.json').version")" = "$GITHUB_REF_NAME"
+      - run: npm --prefix packages/sdk ci
+      - run: npm --prefix packages/pay ci
+      - run: npm --prefix packages/mcp ci
       - run: npm run typecheck
       - run: npm test
       - run: npm run verify:release
       - name: Pack the exact tarball to publish
+        working-directory: packages/mcp
         run: |
           mkdir out
           npm pack --json --pack-destination out > pack.json
@@ -63,7 +66,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release
-          path: out/
+          path: packages/mcp/out/
           retention-days: 1
           if-no-files-found: error
 
@@ -82,12 +85,12 @@ jobs:
           registry-url: https://registry.npmjs.org
       - name: npm supports trusted publishing
         run: node -e 'const [a,b,c]=process.argv[1].split(".").map(Number);if(a<11||(a===11&&(b<5||(b===5&&c<1))))throw Error("npm "+process.argv[1]+" < 11.5.1")' "$(npm -v)"
-      # The committed evidence, read independently of the artifact: only release/ at the tag commit, as data.
+      # The committed evidence, read independently of the artifact: only packages/mcp/release/ at the tag commit, as data.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           path: committed
           persist-credentials: false
-          sparse-checkout: /release/
+          sparse-checkout: /packages/mcp/release/
           sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -95,7 +98,7 @@ jobs:
           path: out
       - name: Artifact equals the committed evidence
         run: |
-          echo "EVIDENCE=$GITHUB_WORKSPACE/committed/release/${GITHUB_REF_NAME#v}.json" >> "$GITHUB_ENV"
+          echo "EVIDENCE=$GITHUB_WORKSPACE/committed/packages/mcp/release/${GITHUB_REF_NAME#v}.json" >> "$GITHUB_ENV"
           node -e '
             const fs=require("fs"),c=require("crypto"),e=require(process.argv[1]);
             const files=fs.readdirSync("out");
@@ -103,7 +106,7 @@ jobs:
             const b=fs.readFileSync("out/"+e.filename);
             if("sha512-"+c.createHash("sha512").update(b).digest("base64")!==e.integrity)throw Error("integrity");
             if(c.createHash("sha256").update(b).digest("hex")!==e.sha256)throw Error("sha256");' \
-            "$GITHUB_WORKSPACE/committed/release/${GITHUB_REF_NAME#v}.json"
+            "$GITHUB_WORKSPACE/committed/packages/mcp/release/${GITHUB_REF_NAME#v}.json"
       # --provenance makes a publish from a private repository fail instead of shipping without provenance.
       - name: Publish (OIDC, provenance)
         working-directory: out
@@ -127,13 +130,19 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          fetch-depth: 0
           persist-credentials: false
-          sparse-checkout: /release/
+          sparse-checkout: /packages/mcp/release/
           sparse-checkout-cone-mode: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.21.0
-      - name: Registry integrity equals the committed evidence
+      - name: Tag is on main and registry integrity equals committed evidence
         run: |
           V="${GITHUB_REF_NAME#v}"
-          test "$(npm view "@aigora/mcp@$V" dist.integrity)" = "$(node -p "require('./release/$V.json').integrity")"
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          got="$(npm view "@aigora/mcp@$V" dist.integrity)"
+          want="$(node -p "require('./packages/mcp/release/$V.json').integrity")"
+          [[ "$want" =~ ^sha512-[A-Za-z0-9+/]+=*$ ]] || { echo "invalid evidence integrity"; exit 1; }
+          [[ "$got" =~ ^sha512-[A-Za-z0-9+/]+=*$ ]] || { echo "invalid registry integrity"; exit 1; }
+          test "$got" = "$want"
