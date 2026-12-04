@@ -9,7 +9,7 @@ const address = value => typeof value === 'string' && /^0x[\da-f]{40}$/i.test(va
 const uint = value => typeof value === 'string' && /^(0|[1-9]\d{0,77})$/.test(value);
 const known = new Set(['invalid_input', 'input_too_large', 'unknown_service', 'owner_unavailable', 'owner_changed',
   'owner_network_mismatch', 'selection_unavailable', 'selection_stale', 'challenge_transport_failed', 'challenge_unavailable',
-  'challenge_invalid', 'challenge_mismatch', 'delivery_policy_mismatch', 'funding_unavailable', 'consent_unavailable',
+  'challenge_invalid', 'challenge_mismatch', 'delivery_policy_mismatch', 'funding_unavailable', 'rpc_unavailable', 'consent_unavailable',
   'consent_rejected', 'signer_unavailable', 'storage_unavailable', 'locks_unavailable', 'lock_unavailable',
   'reconciliation_required', 'purchase_not_found', 'disclosure_consumed', 'result_unavailable', 'target_unavailable',
   'quote_expired', 'quote_still_valid', 'self_purchase']);
@@ -355,6 +355,7 @@ export function createDirectContinuation({ bindings, store, getOwner, cryptoImpl
           try { funded = await hostRead(signal => checkFunding({ owner: context.ctx.owner, binding: intent.binding, signal }), 4000, 'funding_unavailable'); }
           catch (error) {
             if (error?.message === 'self_purchase' && context.ctx.owner.wallet === intent.binding.payTo.toLowerCase()) fail('self_purchase');
+            if (error?.message === 'rpc_unavailable') fail('rpc_unavailable');
             fail('funding_unavailable');
           }
           checkOwner(context.ctx); if (funded !== true) fail('funding_unavailable');
@@ -436,9 +437,15 @@ export function createDirectContinuation({ bindings, store, getOwner, cryptoImpl
       await context.write(next); return publicStatus(null, next);
     });
   }
-  async function disclose(raw) {
+  /** @param {any} raw @param {{purchaseId?: string}} [options] */
+  async function disclose(raw, options = undefined) {
+    const expectedPurchaseId = options?.purchaseId;
+    if (expectedPurchaseId !== undefined && (typeof expectedPurchaseId !== 'string' || !expectedPurchaseId)) {
+      return { error: 'result_unavailable' };
+    }
     return withIntent(raw, false, async context => {
       const { view, intent } = await load(context);
+      if (expectedPurchaseId !== undefined && intent.purchaseId !== expectedPurchaseId) fail('result_unavailable');
       if (intent.disclosure) fail('disclosure_consumed');
       if (!view?.result || view.state !== 'delivered') fail('result_unavailable');
       if (typeof getResultTarget !== 'function') fail('target_unavailable');

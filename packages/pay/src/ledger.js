@@ -11,8 +11,10 @@ import { assertWin32LocalPrivatePathsSync } from '@aigora/sdk/direct/node';
 const APPLICATION_ID = 0x41475059;
 const SCHEMA_VERSION = 1;
 const BUSY_TIMEOUT_MS = 10_000;
-// A settled or definitely unpaid outcome is no longer in flight against the balance.
-const TERMINAL = "('canonical', 'finalized', 'closed_unpaid')";
+// Only on-chain settled outcomes are already reflected in balanceOf; non-expired closed_unpaid authorizations remain in flight.
+const SETTLED = "('canonical', 'finalized')";
+const UINT = /^(0|[1-9]\d{0,77})$/;
+const HEX32 = /^0x[0-9a-fA-F]{64}$/;
 const SCHEMA = `
 CREATE TABLE payments (
   id INTEGER PRIMARY KEY,
@@ -36,6 +38,8 @@ CREATE TABLE payments (
   reasons TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('approved', 'signed', 'released')),
   outcome TEXT,
+  payment_tx_hash TEXT,
+  attested_at INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   UNIQUE (purchase_id, nonce)
@@ -122,6 +126,11 @@ export function openLedger(dir, { create = false, now = Date.now, env = undefine
       const version = db.prepare('PRAGMA user_version').get().user_version;
       if (create && app === 0 && version === 0 && !db.prepare('SELECT 1 FROM sqlite_schema').get()) db.exec(SCHEMA);
       else if (app !== APPLICATION_ID || version !== SCHEMA_VERSION) fail('ledger_schema_mismatch');
+      else {
+        const columns = new Set(db.prepare('PRAGMA table_info(payments)').all().map(col => col.name));
+        if (!columns.has('payment_tx_hash')) db.exec('ALTER TABLE payments ADD COLUMN payment_tx_hash TEXT');
+        if (!columns.has('attested_at')) db.exec('ALTER TABLE payments ADD COLUMN attested_at INTEGER');
+      }
     });
   } catch (error) { db.close(); throw error; }
 
@@ -173,12 +182,15 @@ export function openLedger(dir, { create = false, now = Date.now, env = undefine
         if (decision.result === 'stop') return { decision };
         if (decision.result === 'ask' && record.human !== true) return { decision: { result: 'stop', code: 'decision_changed' } };
         const binding = decision.binding;
+        const validBeforeStr = String(record.validBefore ?? '');
+        if (!UINT.test(validBeforeStr) || BigInt(validBeforeStr) <= 0n) fail('typed_data_refused');
+        const canonicalValidBefore = String(BigInt(validBeforeStr));
         db.prepare("UPDATE payments SET status = 'released', updated_at = ? WHERE purchase_id = ? AND status = 'approved'").run(at, record.purchaseId);
         const { lastInsertRowid } = db.prepare(`INSERT INTO payments (wallet, chain_id, purchase_id, intent_digest, nonce, valid_before,
           seller, service_doc_id, input_sha256, service_key, pay_to, payee_association, amount_atomic, terms_hash, fingerprint,
           binding_json, decided_by, reasons, status, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?)`).run(decision.wallet, binding.chainId,
-          record.purchaseId, record.intentDigest, record.nonce, record.validBefore, binding.agentId, record.serviceDocId,
+          record.purchaseId, record.intentDigest, record.nonce, canonicalValidBefore, binding.agentId, record.serviceDocId,
           record.inputSha256, decision.alias, String(binding.payTo).toLowerCase(), binding.payeeAssociation, BigInt(decision.amount),
           record.termsHash, decision.fingerprint, JSON.stringify(binding), decision.result === 'ask' ? 'human' : 'policy',
           JSON.stringify(decision.codes), at, at);
@@ -186,15 +198,21 @@ export function openLedger(dir, { create = false, now = Date.now, env = undefine
       });
     },
     /** approved → signed, only for this exact row, after the S1/S3 recheck; a human-decided row also records its approval.
-     * The typed data's chain, the trusted policy's chain and the reservation's chain must all be the same. */
-    markSigned({ rowId, nonce, payTo, amount, chainId }, recheck) {
+     * The typed data's chain, validBefore, the trusted policy's chain and the reservation's chain must all match,
+     * and validAfter < validBefore must hold strictly. */
+    markSigned({ rowId, nonce, payTo, amount, chainId, validAfter, validBefore }, recheck) {
+      const afterStr = String(validAfter ?? ''), beforeStr = String(validBefore ?? '');
+      if (!UINT.test(afterStr) || !UINT.test(beforeStr) || BigInt(afterStr) >= BigInt(beforeStr)) {
+        fail('typed_data_refused');
+      }
+      const canonicalValidBefore = String(BigInt(beforeStr));
       tx(() => {
         const at = now(), verdict = recheck({ policyBytes: policyBytes(), snapshot, now: at });
         if (verdict.result === 'stop') fail(verdict.code);
         if (chainId !== verdict.chainId) fail('reservation_mismatch');
         const { changes } = db.prepare(`UPDATE payments SET status = 'signed', updated_at = ? WHERE id = ? AND wallet = ?
-          AND chain_id = ? AND status = 'approved' AND nonce = ? AND pay_to = ? AND amount_atomic = ?`)
-          .run(at, rowId, verdict.wallet, verdict.chainId, nonce, String(payTo).toLowerCase(), BigInt(amount));
+          AND chain_id = ? AND status = 'approved' AND nonce = ? AND pay_to = ? AND amount_atomic = ? AND valid_before = ?`)
+          .run(at, rowId, verdict.wallet, verdict.chainId, nonce, String(payTo).toLowerCase(), BigInt(amount), canonicalValidBefore);
         if (Number(changes) !== 1) fail('reservation_mismatch');
         const row = db.prepare('SELECT wallet, seller, service_key, fingerprint, decided_by FROM payments WHERE id = ?').get(rowId);
         if (row.decided_by === 'human') {
@@ -248,11 +266,30 @@ export function openLedger(dir, { create = false, now = Date.now, env = undefine
         return true;
       });
     },
-    /** Signed rows that could still settle: valid_before in the future and no terminal outcome. */
-    inFlightAtomic(wallet) {
-      return db.prepare(`SELECT CAST(COALESCE(SUM(amount_atomic), 0) AS TEXT) AS total FROM payments WHERE wallet = ?
-        AND status = 'signed' AND CAST(valid_before AS INTEGER) > ? AND (outcome IS NULL OR outcome NOT IN ${TERMINAL})`)
-        .get(wallet, Math.floor(now() / 1000)).total;
+    /** Live authorizations & competing reservations that could still settle against balance:
+     * non-expired signed rows without on-chain settlement (including non-expired closed_unpaid)
+     * plus competing live approved rows (excluding `excludeRowId` when checking funding for that row). */
+    inFlightRows(wallet, opts = undefined) {
+      const excludeRowId = typeof opts === 'number' ? opts : opts?.excludeRowId;
+      const exclude = Number.isSafeInteger(excludeRowId) ? excludeRowId : null;
+      return db.prepare(`SELECT id, CAST(amount_atomic AS TEXT) AS amount FROM payments
+        WHERE wallet = ? AND CAST(valid_before AS INTEGER) > ? AND (
+          (status = 'signed' AND (outcome IS NULL OR outcome NOT IN ${SETTLED}))
+          OR (status = 'approved' AND (? IS NULL OR id != ?))
+        )`).all(wallet, Math.floor(now() / 1000), exclude, exclude);
+    },
+    /** Sum of live in-flight rows (see `inFlightRows`). */
+    inFlightAtomic(wallet, opts = undefined) {
+      const excludeRowId = typeof opts === 'number' ? opts : opts?.excludeRowId;
+      const exclude = Number.isSafeInteger(excludeRowId) ? excludeRowId : null;
+      const rows = db.prepare(`SELECT CAST(amount_atomic AS TEXT) AS amount FROM payments
+        WHERE wallet = ? AND CAST(valid_before AS INTEGER) > ? AND (
+          (status = 'signed' AND (outcome IS NULL OR outcome NOT IN ${SETTLED}))
+          OR (status = 'approved' AND (? IS NULL OR id != ?))
+        )`).all(wallet, Math.floor(now() / 1000), exclude, exclude);
+      let total = 0n;
+      for (const row of rows) total += BigInt(row.amount);
+      return String(total);
     },
     payments() {
       return db.prepare(`SELECT id, created_at, seller, json_extract(binding_json, '$.service') AS service,
@@ -276,24 +313,47 @@ export function openLedger(dir, { create = false, now = Date.now, env = undefine
       }
       return found;
     },
-    /** The last public payment state of a purchase's signed rows (shown by `log`; ends in-flight counting). */
-    setOutcome(purchaseId, payment) {
-      tx(() => db.prepare("UPDATE payments SET outcome = ?, updated_at = ? WHERE purchase_id = ? AND status = 'signed'").run(payment, now(), purchaseId));
+    /** The last public payment state (and optional settled tx hash) of a purchase's signed rows.
+     * Once payment_tx_hash is persisted, subsequent calls never overwrite it. */
+    setOutcome(purchaseId, payment, paymentTxHash = undefined) {
+      const txHash = typeof paymentTxHash === 'string' && HEX32.test(paymentTxHash) ? paymentTxHash.toLowerCase() : null;
+      tx(() => {
+        if (txHash) {
+          db.prepare(`UPDATE payments SET outcome = ?, payment_tx_hash = COALESCE(payment_tx_hash, ?), updated_at = ?
+            WHERE purchase_id = ? AND status = 'signed'`).run(payment, txHash, now(), purchaseId);
+        } else {
+          db.prepare("UPDATE payments SET outcome = ?, updated_at = ? WHERE purchase_id = ? AND status = 'signed'")
+            .run(payment, now(), purchaseId);
+        }
+      });
     },
-    /** AD-406: verify an existing signed+settled row matches the receipt-feedback attestation being signed. */
-    verifyAttestationRow({ rowId, chainId, payTo, amount, serviceDocId, registryAgentId }, recheck) {
+    /** AD-406: atomically verify and durably consume one settled signed row for its exact payment_tx_hash. */
+    markAttested({ rowId, chainId, payTo, amount, serviceDocId, registryAgentId, paymentTxHash }, recheck) {
       return tx(() => {
         const at = now(), verdict = recheck({ policyBytes: policyBytes(), snapshot, now: at });
         if (verdict.result === 'stop') fail(verdict.code);
         if (chainId !== verdict.chainId) fail('reservation_mismatch');
+        if (typeof paymentTxHash !== 'string' || !HEX32.test(paymentTxHash)) fail('reservation_mismatch');
+        const normalizedHash = paymentTxHash.toLowerCase();
+        const normalizedPayTo = String(payTo).toLowerCase();
+        const atomic = BigInt(amount);
+        // Enforce single-use per (chain_id, payment_tx_hash) across all rows, not just per rowId.
+        const alreadyAttested = db.prepare(`SELECT 1 FROM payments WHERE chain_id = ? AND payment_tx_hash = ?
+          AND attested_at IS NOT NULL LIMIT 1`).get(verdict.chainId, normalizedHash);
+        if (alreadyAttested) fail('reservation_mismatch');
         const row = db.prepare(`SELECT id, binding_json FROM payments WHERE id = ? AND wallet = ? AND chain_id = ?
           AND status = 'signed' AND outcome IN ('canonical', 'finalized') AND pay_to = ? AND amount_atomic = ?
-          AND service_doc_id = ?`).get(rowId, verdict.wallet, verdict.chainId, String(payTo).toLowerCase(),
-          BigInt(amount), serviceDocId);
+          AND service_doc_id = ? AND payment_tx_hash = ? AND attested_at IS NULL`)
+          .get(rowId, verdict.wallet, verdict.chainId, normalizedPayTo, atomic, serviceDocId, normalizedHash);
         if (!row) fail('reservation_mismatch');
         let binding;
         try { binding = JSON.parse(row.binding_json); } catch { fail('reservation_mismatch'); }
         if (String(binding?.registryAgentId ?? '') !== String(registryAgentId)) fail('reservation_mismatch');
+        const { changes } = db.prepare(`UPDATE payments SET attested_at = ?, updated_at = ? WHERE id = ? AND wallet = ?
+          AND chain_id = ? AND status = 'signed' AND outcome IN ('canonical', 'finalized') AND pay_to = ?
+          AND amount_atomic = ? AND service_doc_id = ? AND payment_tx_hash = ? AND attested_at IS NULL`)
+          .run(at, at, rowId, verdict.wallet, verdict.chainId, normalizedPayTo, atomic, serviceDocId, normalizedHash);
+        if (Number(changes) !== 1) fail('reservation_mismatch');
         return true;
       });
     },

@@ -42,9 +42,10 @@ function authorization(typedData, wallet, row) {
     && String(message?.from).toLowerCase() === wallet && ADDRESS.test(message.to) && HEX32.test(message.nonce)
     && ['value', 'validAfter', 'validBefore'].every(key => UINT.test(String(message[key])));
   if (!ok) fail('typed_data_refused');
+  const value = BigInt(message.value), validAfter = BigInt(message.validAfter), validBefore = BigInt(message.validBefore);
+  if (value <= 0n || value > UINT256_MAX || validBefore > UINT256_MAX || validAfter >= validBefore) fail('typed_data_refused');
   return { domain: { name: 'USDC', version: '2', chainId: row.chainId, verifyingContract: domain.verifyingContract },
-    types, primaryType, message: { from: message.from, to: message.to, value: BigInt(message.value),
-      validAfter: BigInt(message.validAfter), validBefore: BigInt(message.validBefore), nonce: message.nonce } };
+    types, primaryType, message: { from: message.from, to: message.to, value, validAfter, validBefore, nonce: message.nonce } };
 }
 
 /** AD-406 receipt-bound off-chain feedback attestation, rebuilt strictly from validated fields only. */
@@ -100,17 +101,15 @@ function receiptAttestation(typedData, wallet, row) {
   };
 }
 
-export function createSigner({ dir = payDir(), keyStore = undefined, env = {}, now = Date.now, rows = ROWS } = {}) {
-  const store = keyStore ?? createKeyStore({ dir, env });
+export function createSigner({ dir = payDir(), keyStore = undefined, env = undefined, now = Date.now, rows = ROWS } = {}) {
+  const store = keyStore ?? createKeyStore({ dir, env: env ?? {} });
   let ledger = null, cached = null;
-  const attestedRows = new Set();
   const open = () => (ledger ??= openLedger(dir, { now, env }));
   /** Re-read the owner before every op; a changed wallet or epoch, or a missing policy.json, drops the key. */
   function owner() {
     const p = readPolicy(open().policyBytes()).value;
     if (!p || cached && (cached.wallet !== p.wallet || cached.epoch !== p.walletEpoch)) {
       cached = null;
-      attestedRows.clear();
     }
     if (!p) fail('wallet_not_set_up');
     return p;
@@ -148,27 +147,34 @@ export function createSigner({ dir = payDir(), keyStore = undefined, env = {}, n
     async sign({ typedData, rowId }) {
       const p = owner(), row = rows[p.network], signed = authorization(typedData, p.wallet, row);
       if (!cached) fail('wallet_locked');
-      open().markSigned({ rowId, nonce: signed.message.nonce, payTo: signed.message.to, amount: String(signed.message.value),
-        chainId: signed.domain.chainId }, recheck(rows));
+      open().markSigned({
+        rowId,
+        nonce: signed.message.nonce,
+        payTo: signed.message.to,
+        amount: String(signed.message.value),
+        chainId: signed.domain.chainId,
+        validAfter: String(signed.message.validAfter),
+        validBefore: String(signed.message.validBefore),
+      }, recheck(rows));
       return { signature: await cached.account.signTypedData(signed) };
     },
-    /** AD-406: sign a 0-CELO-gas EIP-712 ReceiptFeedbackAttestation strictly for one settled signed row. */
+    /** AD-406: sign a 0-CELO-gas EIP-712 ReceiptFeedbackAttestation strictly once for one settled signed row + tx hash. */
     async attestReceipt({ typedData, rowId }) {
       const p = owner(), row = rows[p.network], attestation = receiptAttestation(typedData, p.wallet, row);
       if (!cached) fail('wallet_locked');
-      if (!Number.isSafeInteger(rowId) || rowId <= 0 || attestedRows.has(rowId)) fail('reservation_mismatch');
-      open().verifyAttestationRow({
+      if (!Number.isSafeInteger(rowId) || rowId <= 0) fail('reservation_mismatch');
+      open().markAttested({
         rowId,
         chainId: attestation.domain.chainId,
         payTo: attestation.message.payTo,
         amount: String(attestation.message.amountAtomic),
         serviceDocId: attestation.message.serviceDocId,
         registryAgentId: String(attestation.message.agentId),
+        paymentTxHash: attestation.message.paymentTxHash,
       }, recheck(rows));
-      attestedRows.add(rowId);
       return { signature: await cached.account.signTypedData(attestation) };
     },
-    close() { ledger?.close(); ledger = null; cached = null; attestedRows.clear(); },
+    close() { ledger?.close(); ledger = null; cached = null; },
   };
 }
 

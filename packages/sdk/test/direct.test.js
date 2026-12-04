@@ -271,3 +271,68 @@ it('still probes the paid POST with a 5 s bound when wallet approval finishes pa
   await vi.advanceTimersByTimeAsync(1);
   expect(await payment).toMatchObject({ state: 'recoverable_error', payment: 'unknown', error: 'response_unavailable' });
 });
+
+it('directBuyer.observe() enforces optional payTo/recipient receipt consistency while accepting receipts that omit them', async () => {
+  const { createDirectBuyer } = await import('../src/directBuyer.js');
+  const receiptWith = (extra) => Buffer.from(JSON.stringify({
+    success: true,
+    transaction: `0x${'ab'.repeat(32)}`,
+    network: `eip155:${sellerBinding.chainId}`,
+    payer: account.address,
+    amount: sellerBinding.amount,
+    ...extra,
+  })).toString('base64');
+
+  /** @type {Array<[string, Record<string, string>, boolean]>} */
+  const cases = [
+    ['omitted optional recipient', {}, true],
+    ['matching payTo', { payTo: sellerBinding.payTo.toUpperCase().replace('0X', '0x') }, true],
+    ['matching recipient', { recipient: sellerBinding.payTo }, true],
+    ['mismatched payTo', { payTo: '0x9999999999999999999999999999999999999999' }, false],
+    ['mismatched recipient', { recipient: '0x9999999999999999999999999999999999999999' }, false],
+    ['matching payTo with mismatched recipient', { payTo: sellerBinding.payTo, recipient: '0x9999999999999999999999999999999999999999' }, false],
+  ];
+  for (const [label, extra, shouldDeliver] of cases) {
+    const store = storage();
+    const id = `rcpt-${label.replace(/[^a-z0-9]/gi, '-')}`;
+    const buyer = createDirectBuyer({
+      bindings: { selected: sellerBinding },
+      storage: store,
+      locks: { request: async (_n, _o, work) => work() },
+      getOwner: () => sellerOwner,
+      cryptoImpl: /** @type {any} */ (webcrypto),
+      now: () => Date.now(),
+      fetchImpl: async (_url, init) => {
+        if (!init.headers['payment-signature']) return paymentRequired(sellerChallenge(sellerBinding));
+        return Response.json(
+          {
+            url: input.url,
+            final_url: input.url,
+            title: 'T',
+            markdown: 'hello',
+            truncated: false,
+            status_code: 200,
+            engine: 'fetch',
+            fetched_at: '2026-10-01T00:00:00.000Z',
+          },
+          {
+            status: 200,
+            headers: {
+              'payment-response': receiptWith(extra),
+              'x-request-id': id,
+              'x-aigora-payment-confirmation': 'finalized',
+              'x-aigora-result-expires-at': String(Math.floor(Date.now() / 1000) + 3600),
+            },
+          },
+        );
+      },
+    });
+    await buyer.prepare({ purchaseId: id, serviceKey: 'selected', input });
+    const out = await buyer.pay(id, { signer: account });
+    if (shouldDeliver) {
+      expect(out, label).toMatchObject({ state: 'delivered', payment: 'finalized', paymentTransactionHash: `0x${'ab'.repeat(32)}` });
+    } else {
+      expect(out, label).toMatchObject({ state: 'recoverable_error', payment: 'unknown', error: 'invalid_response', paymentTransactionHash: null });
+    }
+  }
+});

@@ -5,16 +5,17 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID, webcrypto } from 'node:crypto';
 import dns from 'node:dns/promises';
-import { existsSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, statSync } from 'node:fs';
 import https from 'node:https';
 import { isIP } from 'node:net';
 import { createInterface } from 'node:readline';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { CancelledNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import {
   buildReceiptFeedbackTypedData,
   computeObjectiveReceiptScore,
@@ -43,7 +44,7 @@ const text = value => ({ content: [{ type: 'text', text: JSON.stringify(value) }
 const pathOf = url => { try { return new URL(url).pathname; } catch { return null; } };
 
 /** Address, network, balance, caps, spend, frozen state and window; never a path, URL, key or row. Creates nothing. */
-async function walletStatus({ home, depsFor, now, env }) {
+async function walletStatus({ home, depsFor, now, env, signal = undefined }) {
   let ledger;
   const readRows = { ...ROWS, ...LEGACY_ROWS };
   try { ledger = openLedger(payDir(home), { now, env }); } catch (error) { return { code: error.code ?? 'wallet_unavailable' }; }
@@ -51,44 +52,71 @@ async function walletStatus({ home, depsFor, now, env }) {
     const view = ledger.check(walletView(readRows));
     if (view.code) return view;
     const row = readRows[view.network];
-    return withBalance(view, await usdcBalance(depsFor(row)?.rpc, view.address, row));
+    return withBalance(view, await usdcBalance(depsFor(row)?.rpc, view.address, row, { signal }));
   } finally { ledger.close(); }
 }
 
-const PURCHASE = { agentDocId: z.string().min(1).max(160), serviceDocId: z.string().min(1).max(256),
-  input: z.record(z.string(), z.unknown()) };
+const PURCHASE = {
+  agentDocId: z.string().min(1).max(160).describe('Catalog agent_doc_id (e.g. 42220_0x8004..._9993) on the wallet network.'),
+  serviceDocId: z.string().min(1).max(256).describe('Service service_doc_id from get_agent_profile.'),
+  input: z.record(z.string(), z.unknown()).describe('Service input object matching the reviewed operation schema.'),
+};
 /** A ledger decision as reported to the model: a stop names its code; a human-approved ask is `by: 'human'`. */
 const verdict = (decision, human = false) => decision.result === 'stop' ? { code: decision.code, by: 'policy', codes: [decision.code] }
   : { code: null, by: human ? 'human' : 'policy', codes: decision.codes };
 const PAGE_LIFETIME = 5 * 60_000, MIN_PAGE_TIME = 20_000;
-const comma = text => text.replace('.', ',');
 const atomicOf = sixDecimals => BigInt(sixDecimals.replace('.', ''));
-const REASONS = { payee_unverified: 'doğrulanmamış ödeme adresi', over_per_call_cap: 'çağrı tavanını aşan ödeme',
-  buy_again: 'aynı alımın tekrarı', terms_refresh: 'koşul ya da kimlik değişikliği' };
-/** The page's "Neden soruluyor" row in the approved Q3 wording. A3 reads as a first payment unless this seller
- * and alias were approved before, then as a terms or identity change. A code with no phrase shows as itself. */
+const UNSAFE_DISPLAY_CHARS = /[\p{Cc}\p{Cf}\u2028\u2029]/gu;
+/** Strip control characters, line/paragraph separators, and Unicode bidi/format controls before slicing. */
+export function sanitizeDisplayText(value, maxLen = 120) {
+  if (typeof value !== 'string') return '';
+  return value.replace(UNSAFE_DISPLAY_CHARS, '').trim().slice(0, maxLen);
+}
+const REASONS = {
+  payee_unverified: 'unverified payee address',
+  over_per_call_cap: 'exceeds per-call cap',
+  buy_again: 'repeat purchase of same request',
+  terms_refresh: 'terms or identity changed',
+};
+/** The page's "Why asked" row in English (Provisional AD-408 P1, amending Q3). A3 reads as a first payment unless
+ * this seller and alias were approved before, then as a terms or identity change. Unknown codes show as themselves. */
 export const reasonText = (codes, knownSeller) => codes.map(code => code === 'new_seller_or_terms'
-  ? knownSeller ? 'koşul ya da kimlik değişikliği' : 'bu satıcıya ilk ödeme' : REASONS[code] ?? code).join(', ');
-/** The decision page the owner approved for the trial (Q3, 2026-10-29): exactly these fields and buttons. */
+  ? (knownSeller ? 'terms or identity changed' : 'first payment to this seller')
+  : (REASONS[code] ?? code)).join(', ');
+/** Local payment approval page display (Provisional AD-408 P1): English labels/buttons/status, standard `.` decimals. */
 function pageDisplay({ context, view, input, requestedAtomic, reasons }) {
   const row = context.row, self = context.selfAgent?.idVerified === true && context.selfAgent?.registryListed === true;
   const c = context.candidate, remaining = (cap, spent) => {
     const left = atomicOf(cap) - atomicOf(spent);
-    return comma(usdc(String(left > 0n ? left : 0n)));
+    return usdc(String(left > 0n ? left : 0n));
   };
-  const summary = JSON.stringify(input), listed = context.listedPriceAtomic;
-  return { lang: 'tr', title: 'Aigora — ödeme onayı (yerel)', reject: 'Reddet', approve: 'Onayla', rows: [
-    ['Satıcı', `${context.seller?.name || c.agentId} (#${c.registryAgentId})`],
-    ['Servis', c.service],
-    ['İlan/istenen', `${listed ? comma(usdc(listed)) : '—'} / ${comma(usdc(requestedAtomic))} USDC`],
-    ['Ağ', `${row.label} (${row.chainId}) · Self: ${self ? 'doğrulandı' : 'doğrulanmadı'}`],
-    ['Girdi', `${summary.length > 80 ? `${summary.slice(0, 79)}…` : summary} · SHA-256: ${context.inputSha256}`],
-    ['Ödeme adresi', `${c.payTo} · ${c.payeeAssociation === 'registered_agent_wallet' ? 'kayıtlı adresle eşleşiyor' : 'doğrulanmamış'}`],
-    ['Son 24 saat', `${comma(view.spentLast24h)} / ${comma(view.caps.daily)} $`],
-    ['Dönem', `${comma(view.spentSinceStart)} / ${comma(view.caps.total)} $`],
-    ['Kalan', `24 saat ${remaining(view.caps.daily, view.spentLast24h)} $ · dönem ${remaining(view.caps.total, view.spentSinceStart)} $`],
-    ['Neden soruluyor', reasons],
-  ] };
+  const sellerName = sanitizeDisplayText(context.seller?.name, 120) || sanitizeDisplayText(c.agentId, 160);
+  const agentIdStr = sanitizeDisplayText(String(c.registryAgentId), 80);
+  const serviceStr = sanitizeDisplayText(c.service, 120);
+  const rawSummary = sanitizeDisplayText(JSON.stringify(input), 200);
+  const summary = rawSummary.length > 80 ? `${rawSummary.slice(0, 79)}…` : rawSummary;
+  const listed = context.listedPriceAtomic;
+  return {
+    lang: 'en',
+    title: 'Aigora — payment approval (local)',
+    reject: 'Reject',
+    approve: 'Approve',
+    approved: 'Decision recorded — you can close this tab.',
+    rejected: 'Rejected — you can close this tab.',
+    unavailable: 'Approval unavailable — you can close this tab.',
+    rows: [
+      ['Seller', `${sellerName} (#${agentIdStr})`],
+      ['Service', serviceStr],
+      ['Listed / requested', `${listed ? usdc(listed) : '—'} / ${usdc(requestedAtomic)} USDC`],
+      ['Network', `${sanitizeDisplayText(row.label, 80)} (${row.chainId}) · Self: ${self ? 'verified' : 'unverified'}`],
+      ['Input', `${summary} · SHA-256: ${context.inputSha256}`],
+      ['Payee address', `${sanitizeDisplayText(c.payTo, 80)} · ${c.payeeAssociation === 'registered_agent_wallet' ? 'matches registered address' : 'unverified'}`],
+      ['Last 24h', `${view.spentLast24h} / ${view.caps.daily} USDC`],
+      ['Period', `${view.spentSinceStart} / ${view.caps.total} USDC`],
+      ['Remaining', `24h ${remaining(view.caps.daily, view.spentLast24h)} USDC · period ${remaining(view.caps.total, view.spentSinceStart)} USDC`],
+      ['Why asked', sanitizeDisplayText(reasons, 240)],
+    ],
+  };
 }
 const refusal = (decision, purchaseId) => ({ ...(purchaseId ? { purchaseId } : {}), code: decision.code, decision: { by: decision.by, codes: decision.codes } });
 const ABORTED = { code: 'request_aborted', by: 'policy', codes: ['request_aborted'] };
@@ -126,25 +154,91 @@ function clampEnvelope(shown, envelope) {
   const fitted = whole(chars.slice(0, low).join(''));
   return responseBytes(fitted) <= RESPONSE_LIMIT ? fitted : { ...shown, resultCode: 'result_too_large' };
 }
-async function withResult(continuation, request, status, context) {
+async function withResult(continuation, request, status, context, preDisclosed = undefined) {
   const shown = report(status, context);
   if (status.error || status.state !== 'delivered') return shown;
-  const envelope = await continuation.disclose(request);
+  const envelope = preDisclosed !== undefined ? preDisclosed : await continuation.disclose(request, { purchaseId: status.purchaseId });
   return clampEnvelope(shown, envelope);
 }
 
 const REVIEW_URL = /^http:\/\/127\.0\.0\.1:\d{1,5}\/#[a-f0-9]{64}$/;
+export const LINUX_XDG_OPEN_PATHS = Object.freeze(['/usr/bin/xdg-open', '/bin/xdg-open']);
+const LINUX_BROWSER_PROBE_MS = 250;
+
+function defaultHasExecutable(bin) {
+  if (typeof bin !== 'string' || !isAbsolute(bin) || /[\0\r\n]/.test(bin)) return false;
+  try {
+    if (!statSync(bin).isFile()) return false;
+    accessSync(bin, fsConstants.X_OK);
+    return true;
+  } catch { return false; }
+}
+
+function resolveLinuxXdgOpen(hasExecutable = defaultHasExecutable, candidates = LINUX_XDG_OPEN_PATHS) {
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && isAbsolute(candidate) && !/[\0\r\n]/.test(candidate) && hasExecutable(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
 /** Cross-OS loopback review page launcher; validates loopback URL shape before spawning without a shell. */
-export function openBrowserFor(platform = process.platform, env = {}, runExec = promisify(execFile), spawnProc = spawn) {
+export function openBrowserFor(platform = process.platform, env = {}, runExec = promisify(execFile), spawnProc = spawn, linuxOpts = undefined) {
+  const hasExecutable = typeof linuxOpts === 'function' ? linuxOpts : (linuxOpts?.hasExecutable ?? defaultHasExecutable);
+  const linuxXdgOpenPaths = typeof linuxOpts === 'object' && Array.isArray(linuxOpts?.linuxXdgOpenPaths)
+    ? linuxOpts.linuxXdgOpenPaths : LINUX_XDG_OPEN_PATHS;
+  const linuxProbeMs = typeof linuxOpts === 'number' && Number.isFinite(linuxOpts) && linuxOpts >= 0
+    ? linuxOpts
+    : (typeof linuxOpts === 'object' && Number.isFinite(linuxOpts?.probeMs) && linuxOpts.probeMs >= 0
+      ? linuxOpts.probeMs : LINUX_BROWSER_PROBE_MS);
   return async url => {
     if (typeof url !== 'string' || !REVIEW_URL.test(url)) throw Object.assign(new Error('approval_unavailable'), { code: 'approval_unavailable' });
     if (platform === 'darwin') return runExec('/usr/bin/open', [url], { timeout: 5000 });
     if (platform === 'linux') {
       if (!env.DISPLAY && !env.WAYLAND_DISPLAY) throw Object.assign(new Error('approval_unavailable'), { code: 'approval_unavailable' });
-      const child = spawnProc('xdg-open', [url], { detached: true, stdio: 'ignore' });
-      child?.on?.('error', () => {});
-      child?.unref?.();
-      return;
+      const xdgOpen = resolveLinuxXdgOpen(hasExecutable, linuxXdgOpenPaths);
+      if (!xdgOpen) throw Object.assign(new Error('approval_unavailable'), { code: 'approval_unavailable' });
+      let child;
+      try { child = spawnProc(xdgOpen, [url], { detached: true, stdio: 'ignore' }); }
+      catch { throw Object.assign(new Error('approval_unavailable'), { code: 'approval_unavailable' }); }
+      return new Promise((resolveLaunch, rejectLaunch) => {
+        let settled = false;
+        let timer;
+        const cleanup = () => {
+          child?.off?.('error', onError);
+          child?.off?.('exit', onExit);
+          if (typeof child?.on === 'function') child.on('error', () => {});
+        };
+        const failLaunch = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          cleanup();
+          rejectLaunch(Object.assign(new Error('approval_unavailable'), { code: 'approval_unavailable' }));
+        };
+        const succeedLaunch = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          cleanup();
+          child?.unref?.();
+          resolveLaunch(undefined);
+        };
+        const onError = () => failLaunch();
+        const onExit = (code, signal) => {
+          if (code === 0 && !signal) succeedLaunch();
+          else failLaunch();
+        };
+        if (typeof child?.on === 'function' && typeof child?.emit === 'function') {
+          timer = setTimeout(succeedLaunch, linuxProbeMs);
+          timer.unref?.();
+          child.on('error', onError);
+          child.on('exit', onExit);
+        } else {
+          succeedLaunch();
+        }
+      });
     }
     if (platform === 'win32') {
       const root = env?.SystemRoot ?? env?.SYSTEMROOT;
@@ -282,29 +376,65 @@ function raceWithSignal(work, feedbackSignal) {
 
 function passphraseDisplay({ wallet, reason }) {
   return {
-    lang: 'tr',
-    title: 'Aigora — cüzdan kilidi aç (yerel)',
-    rows: [['Cüzdan', wallet], ['İşlem', reason]],
-    prompt: 'Keystore parolası',
-    submit: 'Kilidi aç',
-    cancel: 'İptal',
-    submitted: 'Gönderildi',
-    cancelled: 'İptal edildi',
-    unavailable: 'Kullanılamıyor',
+    lang: 'en',
+    title: 'Aigora — unlock local wallet',
+    rows: [['Wallet', sanitizeDisplayText(wallet, 80)], ['Action', sanitizeDisplayText(reason, 160)]],
+    prompt: 'Keystore passphrase',
+    submit: 'Unlock',
+    cancel: 'Cancel',
+    submitted: 'Passphrase submitted — you can close this tab.',
+    cancelled: 'Cancelled — you can close this tab.',
+    unavailable: 'Unlock unavailable — you can close this tab.',
   };
 }
 
+function applyLayerBFeedbackPrompt(status, amountAtomic, context) {
+  if (!['canonical', 'finalized', 'settled'].includes(status.payment) || status.state === 'paid_pending') return;
+  const layerB = evaluateLayerBFeedbackPrompt({
+    amountAtomic,
+    delivered: !status.error && status.state === 'delivered',
+    failed: Boolean(status.error) || status.state === 'recoverable_error',
+  });
+  if (layerB.prompt) {
+    context.feedbackPrompt = {
+      reason: layerB.reason,
+      anchorFunding: layerB.anchorFunding,
+      optionalTool: layerB.optionalTool,
+    };
+  }
+}
+
+function validApiKey(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && trimmed.length <= 512 && /^[A-Za-z0-9_-]+$/.test(trimmed) ? trimmed : null;
+}
+
 /** `rpc` and `select` serve the Sepolia row; `mainnet` ({rpc, select}) serves the Celo Mainnet row.
- * @param {{home?:string, rpc?:any, now?:()=>number, select?:Function, mainnet?:{rpc:any, select:Function}, fetchImpl?:typeof fetch, signer?:any, profiles?:any[], clients?:readonly string[], refusedClients?:readonly string[], env?:Record<string,string|undefined>, openDecision?:typeof openNodeHumanDecision, openPassphrase?:typeof openNodeHumanPassphrase, showBrowser?:(url:string)=>unknown, receiptFeedbackUrl?:string, submitReceiptFeedback?:(payload:any)=>Promise<{status:string}|void>, feedbackDnsLookup?:Function, feedbackHttpsRequest?:Function}} [deps] */
+ * @param {{home?:string, rpc?:any, now?:()=>number, select?:Function, mainnet?:{rpc:any, select:Function}, fetchImpl?:typeof fetch, signer?:any, profiles?:any[], clients?:readonly string[], refusedClients?:readonly string[], env?:Record<string,string|undefined>, openDecision?:typeof openNodeHumanDecision, openPassphrase?:typeof openNodeHumanPassphrase, showBrowser?:(url:string)=>unknown, receiptFeedbackUrl?:string, submitReceiptFeedback?:(payload:any, opts?:{signal?:AbortSignal})=>Promise<{status:string}|void>, feedbackDnsLookup?:Function, feedbackHttpsRequest?:Function}} [deps] */
 export function createServer({ home = undefined, rpc = undefined, now = Date.now, select = undefined, mainnet = undefined, fetchImpl = undefined,
-  signer = undefined, profiles = PROFILES, clients = CLIENTS, refusedClients = REFUSED_CLIENTS, env = {}, openDecision = openNodeHumanDecision,
-  openPassphrase = openNodeHumanPassphrase, showBrowser = openBrowserFor(process.platform, env),
+  signer = undefined, profiles = PROFILES, clients = CLIENTS, refusedClients = REFUSED_CLIENTS, env = undefined, openDecision = openNodeHumanDecision,
+  openPassphrase = openNodeHumanPassphrase, showBrowser = openBrowserFor(process.platform, env ?? {}),
   receiptFeedbackUrl = undefined, submitReceiptFeedback = undefined, feedbackDnsLookup = undefined, feedbackHttpsRequest = undefined } = {}) {
   const effectiveFetch = fetchImpl ?? globalThis.fetch;
   const dir = payDir(home);
   const feedbackEndpoint = parseReceiptFeedbackUrl(receiptFeedbackUrl);
   const server = new McpServer({ name: 'aigora-pay', version: '0.0.0' });
+  // Work around @modelcontextprotocol/sdk Protocol._oncancel treating numeric JSON-RPC id 0 as falsy (`if (!requestId)`).
+  server.server.setNotificationHandler(CancelledNotificationSchema, notification => {
+    const reqId = notification.params?.requestId;
+    if (reqId === undefined || reqId === null) return;
+    server.server._requestHandlerAbortControllers?.get(reqId)?.abort(notification.params?.reason);
+  });
   const processUuid = randomUUID();
+  const pendingFeedback = new Set();
+  const completedFeedback = [];
+  const MAX_COMPLETED_FEEDBACK = 32;
+  const feedbackAbort = new AbortController();
+  function recordFeedbackOutcome(outcome) {
+    completedFeedback.push(outcome);
+    if (completedFeedback.length > MAX_COMPLETED_FEEDBACK) completedFeedback.shift();
+  }
   const depsFor = row => row?.name === ROW.name ? { rpc, select }
     : row?.name === MAINNET.name || Object.hasOwn(LEGACY_ROWS, row?.name) ? mainnet : undefined;
   const allowedHost = () => {
@@ -323,6 +453,47 @@ export function createServer({ home = undefined, rpc = undefined, now = Date.now
   let store;
   const openStore = () => (store ??= createNodeDirectStore({ directory: join(dir, 'store'), lockTimeoutMs: 30_000 })
     .catch(error => { store = undefined; throw error; }));
+
+  /** Launch optional Layer A receipt attestation strictly off the buy_service response critical path.
+   * Always routes live HTTP submission through DNS-pinned postPinnedReceiptFeedback (never fetchImpl). */
+  function launchReceiptFeedback({ typedData, rowId }) {
+    let task;
+    task = (async () => {
+      const timeoutController = new AbortController();
+      const timer = setTimeout(() => timeoutController.abort(), FEEDBACK_TIMEOUT_MS);
+      timer.unref?.();
+      const feedbackSignal = AbortSignal.any([feedbackAbort.signal, timeoutController.signal]);
+      let outcome = { status: 'failed' };
+      try {
+        const signature = await raceWithSignal(() => signer.attestReceipt(typedData, rowId), feedbackSignal);
+        const payload = serializeReceiptFeedbackPayload({ typedData, signature });
+        if (typeof submitReceiptFeedback === 'function') {
+          const out = await raceWithSignal(() => submitReceiptFeedback(payload, { signal: feedbackSignal }), feedbackSignal);
+          outcome = { status: out?.status === 'duplicate' ? 'duplicate' : out?.status === 'failed' ? 'failed' : 'submitted' };
+        } else if (feedbackEndpoint !== null) {
+          const resp = await raceWithSignal(() => postPinnedReceiptFeedback(feedbackEndpoint, payload, {
+            signal: feedbackSignal,
+            ...(feedbackDnsLookup ? { dnsLookup: feedbackDnsLookup } : {}),
+            ...(feedbackHttpsRequest ? { httpsRequest: feedbackHttpsRequest } : {}),
+          }), feedbackSignal);
+          const statusCode = resp.status;
+          outcome = {
+            status: statusCode === 201 || statusCode === 200 ? 'submitted'
+              : statusCode === 409 ? 'duplicate' : 'failed',
+          };
+        }
+      } catch {
+        outcome = { status: 'failed' };
+      } finally {
+        clearTimeout(timer);
+        recordFeedbackOutcome(outcome);
+        pendingFeedback.delete(task);
+      }
+      return outcome;
+    })();
+    pendingFeedback.add(task);
+    return task;
+  }
 
   /** Paying flows: a pinned host (never claude-ai/claude-desktop), then an existing wallet. Every error leaves as a code. */
   async function withWallet(work, { allowLegacy = false } = {}) {
@@ -358,7 +529,7 @@ export function createServer({ home = undefined, rpc = undefined, now = Date.now
       const presenceRemaining = Math.min(PAGE_LIFETIME, untilMs - 60_000 - now());
       if (presenceRemaining < MIN_PAGE_TIME) return 'quote_window_too_short';
       let entered = await openPassphrase({
-        display: passphraseDisplay({ wallet: currentPolicy.wallet, reason: 'zorunlu ödeme onayı' }),
+        display: passphraseDisplay({ wallet: currentPolicy.wallet, reason: 'required payment approval' }),
         expiresAtMs: Date.now() + presenceRemaining,
         showBrowser,
         signal,
@@ -422,11 +593,36 @@ export function createServer({ home = undefined, rpc = undefined, now = Date.now
           context.rowId = rowId;
           return true;
         },
-        createSigner: async ({ owner }) => ({ address: owner.wallet, signTypedData: async data => { aborted(context); return signer.sign(data, context.rowId); } }),
-        /** AD-6: the balance must cover this amount plus every signed authorization still in flight. */
-        async checkFunding({ owner, binding }) {
-          const balance = await usdcBalance(context.rpc, owner.wallet, context.row);
-          return balance !== null && BigInt(balance) >= BigInt(binding.amount) + BigInt(ledger.inFlightAtomic(owner.wallet));
+        createSigner: async ({ owner }) => ({
+          address: owner.wallet,
+          signTypedData: async data => {
+            aborted(context);
+            try { return await signer.sign(data, context.rowId); }
+            catch (error) {
+              if (error?.code === 'wallet_locked') fileUnlocked = null;
+              throw error;
+            }
+          },
+        }),
+        /** AD-6: the balance must cover this amount plus the union of live in-flight rows before and after balanceOf
+         * so a competing payment settling mid-RPC cannot disappear from in-flight while balanceOf reflects pre-settlement state.
+         * Distinguishes RPC read failures/timeouts (`rpc_unavailable`) from insufficient balance (`funding_unavailable`). */
+        async checkFunding({ owner, binding, signal }) {
+          aborted(context);
+          const fundingSignal = signal && context.signal
+            ? AbortSignal.any([signal, context.signal])
+            : (signal ?? context.signal);
+          const before = ledger.inFlightRows(owner.wallet, { excludeRowId: context.rowId });
+          const balance = await usdcBalance(context.rpc, owner.wallet, context.row, { signal: fundingSignal });
+          aborted(context);
+          if (balance === null) throw new Error('rpc_unavailable');
+          const after = ledger.inFlightRows(owner.wallet, { excludeRowId: context.rowId });
+          const union = new Map();
+          for (const row of before) union.set(row.id, BigInt(row.amount));
+          for (const row of after) union.set(row.id, BigInt(row.amount));
+          let inFlight = 0n;
+          for (const amt of union.values()) inFlight += amt;
+          return BigInt(balance) >= BigInt(binding.amount) + inFlight;
         },
       } : { confirm: async details => details.kind === 'disclosure' && !context.signal?.aborted && details.target === context.target }) });
   }
@@ -436,11 +632,13 @@ export function createServer({ home = undefined, rpc = undefined, now = Date.now
   async function buy(args, signal, requestId) {
     return withWallet(async (ledger, policy, row, deps) => {
       if (hasNetworkMismatch(args.agentDocId, policy.chainId)) return { code: 'network_mismatch' };
+      const target = targetOf(requestId);
+      if (!target) return { code: 'target_unavailable' };
       const reference = { agentDocId: args.agentDocId, serviceDocId: args.serviceDocId };
       const selected = await deps.select(reference);
       if (selected.code) return { code: selected.code };
       const context = { reference, ...selected, rowIds: [], decision: null, input: args.input, inputSha256: inputDigest(args.input),
-        signal, wallet: policy.wallet, target: targetOf(requestId), row, rpc: deps.rpc, select: deps.select };
+        signal, wallet: policy.wallet, target, row, rpc: deps.rpc, select: deps.select };
       const continuation = await continuationFor(ledger, { [selected.alias]: selected.candidate }, context, true);
       const request = { serviceKey: selected.alias, input: args.input };
       const existing = await continuation.get(request);
@@ -448,19 +646,21 @@ export function createServer({ home = undefined, rpc = undefined, now = Date.now
       if (!args.repeat && (existing.error ? existing.error !== 'purchase_not_found' : !payable(existing))) {
         return withResult(continuation, request, existing, {});
       }
-      // From here this call may pay. The key was read once at program open; a payment never prompts for it.
-      if (!await keyReady()) return { code: 'wallet_locked' };
-      if (args.repeat) {
-        const again = await continuation.buyAgain(request);
-        if (again.error) return report(again, context);
-        context.decision = null;
-      }
+      // Pre-unlock policy checks run before lazy file-keystore unlock so rejected calls never spam passphrase prompts.
       if (ledger.purchaseExists({ wallet: policy.wallet, seller: reference.agentDocId, serviceDocId: reference.serviceDocId,
         inputSha256: context.inputSha256, alias: selected.alias, service: selected.candidate.service, version: selected.candidate.version })) {
         return { code: 'purchase_exists' };
       }
       const dry = ledger.check(evaluate({ row, kind: 'payment', context, profiles }));
       if (dry.result === 'stop') return refusal(verdict(dry));
+      // From here this call may pay. Non-file OS keystores unlocked at program open; file keystores unlock lazily & retryably (P3).
+      const lockErr = await ensureKeyReady(policy, signal);
+      if (lockErr) return { code: lockErr };
+      if (args.repeat) {
+        const again = await continuation.buyAgain(request);
+        if (again.error) return report(again, context);
+        context.decision = null;
+      }
       let status = await continuation.prepare(request);
       // An unsigned quote closed unpaid under changed terms asks again (Story 4.6).
       if (status.error === 'selection_stale') status = await continuation.refreshTerms(request);
@@ -478,101 +678,92 @@ export function createServer({ home = undefined, rpc = undefined, now = Date.now
       const payStartedAt = now();
       try { status = await continuation.pay(request); } finally { ledger.release(context.rowIds); }
       const latencyMs = Math.max(0, Math.min(3_600_000, Math.round(now() - payStartedAt)));
-      if (status.purchaseId && status.payment) ledger.setOutcome(status.purchaseId, status.payment);
-      // Provisional AD-406 Layer A: best-effort 0-CELO-gas EIP-712 receipt attestation after settled delivery.
-      // Runs BEFORE continuation.disclose() with a TTL-bounded timeout so client cancellation during Layer A
-      // never consumes disclosure and the paid result stays recoverable via get_purchase.
-      // directBuyer already validated PAYMENT-RESPONSE (payer, network, amount, txHash), HTTP 200, and response schema;
-      // latencyMs reflects end-to-end continuation.pay() turnaround.
+      let priv = null;
+      let paymentTxHash = null;
+      if (status.purchaseId && status.payment) {
+        if (['canonical', 'finalized', 'settled'].includes(status.payment)) {
+          const candidatePriv = await continuation.getPrivate(request).catch(() => null);
+          if (candidatePriv?.purchaseId === status.purchaseId) priv = candidatePriv;
+        }
+        paymentTxHash = typeof priv?.paymentTransactionHash === 'string' && TX_HASH.test(priv.paymentTransactionHash)
+          ? priv.paymentTransactionHash.toLowerCase() : null;
+        ledger.setOutcome(status.purchaseId, status.payment, paymentTxHash ?? undefined);
+      }
+      if (signal?.aborted) return { purchaseId: status.purchaseId, code: 'request_aborted' };
+      // Disclose the paid result IMMEDIATELY bound to status.purchaseId; optional Layer A feedback runs off the critical path.
+      const disclosed = !status.error && status.state === 'delivered'
+        ? await continuation.disclose(request, { purchaseId: status.purchaseId })
+        : undefined;
+      // Provisional AD-406 Layer A + Provisional AD-408: best-effort 0-CELO-gas EIP-712 receipt attestation
+      // launched in the background after paid delivery so a slow/stalled signer or 5 s feedback POST can
+      // never delay, consume, or lose a one-shot paid result.
       if (
         !status.error && status.state === 'delivered' && ['canonical', 'finalized'].includes(status.payment)
         && (typeof submitReceiptFeedback === 'function' || feedbackEndpoint !== null)
         && typeof signer?.attestReceipt === 'function' && context.rowId !== undefined && !signal?.aborted
+        && paymentTxHash !== null && context.wallet.toLowerCase() !== context.candidate.payTo.toLowerCase()
       ) {
         try {
-          const priv = await continuation.getPrivate(request);
-          const txHash = priv?.paymentTransactionHash;
-          const resultExpiresAtMs = Number.isSafeInteger(priv?.resultExpiresAt) ? priv.resultExpiresAt * 1000 : null;
-          const budgetMs = resultExpiresAtMs === null ? FEEDBACK_TIMEOUT_MS : Math.min(FEEDBACK_TIMEOUT_MS, resultExpiresAtMs - now() - 2_000);
-          if (!signal?.aborted && budgetMs >= 1_000 && typeof txHash === 'string' && TX_HASH.test(txHash)
-            && context.wallet.toLowerCase() !== context.candidate.payTo.toLowerCase()) {
-            const score = computeObjectiveReceiptScore({ httpStatus: 200, schemaValid: true, latencyMs });
-            const typedData = buildReceiptFeedbackTypedData({
-              chainId: context.candidate.chainId,
-              identityRegistry: context.candidate.identityRegistry,
-              agentId: context.candidate.registryAgentId,
-              serviceDocId: context.reference.serviceDocId,
-              paymentTxHash: txHash.toLowerCase(),
-              payer: context.wallet,
-              payTo: context.candidate.payTo,
-              amountAtomic: context.candidate.amount,
-              httpStatus: 200,
-              schemaValid: true,
-              latencyMs,
-              ...score,
-              issuedAt: Math.floor(now() / 1000),
-            });
-            const timeoutSignal = AbortSignal.timeout(budgetMs);
-            const feedbackSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
-            const signature = await raceWithSignal(() => signer.attestReceipt(typedData, context.rowId), feedbackSignal);
-            const payload = serializeReceiptFeedbackPayload({ typedData, signature });
-            let submitStatus = 'failed';
-            if (typeof submitReceiptFeedback === 'function') {
-              const out = await raceWithSignal(() => submitReceiptFeedback(payload, { signal: feedbackSignal }), feedbackSignal);
-              submitStatus = out?.status === 'duplicate' ? 'duplicate' : out?.status === 'failed' ? 'failed' : 'submitted';
-            } else if (feedbackEndpoint !== null) {
-              const resp = await raceWithSignal(() => postPinnedReceiptFeedback(feedbackEndpoint, payload, {
-                signal: feedbackSignal,
-                ...(feedbackDnsLookup ? { dnsLookup: feedbackDnsLookup } : {}),
-                ...(feedbackHttpsRequest ? { httpsRequest: feedbackHttpsRequest } : {}),
-              }), feedbackSignal);
-              const statusCode = resp.status;
-              submitStatus = statusCode === 201 || statusCode === 200 ? 'submitted'
-                : statusCode === 409 ? 'duplicate' : 'failed';
-            }
-            // Keep paymentTxHash out of model-visible output (matching directContinuation publicStatus boundary).
-            context.receiptAttestation = {
-              status: submitStatus,
-              value: score.value,
-              valueDecimals: score.valueDecimals,
-              tag1: score.tag1,
-              tag2: score.tag2,
-            };
-          }
+          const score = computeObjectiveReceiptScore({ httpStatus: 200, schemaValid: true, latencyMs });
+          const typedData = buildReceiptFeedbackTypedData({
+            chainId: context.candidate.chainId,
+            identityRegistry: context.candidate.identityRegistry,
+            agentId: context.candidate.registryAgentId,
+            serviceDocId: context.reference.serviceDocId,
+            paymentTxHash,
+            payer: context.wallet,
+            payTo: context.candidate.payTo,
+            amountAtomic: context.candidate.amount,
+            httpStatus: 200,
+            schemaValid: true,
+            latencyMs,
+            ...score,
+            issuedAt: Math.floor(now() / 1000),
+          });
+          // Keep paymentTxHash out of model-visible output (matching directContinuation publicStatus boundary).
+          context.receiptAttestation = {
+            status: 'queued',
+            value: score.value,
+            valueDecimals: score.valueDecimals,
+            tag1: score.tag1,
+            tag2: score.tag2,
+          };
+          launchReceiptFeedback({ typedData, rowId: context.rowId });
         } catch {
-          if (!signal?.aborted) context.receiptAttestation = { status: 'failed' };
+          context.receiptAttestation = { status: 'failed' };
         }
       }
-      if (signal?.aborted) return { purchaseId: status.purchaseId, code: 'request_aborted' };
       // Provisional AD-406 Layer B: exception-only quality prompt (> $0.50 USDC or settled post-payment failure).
       // Unpaid/unknown/transient paid_pending outcomes and routine <= $0.50 ($0.01) delivered calls stay silent.
-      if (['canonical', 'finalized', 'settled'].includes(status.payment) && status.state !== 'paid_pending') {
-        const layerB = evaluateLayerBFeedbackPrompt({
-          amountAtomic: context.candidate.amount,
-          delivered: !status.error && status.state === 'delivered',
-          failed: Boolean(status.error) || status.state === 'recoverable_error',
-        });
-        if (layerB.prompt) {
-          context.feedbackPrompt = {
-            reason: layerB.reason,
-            anchorFunding: layerB.anchorFunding,
-            optionalTool: layerB.optionalTool,
-          };
-        }
-      }
-      return withResult(continuation, request, status, context);
+      applyLayerBFeedbackPrompt(status, context.candidate.amount, context);
+      return withResult(continuation, request, status, context, disclosed);
     });
   }
   /** get_purchase (Story 4.7): same-ID recovery with no signer; retained bindings first, then the fresh candidate. */
   async function getPurchase(args, signal, requestId) {
     return withWallet(async (ledger, policy, row, deps) => {
       if (hasNetworkMismatch(args.agentDocId, policy.chainId)) return { code: 'network_mismatch' };
-      const context = { signal, target: targetOf(requestId), rowIds: [], decision: null, row };
+      const target = targetOf(requestId);
+      if (!target) return { code: 'target_unavailable' };
+      const context = { signal, target, rowIds: [], decision: null, row };
       const recover = async (key, binding) => {
         const continuation = await continuationFor(ledger, { [key]: binding }, context), request = { serviceKey: key, input: args.input };
         const status = await continuation.recover(request);
-        if (status.purchaseId && status.payment) ledger.setOutcome(status.purchaseId, status.payment);
-        return status.error === 'purchase_not_found' ? null : withResult(continuation, request, status, {});
+        if (status.error === 'purchase_not_found') return null;
+        if (status.purchaseId && status.payment) {
+          let settledTxHash;
+          if (['canonical', 'finalized', 'settled'].includes(status.payment)) {
+            const priv = await continuation.getPrivate(request).catch(() => null);
+            if (priv?.purchaseId === status.purchaseId
+              && typeof priv.paymentTransactionHash === 'string' && TX_HASH.test(priv.paymentTransactionHash)) {
+              settledTxHash = priv.paymentTransactionHash.toLowerCase();
+            }
+          }
+          ledger.setOutcome(status.purchaseId, status.payment, settledTxHash);
+        }
+        const reportContext = {};
+        applyLayerBFeedbackPrompt(status, status.terms?.amount ?? binding.amount, reportContext);
+        return withResult(continuation, request, status, reportContext);
       };
       for (const { alias: key, binding } of ledger.retainedBindings(policy.wallet, args.agentDocId, args.serviceDocId)) {
         const found = await recover(key, binding);
@@ -583,20 +774,112 @@ export function createServer({ home = undefined, rpc = undefined, now = Date.now
     }, { allowLegacy: true });
   }
 
-  server.registerTool('wallet_status', { description: 'Status of the local payment wallet. Read-only.',
-    inputSchema: z.strictObject({}), annotations: { readOnlyHint: true } },
-    async () => text(allowedHost() ? await walletStatus({ home, depsFor, now, env }) : { code: 'host_unsupported' }));
-  server.registerTool('buy_service', { description: "Buy one reviewed service from a registered seller on the wallet's network with the local wallet, under its rules. A delivered result comes back once, as untrusted provider data.",
-    inputSchema: z.strictObject({ ...PURCHASE, repeat: z.literal(true).optional() }) }, async (args, extra) => text(await buy(args, extra.signal, extra.requestId)));
-  server.registerTool('get_purchase', { description: 'Status of an earlier purchase of the same service and input. Recovers it with no new payment; an unreleased result comes back once, as untrusted provider data.',
-    inputSchema: z.strictObject(PURCHASE) }, async (args, extra) => text(await getPurchase(args, extra.signal, extra.requestId)));
-  /** Owner Q4 (2026-10-29): "Keychain şifreni ödeme programı açılırken ve her zorunlu onayda sorar. Onay gerektirmeyen
-   * ödemelerde sormaz, çünkü program açık kaldığı sürece anahtarı bellekte tutar." serve() calls this once, after connect
-   * and without awaiting it: with a wallet set up, the signer reads the key once (the program-open prompt); with none,
-   * nothing starts. A failed or denied read leaves payments refusing with wallet_locked until the next start. */
+  server.registerTool('wallet_status', {
+    description: 'Status of the local payment wallet. Read-only.',
+    inputSchema: z.strictObject({}),
+    annotations: { readOnlyHint: true },
+  }, async (_args, extra) => text(allowedHost() ? await walletStatus({ home, depsFor, now, env, signal: extra?.signal }) : { code: 'host_unsupported' }));
+  server.registerTool('buy_service', {
+    description: "Buy one reviewed service from a registered seller on the wallet's network with the local wallet, under its rules. A delivered result comes back once, as untrusted provider data.",
+    inputSchema: z.strictObject({
+      ...PURCHASE,
+      repeat: z.literal(true).optional().describe('Set true only to explicitly buy the same service and input again after a prior finalized purchase.'),
+    }),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  }, async (args, extra) => text(await buy(args, extra.signal, extra.requestId)));
+  server.registerTool('get_purchase', {
+    description: 'Status of an earlier purchase of the same service and input. Recovers it with no new payment; an unreleased result comes back once, as untrusted provider data.',
+    inputSchema: z.strictObject(PURCHASE),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  }, async (args, extra) => text(await getPurchase(args, extra.signal, extra.requestId)));
+  /** Non-file OS keystores unlock once at program open (Owner Q4). File keystores (--keystore file) stay
+   * lazy on startup (Provisional AD-408 P3) and unlock on the first payable buy_service call with concurrency
+   * deduplication and full retry after cancel, timeout, abort, or wrong passphrase. */
   let unlocking = null;
+  let fileUnlocked = null;
+  let fileUnlockInFlight = null;
   const unlockAbort = new AbortController();
-  const keyReady = () => unlocking ?? Promise.resolve(false);
+
+  async function ensureKeyReady(policy, signal) {
+    if (!isFileKeystore(policy?.keychain?.service)) {
+      const ok = await (unlocking ?? Promise.resolve(false));
+      return ok ? null : 'wallet_locked';
+    }
+    if (signal?.aborted) return 'request_aborted';
+    if (unlockAbort.signal.aborted) return 'wallet_locked';
+    if (fileUnlocked && fileUnlocked.wallet === policy.wallet && fileUnlocked.epoch === policy.walletEpoch) {
+      return null;
+    }
+    while (fileUnlockInFlight && (
+      fileUnlockInFlight.abort.signal.aborted
+      || fileUnlockInFlight.wallet !== policy.wallet
+      || fileUnlockInFlight.epoch !== policy.walletEpoch
+    )) {
+      if (!fileUnlockInFlight.abort.signal.aborted) fileUnlockInFlight.abort.abort();
+      await fileUnlockInFlight.promise.catch(() => {});
+      if (signal?.aborted) return 'request_aborted';
+      if (unlockAbort.signal.aborted) return 'wallet_locked';
+      if (fileUnlocked && fileUnlocked.wallet === policy.wallet && fileUnlocked.epoch === policy.walletEpoch) {
+        return null;
+      }
+    }
+    if (!fileUnlockInFlight) {
+      const attemptAbort = new AbortController();
+      const combinedSignal = AbortSignal.any([unlockAbort.signal, attemptAbort.signal]);
+      const entry = { wallet: policy.wallet, epoch: policy.walletEpoch, waiters: new Set(), abort: attemptAbort, promise: null };
+      entry.promise = (async () => {
+        let entered = null;
+        try {
+          entered = await openPassphrase({
+            display: passphraseDisplay({ wallet: policy.wallet, reason: 'unlock wallet for payment' }),
+            expiresAtMs: Date.now() + PAGE_LIFETIME,
+            showBrowser,
+            signal: combinedSignal,
+          });
+          if (combinedSignal.aborted || !entered?.ok || typeof entered.passphrase !== 'string') return false;
+          await signer.unlock(entered.passphrase);
+          if (!unlockAbort.signal.aborted) {
+            fileUnlocked = { wallet: policy.wallet, epoch: policy.walletEpoch };
+          }
+          return !combinedSignal.aborted;
+        } catch {
+          return false;
+        } finally {
+          entered = null;
+          if (fileUnlockInFlight === entry) fileUnlockInFlight = null;
+        }
+      })();
+      fileUnlockInFlight = entry;
+    }
+    const current = fileUnlockInFlight;
+    const token = {};
+    current.waiters.add(token);
+    try {
+      return await new Promise(resolve => {
+        let done = false;
+        const finish = code => {
+          if (done) return;
+          done = true;
+          signal?.removeEventListener('abort', onAbort);
+          resolve(code);
+        };
+        const onAbort = () => {
+          current.waiters.delete(token);
+          if (current.waiters.size === 0) current.abort.abort();
+          finish('request_aborted');
+        };
+        if (signal?.aborted) { onAbort(); return; }
+        signal?.addEventListener('abort', onAbort, { once: true });
+        current.promise.then(
+          unlocked => finish(unlocked ? null : 'wallet_locked'),
+          () => finish('wallet_locked'),
+        );
+      });
+    } finally {
+      current.waiters.delete(token);
+    }
+  }
+
   server.startUnlock = () => {
     // Preflight: only a set-up wallet with a trusted, readable policy on a known row starts the signer. Any refusal or
     // error (an unsafe or unreadable file included) is contained here: nothing starts, readiness stays false, and
@@ -608,59 +891,69 @@ export function createServer({ home = undefined, rpc = undefined, now = Date.now
       currentPolicy = readPolicy(ledger.policyBytes()).value;
     } catch { return null; } finally { ledger?.close(); }
     if (isFileKeystore(currentPolicy?.keychain?.service)) {
-      unlocking = (async () => {
-        let entered = await openPassphrase({
-          display: passphraseDisplay({ wallet: currentPolicy.wallet, reason: 'ödeme programı açılışı' }),
-          expiresAtMs: Date.now() + PAGE_LIFETIME,
-          showBrowser,
-          signal: unlockAbort.signal,
-        });
-        if (!entered?.ok || typeof entered.passphrase !== 'string') return false;
-        try {
-          await signer.unlock(entered.passphrase);
-          return true;
-        } catch {
-          return false;
-        } finally {
-          entered = null;
-        }
-      })();
-      return unlocking;
+      // Provisional AD-408 P3: never open a surprise browser passphrase page at MCP client startup.
+      unlocking = null;
+      return null;
     }
     unlocking = Promise.resolve().then(() => signer.unlock()).then(() => true, () => false);
     return unlocking;
   };
   server.isAdmittedHost = allowedHost;
+  /** Non-MCP lifecycle helper: drains all in-flight background Layer A feedback tasks and returns their settled outcomes. */
+  server.waitForFeedback = async () => {
+    while (pendingFeedback.size > 0) await Promise.all([...pendingFeedback]);
+    return completedFeedback.splice(0);
+  };
   const closeServer = server.close.bind(server);
   server.close = async () => {
     unlockAbort.abort();
+    fileUnlocked = null;
+    feedbackAbort.abort();
+    while (pendingFeedback.size > 0) await Promise.allSettled([...pendingFeedback]);
+    completedFeedback.length = 0;
     return closeServer();
   };
   return server;
 }
 
-/** The row's discovery MCP, connected on first use (get_agent_profile only). */
-function rowMcp(row = ROW) {
+/** The row's discovery MCP, connected on first use (get_agent_profile only).
+ * When a valid AIGORA_API_KEY is provided, sends it as a Bearer header ONLY to `row.mcpUrl`. */
+export function rowMcp(row = ROW, apiKey = null, createTransport = (url, options) => new StreamableHTTPClientTransport(url, options)) {
   let connected;
+  const key = validApiKey(apiKey);
+  const requestInit = key ? { headers: { authorization: `Bearer ${key}` } } : undefined;
   return { async callTool(params, schema, options) {
     connected ??= (async () => {
       const client = new Client({ name: 'aigora-pay', version: '0.0.0' });
-      await client.connect(new StreamableHTTPClientTransport(new URL(row.mcpUrl)));
+      await client.connect(createTransport(new URL(row.mcpUrl), requestInit ? { requestInit } : undefined));
       return client;
     })().catch(error => { connected = undefined; throw error; });
     return (await connected).callTool(params, schema, options);
   } };
 }
 
+/** Scope an AIGORA_API_KEY strictly to the matching deployment origin:
+ * when AIGORA_MCP_URL is unset, only MAINNET receives it; when set, only the origin-matching row receives it. */
+export function apiKeyForRow(row, rawApiKey, rawMcpUrl = undefined) {
+  const key = validApiKey(rawApiKey);
+  if (!key || !row?.mcpUrl) return null;
+  if (typeof rawMcpUrl === 'string' && rawMcpUrl.trim()) {
+    let targetOrigin;
+    try { targetOrigin = new URL(rawMcpUrl.trim()).origin; } catch { return null; }
+    return new URL(row.mcpUrl).origin === targetOrigin ? key : null;
+  }
+  return row.name === MAINNET.name ? key : null;
+}
+
 export function serve({ env = {} } = {}) {
   const home = resolvePayHome(env);
   const dir = payDir(home);
   const readPublicDocument = createNodeDirectDocumentReader();
-  const rpc = publicClient(), select = createSelection({ mcp: rowMcp(), rpc, readPublicDocument, liveCatalog: true });
+  const rpc = publicClient(), select = createSelection({ mcp: rowMcp(ROW, apiKeyForRow(ROW, env.AIGORA_API_KEY, env.AIGORA_MCP_URL)), rpc, readPublicDocument, liveCatalog: true });
   const mainnetRpc = publicClient(MAINNET);
-  const mainnet = { rpc: mainnetRpc, select: createSelection({ row: MAINNET, mcp: rowMcp(MAINNET), rpc: mainnetRpc, readPublicDocument, liveCatalog: true }) };
+  const mainnet = { rpc: mainnetRpc, select: createSelection({ row: MAINNET, mcp: rowMcp(MAINNET, apiKeyForRow(MAINNET, env.AIGORA_API_KEY, env.AIGORA_MCP_URL)), rpc: mainnetRpc, readPublicDocument, liveCatalog: true }) };
   const signerCwd = existsSync(dir) ? dir : (existsSync(home) ? home : undefined);
-  const signer = signerClient(SIGNER, { env, ...(signerCwd ? { cwd: signerCwd } : {}) });
+  const signer = signerClient(SIGNER, { env: scrubSignerEnv(env), ...(signerCwd ? { cwd: signerCwd } : {}) });
   const server = createServer({ home, rpc, select, mainnet, signer, env, receiptFeedbackUrl: env.AIGORA_RECEIPT_FEEDBACK_URL });
   server.server.oninitialized = () => { if (server.isAdmittedHost()) server.startUnlock(); };
   process.stdin.once('end', () => { signer.close(); server.close().catch(() => {}); });
@@ -730,7 +1023,7 @@ export function createSelection({ row = ROW, mcp, rpc, readPublicDocument, profi
       if (!profile || profile.registration_pending === true || profile.listed === false) return null;
       // S5 (OA-314 / OA-453 Rule 3 on Mainnet): the profile's Self Agent ID, verified, in this row's Self registry.
       const identity = profile.self_agent_identity;
-      seller = { name: typeof profile.name === 'string' ? profile.name.slice(0, 120) : '' };
+      seller = { name: sanitizeDisplayText(profile.name, 120) };
       selfAgent = { id: typeof identity?.self_agent_id === 'string' ? identity.self_agent_id : null,
         idVerified: identity?.verified === true && typeof identity?.self_agent_id === 'string',
         registryListed: !!row.selfRegistry && String(identity?.registry ?? '').toLowerCase() === row.selfRegistry.toLowerCase() };

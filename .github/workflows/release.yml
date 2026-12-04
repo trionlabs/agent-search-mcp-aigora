@@ -54,9 +54,13 @@ jobs:
       - run: npm --prefix packages/sdk ci --ignore-scripts
       - run: npm --prefix packages/pay ci --ignore-scripts
       - run: npm --prefix packages/mcp ci --ignore-scripts
+      - run: npm --prefix packages/sdk audit --audit-level=high
+      - run: npm --prefix packages/pay audit --audit-level=high
+      - run: npm --prefix packages/mcp audit --audit-level=high
       - run: npm run typecheck
       - run: npm test
       - run: npm run verify:release
+      - run: npm run test:plugin
       - name: Pack the exact tarball to publish
         working-directory: packages/mcp
         run: |
@@ -79,10 +83,11 @@ jobs:
       contents: read
       id-token: write
     steps:
+      # Omit registry-url so setup-node does not write a dummy //registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}
+      # into .npmrc; pure OIDC trusted publishing exchanges GitHub's id-token directly with registry.npmjs.org.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.21.0
-          registry-url: https://registry.npmjs.org
       - name: npm supports trusted publishing
         run: node -e 'const [a,b,c]=process.argv[1].split(".").map(Number);if(a<11||(a===11&&(b<5||(b===5&&c<1))))throw Error("npm "+process.argv[1]+" < 11.5.1")' "$(npm -v)"
       # The committed evidence, read independently of the artifact: only packages/mcp/release/ at the tag commit, as data.
@@ -110,15 +115,18 @@ jobs:
       # --provenance makes a publish from a private repository fail instead of shipping without provenance.
       - name: Publish (OIDC, provenance)
         working-directory: out
-        run: npm publish "./$(node -p 'require(process.env.EVIDENCE).filename')" --access public --provenance
+        run: npm publish "./$(node -p 'require(process.env.EVIDENCE).filename')" --access public --provenance --registry https://registry.npmjs.org
       - name: Readback
         run: |
           V="${GITHUB_REF_NAME#v}"
+          want="$(node -p 'require(process.env.EVIDENCE).integrity')"
+          [[ "$want" =~ ^sha512-[A-Za-z0-9+/]+=*$ ]] || { echo "invalid evidence integrity"; exit 1; }
           for i in 1 2 3 4 5 6; do
             got="$(npm view "@aigora/mcp@$V" dist.integrity 2>/dev/null)" && [ -n "$got" ] && break
             sleep 10
           done
-          test "$got" = "$(node -p 'require(process.env.EVIDENCE).integrity')"
+          [[ "$got" =~ ^sha512-[A-Za-z0-9+/]+=*$ ]] || { echo "invalid registry integrity"; exit 1; }
+          test "$got" = "$want"
           npm view "@aigora/mcp@$V" dist.attestations.provenance.predicateType | grep -q 'slsa.dev/provenance'
 
   readback:

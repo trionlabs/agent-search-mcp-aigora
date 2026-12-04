@@ -352,9 +352,9 @@ test('workspace_layout_frozen_npm_inputs_and_roster', async (t) => {
   assert.equal(ok.baseCommit, base);
   assert.equal(ok.filesChecked, 6);
 
-  // Published @aigora/mcp manifest stays 0.2.1 and excludes plugins/ and .github/.
+  // Published @aigora/mcp manifest stays 0.3.0 and excludes plugins/ and .github/.
   const mcpPkg = JSON.parse(await readFile(join(ROOT, 'packages/mcp/package.json'), 'utf8'));
-  assert.equal(mcpPkg.version, '0.2.1');
+  assert.equal(mcpPkg.version, '0.3.0');
   assert(!mcpPkg.files.includes('plugins/'));
   assert(!mcpPkg.files.includes('.github/'));
 

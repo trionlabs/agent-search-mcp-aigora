@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
-import { NON_DARWIN_DISCLOSURE, R5, RISK, caps, freeze, gate, payEntry, riskFor, status, unfreeze, wallet } from '../src/cli.js';
+import { NON_DARWIN_DISCLOSURE, R5, RISK, caps, freeze, gate, payEntry, payEntryArgv, riskFor, status, unfreeze, wallet } from '../src/cli.js';
 import { openLedger } from '../src/ledger.js';
 import { fakeSecurity } from './helpers/fakeSecurity.js';
 import { createKeyStore } from '../src/keychain.js';
@@ -22,20 +22,26 @@ describe('Stories 1.2 and 1.3: pinned pay entries the human runs', () => {
   it('maps claude-code to its own user-scope stdio mcp add, pinned to this checkout', () => {
     expect(payEntry('claude-code')).toEqual([`claude mcp add --transport stdio --scope user aigora-pay -- node --disable-sigusr1 ${bin} serve`]);
   });
-  it('maps codex to its mcp add plus the tool_timeout_sec line for the human to add', () => {
+  it('maps codex to its mcp add plus the tool_timeout_sec line for the human to add under the existing section', () => {
     expect(payEntry('codex')).toEqual([`codex mcp add aigora-pay -- node --disable-sigusr1 ${bin} serve`,
-      'Add these lines to ~/.codex/config.toml yourself:', '[mcp_servers.aigora-pay]', 'tool_timeout_sec = 330']);
+      'Add `tool_timeout_sec = 330` under the existing `[mcp_servers.aigora-pay]` section in ~/.codex/config.toml yourself.']);
+  });
+  it('maps openclaw to its ~/.openclaw/openclaw.json entry with null argv', () => {
+    expect(payEntryArgv('openclaw')).toBeNull();
+    const lines = payEntry('openclaw');
+    expect(lines[0]).toContain('~/.openclaw/openclaw.json');
+    expect(JSON.parse(lines[1])).toEqual({ 'aigora-pay': { command: 'node', args: ['--disable-sigusr1', bin, 'serve'] } });
   });
   it('quotes a checkout path that needs it', () => {
     expect(payEntry('codex', "/Users/a b/it's/bin/aigora-pay.js")[0]).toBe(`codex mcp add aigora-pay -- node --disable-sigusr1 '/Users/a b/it'\\''s/bin/aigora-pay.js' serve`);
   });
   it('never floats, and writes no permission or approval rule', () => {
-    for (const line of [...payEntry('claude-code'), ...payEntry('codex')]) {
+    for (const line of [...payEntry('claude-code'), ...payEntry('codex'), ...payEntry('openclaw')]) {
       expect(line).not.toMatch(/@latest|npx|--approval|approval_mode|allowedTools|mcp__|permission/);
     }
   });
-  it.each(['claude-desktop', 'claude.ai', 'openclaw', 'cursor', '', undefined])('refuses %j with a plain reason', client => {
-    expect(() => payEntry(client)).toThrow(/^host_unsupported: .+/);
+  it.each(['claude-desktop', 'claude.ai', 'cursor', '', undefined])('refuses %j with a plain reason naming supported hosts and read-only clients', client => {
+    expect(() => payEntry(client)).toThrow(/^host_unsupported: .*claude-code, codex, or openclaw.*read\/intent-only/);
   });
 });
 
@@ -47,7 +53,7 @@ describe('Story 2.2: aigora-pay status', () => {
   it('shows the wallet_status fields plus the approved sellers, and no secret', async () => {
     const dir = payDir(), ledger = seed(dir, policy(), { now: () => NOW });
     const { rowId } = ledger.reserve(evaluate({ row: ROW, kind: 'payment', context: context(), profiles: PROFILES, details: details() }), record({ human: true }));
-    ledger.markSigned({ rowId, nonce: details().nonce, payTo: context().candidate.payTo, amount: '50000', chainId: 11142220 }, recheck(ROWS));
+    ledger.markSigned({ rowId, nonce: details().nonce, payTo: context().candidate.payTo, amount: '50000', chainId: 11142220, validAfter: '0', validBefore: details().validBefore }, recheck(ROWS));
     const stdout = capture();
     expect(await status({ dir, rpc: rpc(), out: stdout, now: () => NOW })).toBe(0);
     const shown = JSON.parse(stdout.text());
@@ -195,7 +201,7 @@ describe('Story 3.4: caps and renewal by my own command', () => {
   it('renews: the window starts now, the total restarts and seller approvals start fresh; nothing renews by itself', async () => {
     const { dir, ledger } = setup();
     const { rowId } = ledger.reserve(evaluate({ row: ROW, kind: 'payment', context: context(), profiles: PROFILES, details: details() }), record({ human: true }));
-    ledger.markSigned({ rowId, nonce: details().nonce, payTo: context().candidate.payTo, amount: '50000', chainId: 11142220 }, recheck(ROWS));
+    ledger.markSigned({ rowId, nonce: details().nonce, payTo: context().candidate.payTo, amount: '50000', chainId: 11142220, validAfter: '0', validBefore: details().validBefore }, recheck(ROWS));
     clock = NOW + 60_000;
     expect(pay(ledger)).toMatchObject({ result: 'auto' });
     clock = policy().validUntilMs;
@@ -219,9 +225,7 @@ describe('Story 3.4: caps and renewal by my own command', () => {
 describe('Story 2.1: wallet create from my own terminal (mainWallet: null, use-existing retired)', () => {
   const OURS = /^org\.aigora\.pay\.[0-9a-f]{16}$/;
   const last = x => JSON.parse(x.stdout.out.at(-1));
-  const decisionsUrl = new URL('../../../docs/decisions.md', import.meta.url);
-  const decisions = existsSync(decisionsUrl) ? readFileSync(decisionsUrl, 'utf8') : null;
-  function setup({ answers = ['evet'], io = {}, keyStore = undefined } = {}) {
+  function setup({ answers = ['yes'], io = {}, keyStore = undefined } = {}) {
     const dir = payDir(), fake = fakeSecurity(), store = keyStore === undefined ? createKeyStore({ bin: fake.bin, keychain: fake.keychain }) : keyStore;
     const hosts = [], stdout = capture(), queue = [...answers];
     const run = (argv, extra = {}) => wallet({ argv, dir, out: stdout, now: () => NOW, keyStore: store,
@@ -231,34 +235,43 @@ describe('Story 2.1: wallet create from my own terminal (mainWallet: null, use-e
   }
   const hex64 = /[0-9a-f]{64}/i;
 
-  it('prints R5 byte-equal to the OA-453 record, then the approved no-backup and non-darwin disclosures without Keychain contradictions', () => {
-    if (decisions !== null) expect(decisions.replaceAll('**', '')).toContain(R5);
+  it('prints honest English OA-453 R5, no-backup, and non-darwin disclosures without Keychain contradictions (P1)', () => {
+    expect(R5).toContain('2–5 USDC');
+    expect(R5).toContain('5 USDC cap');
+    expect(R5).toContain('0 USDC');
+    expect(R5).toContain('not a hard security wall');
+    expect(R5).toContain('non-custodial');
     expect(RISK.startsWith(R5)).toBe(true);
-    expect(RISK).toContain('Aigora anahtarı yedeklemez. Senin ayrı bir yedeğin yoksa, bilgisayar kaybolursa cüzdandaki paraya erişilemez.');
-    expect(RISK).toContain('"Her Zaman İzin Ver"e asla basma');
+    expect(RISK).toContain('Aigora does not back up this key.');
+    expect(RISK).toContain('Never click "Always Allow"');
+    expect(RISK).not.toMatch(/İzin Ver|Dürüst|anahtarı/);
     expect(riskFor('darwin', 'darwin')).toBe(RISK);
     for (const [plat, back] of [['linux', 'secret-tool'], ['linux', 'file'], ['win32', 'dpapi']]) {
       const shown = riskFor(plat, back);
       expect(shown).toContain(R5);
-      expect(shown).toContain('Aigora anahtarı yedeklemez.');
+      expect(shown).toContain('Aigora does not back up this key.');
       expect(shown).toContain(NON_DARWIN_DISCLOSURE);
-      expect(shown).toContain('gerçek bakiyenin tamamı');
-      expect(shown).not.toContain('İzin Ver');
+      expect(shown).toContain('entire actual balance');
+      expect(shown).not.toContain('Always Allow');
+      expect(shown).not.toMatch(/İzin Ver|Dürüst|anahtarı/);
     }
   });
-  it('makes the key in memory with mainWallet: null (no main-wallet prompt), stores via security -i on stdin, and writes defaults', async () => {
+  it('makes the key in memory with mainWallet: null, asks in English, accepts yes/YES/evet/EVET, and uses a single now() timestamp', async () => {
     const x = setup();
     const asked = [];
-    expect(await wallet({ argv: ['create', '--client', 'claude-code'], dir: x.dir, out: x.stdout, now: () => NOW, keyStore: x.store,
+    let tick = NOW;
+    expect(await wallet({ argv: ['create', '--client', 'claude-code'], dir: x.dir, out: x.stdout, now: () => tick++, keyStore: x.store,
       runHost: async command => { x.hosts.push(command); },
-      io: human({ ask: async q => { asked.push(q); return 'evet'; } }) })).toBe(0);
-    expect(asked).toEqual(["Okudum; devam etmek için 'evet' yaz: "]);
+      io: human({ ask: async q => { asked.push(q); return 'yes'; } }) })).toBe(0);
+    expect(asked).toEqual(["I have read this; type 'yes' to continue: "]);
     expect(x.stdout.text()).not.toMatch(/Ana cüzdan|mainWallet|main wallet/i);
     const ledger = openLedger(x.dir, { now: () => NOW });
     const created = readPolicy(readFileSync(join(x.dir, 'policy.json'))).value;
-    expect(created).toMatchObject({ version: 1, network: 'celo-sepolia-rc', chainId: 11142220, mainWallet: null,
-      caps: { perCallAtomic: '100000', dailyAtomic: '1000000', totalAtomic: '5000000' }, validFromMs: NOW,
-      validUntilMs: NOW + 7 * 86_400_000, burst: { count: 5, windowSeconds: 60 }, keychain: { service: expect.stringMatching(OURS), account: created.wallet } });
+    expect(created).toMatchObject({ version: 1, network: 'celo-mainnet', chainId: 42220, mainWallet: null,
+      caps: { perCallAtomic: '100000', dailyAtomic: '1000000', totalAtomic: '5000000' },
+      burst: { count: 5, windowSeconds: 60 }, keychain: { service: expect.stringMatching(OURS), account: created.wallet } });
+    // Single now() call guarantees validUntilMs - validFromMs === CAPS.durationMs even with a ticking clock.
+    expect(created.validUntilMs - created.validFromMs).toBe(7 * 86_400_000);
     const service = created.keychain.service;
     expect(ledger.currentWallet()).toBe(created.wallet);
     expect(ledger.trustedPolicy()).toEqual(readFileSync(join(x.dir, 'policy.json')));
@@ -271,12 +284,27 @@ describe('Story 2.1: wallet create from my own terminal (mainWallet: null, use-e
     for (const call of x.fake.calls()) expect(call.args.join(' ')).not.toMatch(hex64);
     const printed = x.stdout.text();
     expect(printed).toContain(R5);
+    expect(printed).toContain('Default caps: 0.100000 USDC/call, 1.000000 USDC/24h, 5.000000 USDC total over 7 days (burst freeze after 5 payments in 60s).');
     expect(printed).toContain(created.wallet);
     expect(printed).not.toContain(key.slice(2));
     expect(readFileSync(join(x.dir, 'ledger.sqlite')).toString('latin1')).not.toContain(key.slice(2));
     expect(x.hosts).toEqual([['claude', 'mcp', 'add', '--transport', 'stdio', '--scope', 'user', 'aigora-pay', '--', 'node',
       '--disable-sigusr1', fileURLToPath(new URL('../bin/aigora-pay.js', import.meta.url)), 'serve']]);
     expect(readFileSync(join(x.dir, 'policy.json'), 'utf8')).not.toMatch(hex64);
+
+    // Also silently accepts 'evet', 'YES', ' EVET ' (case-insensitive), supports --client openclaw,
+    // and supports explicit --network celo-sepolia-rc testnet opt-in.
+    for (const reply of [' YES ', 'evet', 'EVET']) {
+      const y = setup({ answers: [reply] });
+      expect(await y.run(['create', '--client', 'openclaw'])).toBe(0);
+      expect(y.hosts).toEqual([]);
+      expect(y.stdout.text()).toContain('~/.openclaw/openclaw.json');
+    }
+    const sep = setup({ answers: ['yes'] });
+    expect(await sep.run(['create', '--client', 'claude-code', '--network', 'celo-sepolia-rc'])).toBe(0);
+    expect(readPolicy(readFileSync(join(sep.dir, 'policy.json'))).value).toMatchObject({
+      network: 'celo-sepolia-rc', chainId: 11142220, mainWallet: null,
+    });
   });
   it('creates a bounded <= 5 USDC celo-mainnet burner on linux with secret-tool and encodes .st. in item.service', async () => {
     const dir = payDir(), stdout = capture();
@@ -301,6 +329,7 @@ describe('Story 2.1: wallet create from my own terminal (mainWallet: null, use-e
     const code = await wallet({
       argv: ['create', '--client', 'claude-code', '--network', 'celo-mainnet'],
       dir, out: stdout, now: () => NOW, keyStore: store, runHost: async () => {},
+      assertLinuxLocalPath: () => {},
       io: human({ platform: 'linux', ask: async () => 'evet' }),
     });
     expect(code).toBe(0);
@@ -309,7 +338,32 @@ describe('Story 2.1: wallet create from my own terminal (mainWallet: null, use-e
       caps: { perCallAtomic: '100000', dailyAtomic: '1000000', totalAtomic: '5000000' } });
     expect(created.keychain.service).toMatch(/^org\.aigora\.pay\.st\.[0-9a-f]{16}$/);
     expect(stdout.text()).toContain(NON_DARWIN_DISCLOSURE);
-    expect(stdout.text()).not.toContain('İzin Ver');
+    expect(stdout.text()).not.toContain('Always Allow');
+  });
+
+  it('prechecks Linux local filesystem BEFORE prompting or generating a key (matching win32)', async () => {
+    const badLinuxDir = payDir(), badLinuxOut = capture();
+    let prompted = false;
+    const code = await wallet({
+      argv: ['create', '--client', 'claude-code', '--network', 'celo-mainnet', '--keystore', 'file'],
+      dir: badLinuxDir,
+      out: badLinuxOut,
+      now: () => NOW,
+      env: { DISPLAY: ':0' },
+      runHost: async () => {},
+      assertLinuxLocalPath: () => { throw Object.assign(new Error('storage_path_unsafe'), { code: 'storage_path_unsafe' }); },
+      io: human({
+        platform: 'linux',
+        env: { DISPLAY: ':0' },
+        prompt: async c => { prompted = true; return c; },
+        ask: async () => 'yes',
+        askSecret: async () => 'correct horse battery staple',
+      }),
+    });
+    expect(code).toBe(1);
+    expect(JSON.parse(badLinuxOut.out.at(-1))).toEqual({ code: 'storage_path_unsafe' });
+    expect(prompted).toBe(false);
+    expect(readdirSync(join(badLinuxDir, '..', '..'))).toEqual([]);
   });
 
   it('creates 0600 AES-256-GCM file keystores (explicit --keystore file and linux auto-fallback) with masked passphrase checks and creates win32 DPAPI wallets', async () => {
@@ -336,6 +390,7 @@ describe('Story 2.1: wallet create from my own terminal (mainWallet: null, use-e
       const code = await wallet({
         argv: ['create', '--client', 'claude-code', '--keystore', 'file'],
         dir: badDir, out: badOut, now: () => NOW, env: { DISPLAY: ':0' }, runHost: async () => {},
+        assertLinuxLocalPath: () => {},
         io: human({ platform: 'linux', env: { DISPLAY: ':0' }, ask: async () => 'evet', askSecret: async () => secrets[idx++] }),
       });
       expect(code, label).toBe(1);
@@ -349,6 +404,7 @@ describe('Story 2.1: wallet create from my own terminal (mainWallet: null, use-e
     const fileCode = await wallet({
       argv: ['create', '--client', 'claude-code', '--network', 'celo-mainnet'],
       dir: fileDir, out: fileOut, now: () => NOW, env: fileEnv, runHost: async () => {},
+      assertLinuxLocalPath: () => {},
       io: human({ platform: 'linux', env: fileEnv, ask: async () => 'evet', askSecret: async () => pass }),
     });
     expect(fileCode).toBe(0);
@@ -356,7 +412,7 @@ describe('Story 2.1: wallet create from my own terminal (mainWallet: null, use-e
     expect(createdFile.keychain.service).toMatch(/^org\.aigora\.pay\.file\.[0-9a-f]{16}$/);
     expect(existsSync(join(fileDir, 'keystore.json'))).toBe(true);
     expect(fileOut.text()).toContain(NON_DARWIN_DISCLOSURE);
-    expect(fileOut.text()).not.toContain('İzin Ver');
+    expect(fileOut.text()).not.toContain('Always Allow');
     const fileStore = createKeyStore({ platform: 'linux', env: fileEnv, dir: fileDir, askPassphrase: async () => pass });
     expect(privateKeyToAccount(await fileStore.read(createdFile.keychain)).address.toLowerCase()).toBe(createdFile.wallet);
 
@@ -424,7 +480,7 @@ describe('Story 2.1: wallet create from my own terminal (mainWallet: null, use-e
     ['a sandbox container', { io: { isSandbox: async () => true } }, 'sandbox_environment'],
     ['no GUI session', { io: { aqua: async () => false } }, 'no_gui_session'],
     ['a wrong code', { io: { prompt: async () => 'nope' } }, 'code_mismatch'],
-    ['no acknowledgment', { answers: ['hayır'] }, 'not_acknowledged'],
+    ['no acknowledgment', { answers: ['no'] }, 'not_acknowledged'],
   ])('refuses %s with a plain reason and changes no state', async (_, { argv = ['create', '--client', 'codex'], ...options }, code) => {
     const x = setup(options);
     expect(await x.run(argv)).toBe(1);

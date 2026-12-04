@@ -9,7 +9,7 @@ import { createInterface } from 'node:readline/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
-import { assertWin32LocalPrivatePaths } from '@aigora/sdk/direct/node';
+import { assertLinuxLocalPrivatePathSync, assertLocalFilesystemSync, assertWin32LocalPrivatePaths } from '@aigora/sdk/direct/node';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { LEGACY_ROWS, MAINNET, ROW, ROWS, publicClient, usdcBalance } from './chain.js';
 import { BURST, CAPS, MARKERS, PLATFORMS } from './config.js';
@@ -21,22 +21,31 @@ const iso = ms => new Date(ms).toISOString();
 const shell = value => /^[\w./-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
 const BIN = fileURLToPath(new URL('../bin/aigora-pay.js', import.meta.url));
 
-/** Pinned pay entries per host (AD-12): each host's own `mcp add`, run by the human after the wallet
- * exists. Nothing writes a permission or approval rule, and nothing ever suggests a main wallet. */
+/** Pinned pay entries per host (AD-12 + Provisional AD-408 P2): each host's own entry, run or added by the human
+ * after the wallet exists. Nothing writes a permission or approval rule, and nothing ever suggests a main wallet. */
 const HOSTS = {
   'claude-code': { argv: bin => ['claude', 'mcp', 'add', '--transport', 'stdio', '--scope', 'user', 'aigora-pay', '--', 'node', '--disable-sigusr1', bin, 'serve'],
-    note: [] },
+    note: () => [] },
   codex: { argv: bin => ['codex', 'mcp', 'add', 'aigora-pay', '--', 'node', '--disable-sigusr1', bin, 'serve'],
-    note: ['Add these lines to ~/.codex/config.toml yourself:', '[mcp_servers.aigora-pay]', 'tool_timeout_sec = 330'] },
+    note: () => ['Add `tool_timeout_sec = 330` under the existing `[mcp_servers.aigora-pay]` section in ~/.codex/config.toml yourself.'] },
+  openclaw: { argv: null,
+    note: bin => [
+      'Add this server entry under mcp.servers in ~/.openclaw/openclaw.json yourself:',
+      JSON.stringify({ 'aigora-pay': { command: 'node', args: ['--disable-sigusr1', bin, 'serve'] } }, null, 2),
+    ] },
 };
-const hostRefusal = client => `host_unsupported: ${String(client)} is not supported; use claude-code or codex`;
-/** The pinned host command as argv, for running it without a shell. */
+const hostRefusal = client => `host_unsupported: ${String(client)} is not supported; use claude-code, codex, or openclaw (cursor and claude-desktop are read/intent-only)`;
+/** The pinned host command as argv, for running it without a shell (null when host uses config-file setup). */
 export function payEntryArgv(client, bin = BIN) {
   if (!Object.hasOwn(HOSTS, client)) throw Object.assign(new Error(hostRefusal(client)), { code: 'host_unsupported' });
-  return HOSTS[client].argv(bin);
+  return HOSTS[client].argv ? HOSTS[client].argv(bin) : null;
 }
 /** The same entry as lines to print for the human. */
-export const payEntry = (client, bin = BIN) => [payEntryArgv(client, bin).map(shell).join(' '), ...HOSTS[client].note];
+export function payEntry(client, bin = BIN) {
+  const argv = payEntryArgv(client, bin);
+  const notes = HOSTS[client].note(bin);
+  return argv ? [argv.map(shell).join(' '), ...notes] : [...notes];
+}
 
 const isSandboxEnv = env => ['docker', 'podman', 'container', 'lxc'].includes(String(env.container ?? '').toLowerCase())
   || Boolean(env.SANDBOX);
@@ -136,11 +145,11 @@ const terminal = (env, dir = payDir(), store) => ({
     : process.platform === 'linux'
       ? Boolean(env.DISPLAY || env.WAYLAND_DISPLAY)
       : true,
-  prompt: code => ask(`Devam etmek için ${code} yaz: `),
+  prompt: code => ask(`Type ${code} to continue: `),
   ask,
   askSecret,
   presence: async (wallet, item) => {
-    const active = store ?? createKeyStore({ env, dir, askPassphrase: () => askSecret('Keystore parolası: ') });
+    const active = store ?? createKeyStore({ env, dir, askPassphrase: () => askSecret('Keystore passphrase: ') });
     return privateKeyToAccount(await active.read(item)).address.toLowerCase() === wallet;
   },
 });
@@ -163,7 +172,7 @@ export function freeze({ dir = payDir(), out = process.stdout, now = Date.now, e
   return onWallet({ dir, out, now, env }, (ledger, wallet, print) => { print({ frozen: true, changed: ledger.setFrozen(wallet, true) }); return 0; });
 }
 /** `aigora-pay unfreeze` (gated): the only way to lift a user or burst freeze. */
-export function unfreeze({ dir = payDir(), out = process.stdout, now = Date.now, env = {}, io = terminal(env, dir) } = {}) {
+export function unfreeze({ dir = payDir(), out = process.stdout, now = Date.now, env = undefined, io = terminal(env ?? {}, dir) } = {}) {
   return onWallet({ dir, out, now, env, io }, (ledger, wallet, print) => { print({ frozen: false, changed: ledger.setFrozen(wallet, false) }); return 0; });
 }
 
@@ -172,7 +181,7 @@ const CAPS_FLAGS = { 'per-call': { type: 'string' }, daily: { type: 'string' }, 
 const count = value => value === undefined ? undefined : /^\d{1,9}$/.test(value) ? Number(value) : NaN;
 /** `aigora-pay caps [--per-call U] [--daily U] [--total U] [--days N] [--burst-count N] [--burst-window S] [--renew]`
  * (gated). Builds on the ledger's trusted copy, so it also restores trust after a hand edit. */
-export async function caps({ argv = [], dir = payDir(), out = process.stdout, now = Date.now, env = {}, io = terminal(env, dir) } = {}) {
+export async function caps({ argv = [], dir = payDir(), out = process.stdout, now = Date.now, env = undefined, io = terminal(env ?? {}, dir) } = {}) {
   let changes;
   try {
     const { values } = parseArgs({ args: argv, options: CAPS_FLAGS, strict: true, allowPositionals: false });
@@ -192,17 +201,17 @@ export async function caps({ argv = [], dir = payDir(), out = process.stdout, no
   });
 }
 
-/** OA-453 rule 5, byte-equal to the approved text. */
-export const R5 = 'Dürüst risk kurulumda söylenir. Model kullanıcının hesabıyla komut çalıştırabildiği için yazılım kuralları tam bir duvar değildir; küçük bakiye riski azaltır, ama mutlak bir kayıp sınırı garanti edilmez. ⚠️ ÜCRET — tek seferlik önerilen yükleme 2–5 USDC, tavan 5 USDC; otomatik yenileme yok; mevcut harcama yetkisi 0 USDC. Aigora\'nın emanetçi sayılmaması araştırmanın görüşüdür; hukuken doğrulanmadı.';
-const NO_BACKUP = 'Aigora anahtarı yedeklemez. Senin ayrı bir yedeğin yoksa, bilgisayar kaybolursa cüzdandaki paraya erişilemez.';
-/** Honest non-darwin isolation disclosure (OA-453 Rule 5 + Provisional AD-405). */
-export const NON_DARWIN_DISCLOSURE = 'macOS dışı anahtar depolarında (Linux secret-tool, Windows DPAPI veya 0600 AES-256-GCM dosya deposu) süreç bazlı işletim sistemi onay penceresi yoktur: aynı kullanıcıdaki diğer programlar (asistanın komutları dahil) anahtarı sessizce okuyabilir; anahtar ele geçirilirse cüzdana yatırılan gerçek bakiyenin tamamı risk altındadır (önerilen tavan <= 5 USDC).';
-/** R5, then the no-backup and keychain lines the owner approved with the Q4 defaults (2026-10-29). */
+/** Honest risk disclosure (OA-453 Rule 5, English-only per Provisional AD-408 P1). */
+export const R5 = 'Honest risk disclosure: because the model can run commands under your user account, software rules are not a hard security wall; a small burner balance reduces risk, but no absolute loss limit is guaranteed. ⚠️ COST — one-time recommended funding is 2–5 USDC (5 USDC cap); no automatic top-up or renewal; current spending allowance is 0 USDC. That Aigora is non-custodial is research opinion and has not been legally verified.';
+const NO_BACKUP = 'Aigora does not back up this key. Without your own backup, funds in this wallet cannot be recovered if this computer is lost.';
+/** Honest non-darwin isolation disclosure (OA-453 Rule 5 + Provisional AD-405 + Provisional AD-408 P1). */
+export const NON_DARWIN_DISCLOSURE = 'Non-macOS keystores (Linux secret-tool, Windows DPAPI, or the 0600 AES-256-GCM file keystore) have no per-process OS approval prompt: other programs running as your user (including assistant commands) can read the key silently. If the key is compromised, the entire actual balance deposited into this wallet is at risk (recommended cap <= 5 USDC).';
+/** R5, then the no-backup and macOS Keychain lines (Provisional AD-408 P1). */
 export const RISK = [R5,
   NO_BACKUP,
-  'Keychain şifreni ödeme programı açılırken ve her zorunlu onayda sorar. Onay gerektirmeyen ödemelerde sormaz, çünkü program açık kaldığı sürece anahtarı bellekte tutar.',
-  'Her seferinde yalnız "İzin Ver"e bas.',
-  '"Her Zaman İzin Ver"e asla basma: o zaman bu kullanıcıdaki her program, asistanın komutları dahil, anahtarı sessizce okuyabilir.',
+  'macOS Keychain prompts for your password when the payment server starts and on each required approval. It does not prompt on auto-approved payments because the key stays in memory while the server is running.',
+  'Click only "Allow" each time.',
+  'Never click "Always Allow": doing so lets any program running as your user, including assistant commands, read the key silently.',
 ].join('\n');
 
 export const riskFor = (platform, backend) => platform === 'darwin' && backend === 'darwin'
@@ -224,12 +233,15 @@ const WALLET_FLAGS = { client: { type: 'string' }, network: { type: 'string' }, 
   service: { type: 'string' }, account: { type: 'string' }, oa: { type: 'string' } };
 const run = promisify(execFile);
 
-/** `aigora-pay wallet create --client <host> [--network celo-sepolia-rc|celo-mainnet] [--keystore auto|file]`
- * (gated, Story 2.1 + Provisional AD-405). Generates a fresh <= 5 USDC burner key in memory via
- * generatePrivateKey() and stores it in the active cross-OS keystore with mainWallet: null.
+/** `aigora-pay wallet create --client <host> [--network celo-mainnet|celo-sepolia-rc] [--keystore auto|file]`
+ * (gated, Story 2.1 + Provisional AD-405 / AD-408). Defaults to Celo Mainnet (`celo-mainnet`, chain 42220);
+ * pass `--network celo-sepolia-rc` for explicit testnet usage. Generates a fresh <= 5 USDC burner key in memory
+ * via generatePrivateKey() and stores it in the active cross-OS keystore with mainWallet: null.
  * `wallet use-existing` and `wallet trial-mainnet` are retired (hard-rejected with exit code 2). */
-export async function wallet({ argv = [], dir = payDir(), out = process.stdout, now = Date.now, env = {}, io = undefined,
-  keyStore = undefined, runHost = command => run(command[0], command.slice(1), { timeout: 60_000 }), skipHostWiring = false } = {}) {
+export async function wallet({ argv = [], dir = payDir(), out = process.stdout, now = Date.now, env = undefined, io = undefined,
+  keyStore = undefined, runHost = command => run(command[0], command.slice(1), { timeout: 60_000 }), skipHostWiring = false,
+  assertLinuxLocalPath = undefined } = {}) {
+  const activeEnv = env ?? {};
   const print = printer(out);
   const [rawAction] = argv;
   if (rawAction === 'use-existing') {
@@ -237,7 +249,7 @@ export async function wallet({ argv = [], dir = payDir(), out = process.stdout, 
     return 2;
   }
   if (rawAction === 'trial-mainnet') {
-    print({ code: 'action_retired', reason: 'wallet trial-mainnet is retired; use wallet create --network celo-mainnet' });
+    print({ code: 'action_retired', reason: 'wallet trial-mainnet is retired; use wallet create (defaults to celo-mainnet)' });
     return 2;
   }
   let action, flags;
@@ -249,7 +261,7 @@ export async function wallet({ argv = [], dir = payDir(), out = process.stdout, 
       || (flags.keystore !== undefined && !['auto', 'file'].includes(flags.keystore))) throw new Error();
   } catch { print({ code: 'usage' }); return 2; }
 
-  const row = ROWS[flags.network ?? ROW.name];
+  const row = ROWS[flags.network ?? MAINNET.name];
   if (!row || (flags.network !== undefined && flags.network !== ROW.name && flags.network !== MAINNET.name)) {
     print({ code: 'network_unsupported' }); return 1;
   }
@@ -267,11 +279,11 @@ export async function wallet({ argv = [], dir = payDir(), out = process.stdout, 
   const preExisting = existingWalletCode();
   if (preExisting) { print({ code: preExisting }); return 1; }
 
-  const activeIo = io ?? terminal(env, dir, keyStore);
+  const activeIo = io ?? terminal(activeEnv, dir, keyStore);
   const envRefused = await terminalEnvGate(activeIo);
   if (envRefused) { print({ code: envRefused }); return 1; }
 
-  const activeStore = keyStore ?? createKeyStore({ platform: activeIo.platform, env, dir,
+  const activeStore = keyStore ?? createKeyStore({ platform: activeIo.platform, env: activeEnv, dir,
     ...(flags.keystore === 'file' ? { backend: 'file' } : {}) });
   const backend = activeStore.backend ?? 'darwin';
   if (backend === 'file' && typeof activeIo.askSecret !== 'function') {
@@ -288,8 +300,17 @@ export async function wallet({ argv = [], dir = payDir(), out = process.stdout, 
     }
     return cur;
   };
+  const runLinuxFsCheck = activeIo.platform === 'linux'
+    && (process.platform === 'linux' || typeof assertLinuxLocalPath === 'function');
+  const checkLinuxLocalFs = () => (assertLinuxLocalPath ?? assertLinuxLocalPrivatePathSync)(dir);
   if (activeIo.platform === 'win32') {
-    try { await assertWin32LocalPrivatePaths([deepestExistingDir(dir)], env); }
+    try { await assertWin32LocalPrivatePaths([deepestExistingDir(dir)], activeEnv); }
+    catch (error) { print({ code: error?.code ?? 'storage_path_unsafe' }); return 1; }
+  } else if (runLinuxFsCheck) {
+    try { checkLinuxLocalFs(); }
+    catch (error) { print({ code: error?.code ?? 'storage_path_unsafe' }); return 1; }
+  } else if (activeIo.platform === 'darwin' && process.platform === 'darwin') {
+    try { assertLocalFilesystemSync(deepestExistingDir(dir), 'darwin'); }
     catch (error) { print({ code: error?.code ?? 'storage_path_unsafe' }); return 1; }
   }
 
@@ -297,19 +318,21 @@ export async function wallet({ argv = [], dir = payDir(), out = process.stdout, 
   if (promptRefused) { print({ code: promptRefused }); return 1; }
 
   out.write(`${riskFor(activeIo.platform, backend)}\n`);
-  if (String(await activeIo.ask("Okudum; devam etmek için 'evet' yaz: ")).trim() !== 'evet') { print({ code: 'not_acknowledged' }); return 1; }
+  out.write(`Default caps: ${usdc(CAPS.perCallAtomic)} USDC/call, ${usdc(CAPS.dailyAtomic)} USDC/24h, ${usdc(CAPS.totalAtomic)} USDC total over ${Math.round(CAPS.durationMs / 86_400_000)} days (burst freeze after ${BURST.count} payments in ${BURST.windowSeconds}s).\n`);
+  const ack = String(await activeIo.ask("I have read this; type 'yes' to continue: ")).trim().toLowerCase();
+  if (ack !== 'yes' && ack !== 'evet') { print({ code: 'not_acknowledged' }); return 1; }
 
   let filePassphrase;
   if (backend === 'file') {
     let first, second;
     try {
-      first = await activeIo.askSecret(`Keystore parolası (en az ${MIN_PASSPHRASE_LENGTH} karakter): `);
+      first = await activeIo.askSecret(`Keystore passphrase (at least ${MIN_PASSPHRASE_LENGTH} characters): `);
       if (typeof first !== 'string' || first.length < MIN_PASSPHRASE_LENGTH || first.length > 256
         || Buffer.byteLength(first, 'utf8') > 512) {
         print({ code: 'passphrase_invalid' });
         return 1;
       }
-      second = await activeIo.askSecret('Keystore parolasını tekrar gir: ');
+      second = await activeIo.askSecret('Confirm keystore passphrase: ');
       if (second !== first) {
         print({ code: 'passphrase_mismatch' });
         return 1;
@@ -361,7 +384,13 @@ export async function wallet({ argv = [], dir = payDir(), out = process.stdout, 
       return 1;
     }
     if (activeIo.platform === 'win32') {
-      try { await assertWin32LocalPrivatePaths([parentDir, dir], env); }
+      try { await assertWin32LocalPrivatePaths([parentDir, dir], activeEnv); }
+      catch (error) { print({ code: error?.code ?? 'storage_path_unsafe' }); return 1; }
+    } else if (runLinuxFsCheck) {
+      try { checkLinuxLocalFs(); }
+      catch (error) { print({ code: error?.code ?? 'storage_path_unsafe' }); return 1; }
+    } else if (activeIo.platform === 'darwin' && process.platform === 'darwin') {
+      try { assertLocalFilesystemSync(dir, 'darwin'); }
       catch (error) { print({ code: error?.code ?? 'storage_path_unsafe' }); return 1; }
     }
 
@@ -387,9 +416,10 @@ export async function wallet({ argv = [], dir = payDir(), out = process.stdout, 
     const derived = await keychain.derives(item, secretOpts);
     if (!derived) return incomplete();
 
+    const createdAtMs = now();
     p = { version: 1, network: row.name, chainId: row.chainId, wallet: address, walletEpoch: randomUUID(), mainWallet: null,
       caps: { perCallAtomic: CAPS.perCallAtomic, dailyAtomic: CAPS.dailyAtomic, totalAtomic: CAPS.totalAtomic },
-      validFromMs: now(), validUntilMs: now() + CAPS.durationMs, burst: { ...BURST }, keychain: item };
+      validFromMs: createdAtMs, validUntilMs: createdAtMs + CAPS.durationMs, burst: { ...BURST }, keychain: item };
     const bytes = Buffer.from(JSON.stringify(p));
     let ledger;
     try {
@@ -410,9 +440,14 @@ export async function wallet({ argv = [], dir = payDir(), out = process.stdout, 
   print({ address, network: row.name, backend, caps: { perCall: usdc(p.caps.perCallAtomic), daily: usdc(p.caps.dailyAtomic), total: usdc(p.caps.totalAtomic) },
     validUntil: iso(p.validUntilMs) });
   if (!skipHostWiring) {
+    const argv = payEntryArgv(flags.client);
     const entry = payEntry(flags.client);
-    try { await runHost(payEntryArgv(flags.client)); out.write(`${entry.slice(1).join('\n')}${entry.length > 1 ? '\n' : ''}`); }
-    catch { out.write(`${entry.join('\n')}\n`); }
+    if (argv) {
+      try { await runHost(argv); out.write(`${entry.slice(1).join('\n')}${entry.length > 1 ? '\n' : ''}`); }
+      catch { out.write(`${entry.join('\n')}\n`); }
+    } else {
+      out.write(`${entry.join('\n')}\n`);
+    }
     print({ payEntry: flags.client });
   }
   return 0;

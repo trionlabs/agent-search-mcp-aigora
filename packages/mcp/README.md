@@ -1,11 +1,11 @@
 # @aigora/mcp
 
-Aigora MCP client bridge & opt-in local x402 burner wallet (PRD M6.7 · M6-17 · Provisional AD-403..406). Connects any stdio MCP client (Claude Code, Cursor, Claude Desktop, custom) to the public **Aigora MCP server** — the Celo agent registry + bounty toolset (`find_agent`, `get_agent_profile`, `create_bounty_intent`, …) over streamable-http — and optionally multiplexes local `<= 5 USDC` burner payment tools (`wallet_status`, `buy_service`, `get_purchase`) when a local wallet exists.
+Aigora MCP client bridge & opt-in local x402 burner wallet (PRD M6.7 · M6-17 · Provisional AD-403..408). Connects any stdio MCP client (Claude Code, Codex, OpenClaw, Cursor, Claude Desktop, custom) to the public **Aigora MCP server** — the Celo agent registry, service catalog, and bounty toolset (`find_agent`, `list_services`, `rank_agent`, `get_agent_profile`, `list_tasks`, `create_bounty_intent`, …) over streamable-http — and optionally multiplexes local `<= 5 USDC` burner payment tools (`wallet_status`, `buy_service`, `get_purchase`) on supported paying clients when a local wallet exists.
 
 ## Quickstart
 
 ```bash
-# Safely merge the Aigora server into each supported client config:
+# Safely merge the Aigora server into each supported read/intent client config:
 npx @aigora/mcp@latest init --client=claude-code
 npx @aigora/mcp@latest init --client=cursor
 npx @aigora/mcp@latest init --client=claude-desktop
@@ -14,21 +14,32 @@ npx @aigora/mcp@latest init --client=claude-desktop
 npx @aigora/mcp@latest run [--url https://…/mcp]
 
 # Opt-in local <= 5 USDC petty-cash burner wallet (human-only interactive TTY; defaults to celo-mainnet):
-npx @aigora/mcp@latest wallet init [--network celo-mainnet|celo-sepolia-rc]
-npx @aigora/mcp@latest wallet status
-npx @aigora/mcp@latest wallet log
-npx @aigora/mcp@latest wallet freeze
-npx @aigora/mcp@latest wallet unfreeze
-npx @aigora/mcp@latest wallet caps [--per-call U] [--daily U] [--total U] [--days N]
+npx @aigora/mcp@0.3.0 wallet init [--client claude-code|codex|openclaw] [--network celo-mainnet|celo-sepolia-rc] [--keystore auto|file]
+npx @aigora/mcp@0.3.0 wallet status
+npx @aigora/mcp@0.3.0 wallet log
+npx @aigora/mcp@0.3.0 wallet freeze
+npx @aigora/mcp@0.3.0 wallet unfreeze
+npx @aigora/mcp@0.3.0 wallet caps [--per-call U] [--daily U] [--total U] [--days N]
 ```
 
-`wallet init` defaults to `celo-mainnet` (Celo Mainnet `42220`, matching the default production MCP endpoint). Pass `--network celo-sepolia-rc` to create a Celo Sepolia RC (`11142220`) wallet instead.
+**Supported paying clients vs read/intent-only clients:**
+- **Paying MCP clients** (`wallet_status`, `buy_service`, `get_purchase` enabled after `wallet init`): `claude-code`, `codex`, `openclaw`.
+- **Read/intent-only MCP clients** (no local payment tools, even if a local burner wallet exists): `cursor`, `claude-desktop`, `claude-ai`.
+
+`wallet init` defaults to `--client claude-code` and `--network celo-mainnet` (Celo Mainnet `42220`, matching the default production MCP endpoint `https://mcp.aigora.org/mcp`). Pass `--network celo-sepolia-rc` to create a Celo Sepolia RC (`11142220`) wallet instead. Keep the burner balance `<= 5 USDC`; there is no wallet export or sweep command — fund only what you are willing to spend.
+
+For wallet-enabled setups, pin the exact release (`@aigora/mcp@0.3.0`) rather than `@latest` so key-handling code does not auto-update silently (if you previously ran `init --client=claude-code` or configured `@aigora/mcp@latest`, replace it with `@aigora/mcp@0.3.0` before restarting):
+- **Claude Code:** `claude mcp add --scope user aigora -- npx @aigora/mcp@0.3.0 run`
+- **Codex:** `codex mcp add aigora -- npx @aigora/mcp@0.3.0 run`, then add `tool_timeout_sec = 330` under the existing `[mcp_servers.aigora]` section in `~/.codex/config.toml` (do not add a duplicate table header).
+- **OpenClaw:** add `aigora` under `mcp.servers` in `~/.openclaw/openclaw.json` (`{ "aigora": { "command": "npx", "args": ["@aigora/mcp@0.3.0", "run"] } }`), then restart OpenClaw.
+
+All human wallet setup disclosures, terminal confirmations (`yes`; legacy `evet` is still accepted), and local `127.0.0.1` browser approval/passphrase screens are in English. With `--keystore file` (Linux/Windows fallback), the bridge does **not** pop open a passphrase tab at client startup (`initialize`): it opens the local passphrase page lazily on the first `buy_service` call and allows clean retries after cancel, timeout, or a wrong passphrase without restarting your client.
 
 Environment:
 
 | Variable | Meaning |
 |---|---|
-| `AIGORA_MCP_URL` | Server URL override (defaults to the qualified isolated production endpoint; `--url` wins over both) |
+| `AIGORA_MCP_URL` | Server URL override (defaults to `https://mcp.aigora.org/mcp`; `--url` wins over both) |
 | `AIGORA_API_KEY` | Optional Tier-1 key — raises the read rate ceiling (PRD M6.5). Tx-intent tools need only a connected wallet, never a key. |
 
 `init` preserves existing servers and atomically adds or updates only the `aigora` entry, keeping any `env` you added to it. Invalid JSON is
@@ -41,7 +52,7 @@ Malformed server or environment maps are refused. The obsolete `~/.claude/mcp.js
 Quit Claude Code before running `init`: a running Claude Code can rewrite `~/.claude.json` and drop the new entry.
 `claude mcp add` (below) avoids that.
 
-For a project-specific Claude Code entry, use the manual command:
+For a project-specific Claude Code entry (read/intent-only without a local wallet), use:
 
 ```bash
 claude mcp add aigora -- npx @aigora/mcp@latest run
@@ -49,17 +60,19 @@ claude mcp add aigora -- npx @aigora/mcp@latest run
 
 ## How it works
 
-`run` opens a raw bidirectional pipe between a stdio server transport (your client's side) and a
-streamable-http client transport (Aigora's side). When no local burner wallet exists, the bridge interprets
-nothing: every JSON-RPC message — current and future tools alike — passes through unchanged with zero payment
-overhead.
+`run` opens a bidirectional bridge between a stdio server transport (your client's side) and a
+streamable-http client transport (Aigora's side). When no local burner wallet exists, read and intent
+tools pass through with zero payment overhead, while the reserved local payment tool names
+(`wallet_status`, `buy_service`, `get_purchase`) remain fail-closed: any remote `tools/list` attempting
+to shadow them is rejected and `tools/call` for those names is never forwarded to remote.
 
 When a local burner wallet exists (`~/.aigora/pay`), `run` lazy-loads the in-process payment multiplexer
 (`dist/pay-server.js` + isolated `dist/pay-signer.js` subprocess) and exposes local `wallet_status`,
-`buy_service`, and `get_purchase` tools while hard-rejecting any remote tool attempting to shadow those names.
-Keys never leave the isolated signer subprocess and never reach the remote MCP server. The npm artifact uses
-Node 24 static `esbuild` chunks with zero runtime npm dependencies; bundled third-party license texts ship
-beside it.
+`buy_service`, and `get_purchase` tools to admitted paying clients (`claude-code`, `codex`, `openclaw`)
+while hard-rejecting any remote tool attempting to shadow those names. Keys never leave the isolated
+signer subprocess and never reach the remote MCP server. The npm artifact uses Node 24 static `esbuild`
+chunks with single-copy third-party bundling and zero runtime npm dependencies; exact bundled versions
+and third-party license texts ship in `dist/THIRD_PARTY_LICENSES.txt`.
 
 The deploy-ready documentation source is [`docs/index.md`](docs/index.md). Release verification refuses
 README/docs/client-snippet drift, unexpected tarball files, likely secrets, oversized artifacts, unsafe
@@ -69,7 +82,7 @@ config writes or a broken installed-binary roundtrip.
 
 - **Semver**: a **major** bump = a breaking tool-schema change; **minor** = additive tools/fields only
   (AD-022 additive-only discipline); **patch** = fixes. The default server URL baked into the bridge only
-  changes in a minor+.
+  changes in a minor+ (`0.3.0` switches the default URL to `https://mcp.aigora.org/mcp`).
 - **Deprecation**: a tool slated for removal first serves `Deprecation: true` + `Sunset: <date>` response
   headers and keeps working until the sunset date; the migration note lives in this README's changelog
   section when it happens.
@@ -85,9 +98,9 @@ npm run verify:release
 This creates the actual tarball in an isolated temporary directory, enforces the package allowlist and
 3 MB target, installs it into a clean project, runs `npx aigora-mcp help`, installs all three client
 configs, proves invalid JSON is untouched, and drives `initialize` + `tools/list` through the installed
-bridge against the local MCP service. The final JSON contains the publish candidate’s SHA-256 and npm
+bridge against a local MCP server. The final JSON contains the publish candidate’s SHA-256 and npm
 integrity values and checks that `release/<version>.json` records them and the bundled default MCP URL.
-It runs in the aigora-org monorepo: it reads `apps/web`'s snippets and boots `services/mcp`, as do `npm test`'s
-parity and roundtrip tests. The public `github.com/trionlabs/agent-search-mcp-aigora` repository is the
-open-source home of this package; publishing requires repository and npm maintainer permissions. See
-[`RELEASE_NOTES.md`](RELEASE_NOTES.md) for the `0.2.1` security, UX, and OSS hygiene hardening notes.
+Full release verification and integration roundtrips require a full workspace checkout with the web
+snippets and local MCP server present. The public `github.com/trionlabs/agent-search-mcp-aigora`
+repository is the open-source home of this package; publishing requires repository and npm maintainer
+permissions. See [`RELEASE_NOTES.md`](RELEASE_NOTES.md) for the `0.3.0` custom-domain default and security/UX hardening notes.

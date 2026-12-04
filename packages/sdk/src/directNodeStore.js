@@ -158,6 +158,59 @@ export function assertWin32LocalPrivatePathsSync(paths, env = process.env) {
   if (String(stdout ?? '').trim() !== 'OK') fail('storage_path_unsafe');
 }
 
+const DARWIN_LOCAL_FS_TYPES = Object.freeze([26, 17]);
+export const LINUX_LOCAL_FS_TYPES = Object.freeze([0xef53, 0x58465342, 0x9123683e]);
+
+/** Verify a non-win32 path resides on an allowed local filesystem (APFS/HFS+ on macOS; ext2/3/4, XFS, Btrfs on Linux).
+ * Fails closed (`storage_path_unsafe`) on unsupported/network/container filesystems or unreadable paths.
+ * @param {string} path
+ * @param {NodeJS.Platform} [platform]
+ */
+export function assertLocalFilesystemSync(path, platform = process.platform) {
+  if (platform === 'win32') return;
+  if (typeof path !== 'string' || !path || /[\0\r\n]/.test(path)) fail('storage_path_unsafe');
+  const localTypes = platform === 'darwin' ? DARWIN_LOCAL_FS_TYPES
+    : platform === 'linux' ? LINUX_LOCAL_FS_TYPES : null;
+  if (!localTypes) fail('storage_path_unsafe');
+  let fsType;
+  try { fsType = Number(statfsSync(path).type); } catch { fail('storage_path_unsafe'); }
+  if (!localTypes.includes(fsType)) fail('storage_path_unsafe');
+}
+
+/** Verify a Linux target path's deepest existing ancestor is a non-symlink directory on an allowed
+ * local filesystem (ext4/xfs/btrfs), with no symlink components in any ancestor.
+ * Fails closed (`storage_path_unsafe`) on tmpfs, overlayfs, NFS, FUSE, symlinks, or statfs errors.
+ * @param {string} targetPath
+ * @param {{statfs?: typeof statfsSync, lstat?: typeof lstatSync, realpath?: typeof realpathSync}} [deps]
+ */
+export function assertLinuxLocalPrivatePathSync(targetPath, { statfs = statfsSync, lstat = lstatSync, realpath = realpathSync } = {}) {
+  if (typeof targetPath !== 'string' || !targetPath || !isAbsolute(targetPath) || /[\0\r\n]/.test(targetPath)
+    || resolve(targetPath) !== targetPath) {
+    fail('storage_path_unsafe');
+  }
+  let cur = targetPath;
+  let info = null;
+  for (;;) {
+    try {
+      info = lstat(cur);
+      break;
+    } catch (error) {
+      if (error?.code !== 'ENOENT') fail('storage_path_unsafe');
+      const up = dirname(cur);
+      if (up === cur) fail('storage_path_unsafe');
+      cur = up;
+    }
+  }
+  if (!info || info.isSymbolicLink() || !info.isDirectory()) fail('storage_path_unsafe');
+  let real;
+  try { real = realpath(cur); } catch { fail('storage_path_unsafe'); }
+  if (real !== cur) fail('storage_path_unsafe');
+  let fsType;
+  try { fsType = Number(statfs(cur).type); } catch { fail('storage_path_unsafe'); }
+  if (!LINUX_LOCAL_FS_TYPES.includes(fsType)) fail('storage_path_unsafe');
+  return cur;
+}
+
 function existingSidecars(path) {
   const found = [];
   for (const suffix of ['-journal', '-wal', '-shm']) {
@@ -309,9 +362,7 @@ export async function createNodeDirectStore(options) {
     rootIdentity = safePath(directory, true);
     if (!sameRealPath(directory)) fail('storage_path_unsafe');
     if (process.platform !== 'win32') {
-      const fsType = Number(statfsSync(directory).type);
-      const localTypes = process.platform === 'darwin' ? [26, 17] : [0xef53, 0x58465342, 0x9123683e];
-      if (!localTypes.includes(fsType)) fail('storage_path_unsafe');
+      assertLocalFilesystemSync(directory);
     }
     dataIdentity = privateFile(dataPath);
     if (process.platform === 'win32' && !existedData) {

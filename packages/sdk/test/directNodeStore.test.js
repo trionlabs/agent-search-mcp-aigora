@@ -542,6 +542,27 @@ describe('Node durable purchase store', () => {
       expect(directNode.isPrivateIp).toBeTypeOf('function');
       expect(directNode.makePinnedLookup).toBeTypeOf('function');
       expect(directNode.assertWin32LocalPrivatePathsSync).toBeTypeOf('function');
+      expect(directNode.assertLocalFilesystemSync).toBeTypeOf('function');
+
+      expect(() => directNode.assertLocalFilesystemSync(root, 'win32')).not.toThrow();
+      const actualStatfs = fs.statfsSync;
+      const okLinux = vi.spyOn(fs, 'statfsSync').mockImplementation((p, o) => Object.assign(actualStatfs(p, o), { type: 0xef53 }));
+      syncBuiltinESMExports();
+      try {
+        expect(() => directNode.assertLocalFilesystemSync(root, 'linux')).not.toThrow();
+        expect(() => directNode.assertLocalFilesystemSync(root, 'darwin')).toThrow('storage_path_unsafe');
+      } finally { okLinux.mockRestore(); syncBuiltinESMExports(); }
+      const okDarwin = vi.spyOn(fs, 'statfsSync').mockImplementation((p, o) => Object.assign(actualStatfs(p, o), { type: 26 }));
+      syncBuiltinESMExports();
+      try {
+        expect(() => directNode.assertLocalFilesystemSync(root, 'darwin')).not.toThrow();
+        expect(() => directNode.assertLocalFilesystemSync(root, 'linux')).toThrow('storage_path_unsafe');
+      } finally { okDarwin.mockRestore(); syncBuiltinESMExports(); }
+      const badFs = vi.spyOn(fs, 'statfsSync').mockImplementation((p, o) => Object.assign(actualStatfs(p, o), { type: 0x794c7630 }));
+      syncBuiltinESMExports();
+      try {
+        expect(() => directNode.assertLocalFilesystemSync(root, 'linux')).toThrow('storage_path_unsafe');
+      } finally { badFs.mockRestore(); syncBuiltinESMExports(); }
 
       const syncSpy = vi.spyOn(childProcess, 'execFileSync').mockImplementation(() => 'OK\n');
       syncBuiltinESMExports();
@@ -726,4 +747,56 @@ describe('Node durable purchase store', () => {
     await waitMessage(contender, close, 'closed');
     expect(await bounded(contender.exit)).toEqual({ code: 0, signal: null });
   }, 15000);
+
+  it('prechecks Linux local filesystems (ext4/xfs/btrfs) on deepest existing ancestor and rejects tmpfs/overlayfs/NFS/FUSE/symlinks', async () => {
+    const directNode = await import('../src/directNode.js');
+    expect(directNode.assertLinuxLocalPrivatePathSync).toBeTypeOf('function');
+    expect(directNode.LINUX_LOCAL_FS_TYPES).toEqual([0xef53, 0x58465342, 0x9123683e]);
+
+    const root = await mkdtemp(join(await realpath(tmpdir()), 'aigora-node-store-test-linux-fs-'));
+    roots.push(root);
+    const nested = join(root, 'not-yet-created', '.aigora', 'pay');
+
+    // Accepts ext4, xfs, btrfs via statfs DI on deepest existing ancestor.
+    for (const fsType of [0xef53, 0x58465342, 0x9123683e]) {
+      const ancestor = directNode.assertLinuxLocalPrivatePathSync(nested, {
+        statfs: () => /** @type {any} */ ({ type: fsType }),
+      });
+      expect(ancestor).toBe(root);
+    }
+
+    // Rejects tmpfs (0x01021994), overlayfs (0x794c7630), NFS (0x6969), FUSE (0x65735546), SMB2 (0xfe534d42), CIFS (0xff534d42).
+    for (const badType of [0x01021994, 0x794c7630, 0x6969, 0x65735546, 0xfe534d42, 0xff534d42, 0]) {
+      expect(() => directNode.assertLinuxLocalPrivatePathSync(nested, {
+        statfs: () => /** @type {any} */ ({ type: badType }),
+      })).toThrow('storage_path_unsafe');
+    }
+
+    // Rejects symlinks (both at deepest existing ancestor and in higher ancestor components).
+    const realSub = join(root, 'real-sub');
+    await mkdir(realSub, { mode: 0o700 });
+    const linkSub = join(root, 'link-sub');
+    await symlink(realSub, linkSub);
+    expect(() => directNode.assertLinuxLocalPrivatePathSync(join(linkSub, '.aigora', 'pay'), {
+      statfs: () => /** @type {any} */ ({ type: 0xef53 }),
+    })).toThrow('storage_path_unsafe');
+    const nestedUnderReal = join(realSub, 'child');
+    await mkdir(nestedUnderReal, { mode: 0o700 });
+    expect(() => directNode.assertLinuxLocalPrivatePathSync(join(linkSub, 'child', '.aigora', 'pay'), {
+      statfs: () => /** @type {any} */ ({ type: 0xef53 }),
+    })).toThrow('storage_path_unsafe');
+
+    // Rejects file as ancestor, relative paths, .. traversal, control chars, and statfs failures.
+    const fileAncestor = join(root, 'plain-file');
+    await writeFile(fileAncestor, 'x', { mode: 0o600 });
+    expect(() => directNode.assertLinuxLocalPrivatePathSync(join(fileAncestor, '.aigora', 'pay'), {
+      statfs: () => /** @type {any} */ ({ type: 0xef53 }),
+    })).toThrow('storage_path_unsafe');
+    expect(() => directNode.assertLinuxLocalPrivatePathSync('relative/.aigora/pay')).toThrow('storage_path_unsafe');
+    expect(() => directNode.assertLinuxLocalPrivatePathSync(`${root}/../other/.aigora/pay`)).toThrow('storage_path_unsafe');
+    expect(() => directNode.assertLinuxLocalPrivatePathSync(`${root}\n/.aigora/pay`)).toThrow('storage_path_unsafe');
+    expect(() => directNode.assertLinuxLocalPrivatePathSync(nested, {
+      statfs: () => { throw new Error('EACCES'); },
+    })).toThrow('storage_path_unsafe');
+  });
 });

@@ -339,7 +339,7 @@ function celoResult(binding, input, out) {
  * @param {any} binding
  * @param {string} requestBody
  * @param {any} result
- * @param {{cryptoImpl?:Crypto}} [options]
+ * @param {{cryptoImpl?: Crypto | import('node:crypto').webcrypto.Crypto}} [options]
  */
 export async function validateDirectOperationResult(binding, requestBody, result, { cryptoImpl } = {}) {
   if (typeof cryptoImpl?.subtle?.digest !== 'function') fail('crypto_unavailable');

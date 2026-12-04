@@ -23,8 +23,8 @@ export const MAINNET = Object.freeze({
   identityRegistry: '0x8004A169FB4a3325136EB29fA0ceB6D2e539a432',
   usdc: '0xcebA9300f2b948710d2653dD7B07f33A8B32118C',
   rpcUrl: 'https://forno.celo.org',
-  // The public Aigora MCP, as @aigora/mcp's bridge defaults to it.
-  mcpUrl: 'https://aigora-prd-mcp-vfl5n4ujkq-ey.a.run.app/mcp',
+  // The public Aigora MCP, as @aigora/mcp's bridge defaults to it (AD-408 P4).
+  mcpUrl: 'https://mcp.aigora.org/mcp',
   // OA-314 / OA-453 Rule 3 on Mainnet: a verified Self Agent ID in this registry (S5).
   selfRegistry: '0xaC3DF9ABf80d0F5c020C06B04Cced27763355944',
   facilitatorUrl: 'https://api.x402.celo.org',
@@ -41,11 +41,36 @@ export const LEGACY_ROWS = Object.freeze({
 /** Current ERC-8004 registration reads over a host-supplied read-only client (5 s per read). */
 export const registrationReader = (client, now = Date.now, row = ROW) => createDirectRegistrationReader({ client, chain: row, now });
 
-/** A read-only client for the row's public Forno RPC; no Aigora credential (AD-188 §4). */
-export const publicClient = (row = ROW) => createPublicClient({ transport: http(row.rpcUrl) });
+/** Bounded RPC read timeout strictly below directContinuation's 4 s hostRead timeout so stalled RPCs report rpc_unavailable. */
+export const RPC_TIMEOUT_MS = 3_000;
 
-/** The wallet's USDC balance at latest as an atomic decimal string, or null when the RPC fails. */
-export async function usdcBalance(client, wallet, row = ROW) {
-  try { return String(await client.readContract({ address: row.usdc, abi: erc20, functionName: 'balanceOf', args: [wallet] })); }
-  catch { return null; }
+/** A read-only client for the row's public Forno RPC; no Aigora credential (AD-188 §4). */
+export const publicClient = (row = ROW, { timeout = RPC_TIMEOUT_MS } = {}) =>
+  createPublicClient({ transport: http(row.rpcUrl, { timeout, retryCount: 0 }) });
+
+/** The wallet's USDC balance at latest as an atomic decimal string, or null when the RPC fails, times out, or is aborted. */
+export async function usdcBalance(client, wallet, row = ROW, { signal = undefined, timeoutMs = RPC_TIMEOUT_MS } = {}) {
+  if (!client || typeof client.readContract !== 'function' || signal?.aborted) return null;
+  const boundedTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : RPC_TIMEOUT_MS;
+  let timer;
+  const timeoutPromise = new Promise(resolve => {
+    timer = setTimeout(() => resolve(null), boundedTimeoutMs);
+    timer.unref?.();
+  });
+  let onAbort;
+  const abortPromise = signal
+    ? new Promise(resolve => {
+        onAbort = () => resolve(null);
+        signal.addEventListener('abort', onAbort, { once: true });
+      })
+    : null;
+  const readPromise = Promise.resolve()
+    .then(() => client.readContract({ address: row.usdc, abi: erc20, functionName: 'balanceOf', args: [wallet] }))
+    .then(value => String(value), () => null);
+  try {
+    return await Promise.race(abortPromise ? [readPromise, timeoutPromise, abortPromise] : [readPromise, timeoutPromise]);
+  } finally {
+    clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+  }
 }

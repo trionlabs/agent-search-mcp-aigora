@@ -142,13 +142,22 @@ export function matchPaymentRequired(paymentRequired, expected, nowSeconds = Mat
 /** Build the official v2 exact/EIP-3009 PaymentPayload after strict matching has already passed. */
 export async function createExactEvmPaymentPayload({ paymentRequired, requirement, signer }) {
   if (!signer?.address || typeof signer?.signTypedData !== 'function') throw new Error('wallet_not_ready');
-  const client = new x402Client().register(
-    requirement.network,
-    new ExactEvmScheme({
-      address: getAddress(signer.address),
-      signTypedData: (typedData) => signer.signTypedData(typedData),
-    }),
-  );
+  const client = x402Client.fromConfig({
+    schemes: [{
+      network: requirement.network,
+      client: new ExactEvmScheme({
+        address: getAddress(signer.address),
+        signTypedData: (typedData) => signer.signTypedData(typedData),
+      }),
+    }],
+    spendControls: {
+      allowedAssets: [{
+        network: requirement.network,
+        asset: requirement.asset,
+        maxAmountPerPayment: String(requirement.amount),
+      }],
+    },
+  });
   return client.createPaymentPayload({
     ...paymentRequired,
     accepts: [requirement],

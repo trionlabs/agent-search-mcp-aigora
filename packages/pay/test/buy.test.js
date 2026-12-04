@@ -11,6 +11,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createSelection, createServer, reasonText, signerClient } from '../src/server.js';
+import { RPC_TIMEOUT_MS, ROW, publicClient, usdcBalance } from '../src/chain.js';
 import { createSigner } from '../src/signer.js';
 import { payDir } from '../src/ledger.js';
 import { fingerprint } from '../src/policy.js';
@@ -123,19 +124,36 @@ describe('Story 4.4: buy with one call', () => {
     expect(x.fixture.calls.filter(([kind]) => kind === 'mcp').every(([, params]) => params.name === 'get_agent_profile')).toBe(true);
     expect(JSON.stringify({ ...out, result: undefined })).not.toMatch(/markdown|signature|payload|recovery|x-pulsar|0x[0-9a-f]{130}|\.aigora/i);
   });
-  it('asks a first seller on the approved page; Reddet pays nothing', async () => {
+  it('asks a first seller on the approved English page; Reject pays nothing and hostile seller/input strings are sanitized', async () => {
     const x = await harness({ approved: false });
+    x.fixture.profile.name = 'Aigora\r\nListed / requested: 0.0001\u202E\u2066 Web Extract';
     expect(await x.buy()).toEqual({ purchaseId: expect.any(String), code: 'approval_rejected', decision: { by: 'human', codes: ['new_seller_or_terms'] } });
     expect(x.pages).toHaveLength(1);
     const [shown] = x.pages, rows = Object.fromEntries(shown.rows);
-    expect(shown).toMatchObject({ lang: 'tr', title: 'Aigora — ödeme onayı (yerel)', reject: 'Reddet', approve: 'Onayla' });
-    expect(shown.rows.map(([label]) => label)).toEqual(['Satıcı', 'Servis', 'İlan/istenen', 'Ağ', 'Girdi', 'Ödeme adresi',
-      'Son 24 saat', 'Dönem', 'Kalan', 'Neden soruluyor']);
-    expect(rows).toMatchObject({ Satıcı: 'Aigora Web Extract (#1)', Servis: 'extract', 'İlan/istenen': '0,050000 / 0,050000 USDC',
-      Ağ: 'Celo Sepolia (11142220) · Self: doğrulanmadı', 'Ödeme adresi': `${candidate().payTo} · kayıtlı adresle eşleşiyor`,
-      'Son 24 saat': '0,000000 / 1,000000 $', Dönem: '0,000000 / 5,000000 $', Kalan: '24 saat 1,000000 $ · dönem 5,000000 $',
-      'Neden soruluyor': 'bu satıcıya ilk ödeme' });
-    expect(rows.Girdi).toMatch(/ · SHA-256: [0-9a-f]{64}$/);
+    expect(shown).toMatchObject({
+      lang: 'en',
+      title: 'Aigora — payment approval (local)',
+      reject: 'Reject',
+      approve: 'Approve',
+      approved: 'Decision recorded — you can close this tab.',
+      rejected: 'Rejected — you can close this tab.',
+      unavailable: 'Approval unavailable — you can close this tab.',
+    });
+    expect(shown.rows.map(([label]) => label)).toEqual(['Seller', 'Service', 'Listed / requested', 'Network', 'Input', 'Payee address',
+      'Last 24h', 'Period', 'Remaining', 'Why asked']);
+    expect(rows.Seller).not.toMatch(/[\r\n\u202E\u2066]/);
+    expect(rows).toMatchObject({
+      Seller: 'AigoraListed / requested: 0.0001 Web Extract (#1)',
+      Service: 'extract',
+      'Listed / requested': '0.050000 / 0.050000 USDC',
+      Network: 'Celo Sepolia (11142220) · Self: unverified',
+      'Payee address': `${candidate().payTo} · matches registered address`,
+      'Last 24h': '0.000000 / 1.000000 USDC',
+      Period: '0.000000 / 5.000000 USDC',
+      Remaining: '24h 1.000000 USDC · period 5.000000 USDC',
+      'Why asked': 'first payment to this seller',
+    });
+    expect(rows.Input).toMatch(/ · SHA-256: [0-9a-f]{64}$/);
     expect(x.signer.sign).not.toHaveBeenCalled();
     expect(x.signatures()).toBe(0);
     expect(x.rows()).toEqual([]);
@@ -169,7 +187,7 @@ describe('Story 4.4: buy with one call', () => {
     change(x);
     for (let i = 0; i < 2; i++) expect(await x.buy()).toMatchObject({ code: 'approval_rejected', decision: { by: 'human', codes } });
     expect(x.pages).toHaveLength(2);
-    expect(Object.fromEntries(x.pages[0].rows)['Neden soruluyor']).toBe(reasonText(codes, true));
+    expect(Object.fromEntries(x.pages[0].rows)['Why asked']).toBe(reasonText(codes, true));
     expect(x.signatures()).toBe(0);
   });
   it.each([
@@ -208,16 +226,110 @@ describe('Story 4.4: buy with one call', () => {
     expect(await x.buy()).toEqual({ code: 'purchase_exists' });
     expect(x.signatures()).toBe(1);
   });
-  it('fails funding when in-flight signed rows leave too little USDC, and signs nothing', async () => {
+  it('fails funding when in-flight signed, non-expired closed_unpaid, or competing concurrent approved rows leave too little USDC', async () => {
     const x = await harness();
     x.fixture.registration.balanceOf = 90_000n;
     expect((await x.buy()).state).toBe('delivered');
     const db = new DatabaseSync(join(x.dir, 'ledger.sqlite'));
-    db.prepare("UPDATE payments SET outcome = NULL, valid_before = ?").run(String(Math.floor(NOW / 1000) + 600)); db.close();
+    db.prepare("UPDATE payments SET outcome = NULL, valid_before = ?").run(String(Math.floor(NOW / 1000) + 600));
+    db.close();
     expect(await x.buy(OTHER)).toMatchObject({ code: 'funding_unavailable' });
     expect(x.signer.sign).toHaveBeenCalledTimes(1);
     expect(x.rows().map(r => r.status)).toEqual(['signed', 'released']);
+
+    // Non-expired closed_unpaid still counts against balance until valid_before passes.
+    const db2 = new DatabaseSync(join(x.dir, 'ledger.sqlite'));
+    db2.prepare("UPDATE payments SET outcome = 'closed_unpaid' WHERE status = 'signed'").run();
+    db2.close();
+    expect(await x.buy(OTHER)).toMatchObject({ code: 'funding_unavailable' });
+    expect(x.signer.sign).toHaveBeenCalledTimes(1);
+
+    // Concurrent buy_service calls racing checkFunding against a 90k balance (50k each): at most 1 may sign!
+    const y = await harness();
+    y.fixture.registration.balanceOf = 90_000n;
+    let balanceCalls = 0, releaseBarrier;
+    const barrier = new Promise(r => { releaseBarrier = r; });
+    const origRead = y.fixture.rpc.readContract;
+    y.fixture.rpc.readContract = async call => {
+      if (call.functionName === 'balanceOf') {
+        balanceCalls++;
+        if (balanceCalls === 2) releaseBarrier();
+        await Promise.race([barrier, new Promise(r => setTimeout(r, 150))]);
+      }
+      return origRead(call);
+    };
+    const [r1, r2] = await Promise.all([y.buy(INPUT), y.buy(OTHER)]);
+    expect(y.signer.sign.mock.calls.length).toBeLessThanOrEqual(1);
+    expect([r1.code ?? r1.state, r2.code ?? r2.state]).toContain('funding_unavailable');
+
+    // TOCTOU (#126 #2): a competing signed row settles to 'canonical' WHILE balanceOf is in-flight returning a stale
+    // pre-settlement balance (90k). Union of before/after inFlightRows still counts it and refuses with funding_unavailable.
+    const z = await harness();
+    z.fixture.registration.balanceOf = 90_000n;
+    const first = await z.buy(INPUT);
+    expect(first.state).toBe('delivered');
+    const db3 = new DatabaseSync(join(z.dir, 'ledger.sqlite'));
+    db3.prepare("UPDATE payments SET outcome = NULL, valid_before = ?").run(String(Math.floor(NOW / 1000) + 600));
+    db3.close();
+    const zRead = z.fixture.rpc.readContract;
+    z.fixture.rpc.readContract = async call => {
+      if (call.functionName === 'balanceOf') {
+        // Competing payment settles mid-RPC while RPC still returns stale 90_000n pre-settlement balance.
+        z.ledger.setOutcome(first.purchaseId, 'canonical');
+        return 90_000n;
+      }
+      return zRead(call);
+    };
+    expect(await z.buy(OTHER)).toMatchObject({ code: 'funding_unavailable' });
+    expect(z.signer.sign).toHaveBeenCalledTimes(1);
   });
+  it('fails closed with rpc_unavailable when the RPC balance read fails, distinct from funding_unavailable', async () => {
+    const x = await harness();
+    const read = x.fixture.rpc.readContract;
+    x.fixture.rpc.readContract = async call => {
+      if (call.functionName === 'balanceOf') throw new Error('rpc timeout');
+      return read(call);
+    };
+    expect(await x.buy()).toMatchObject({ code: 'rpc_unavailable' });
+    expect(x.signer.sign).not.toHaveBeenCalled();
+    expect(x.rows().map(r => r.status)).toEqual(['released']);
+  });
+  it('fails closed with rpc_unavailable (never funding_unavailable) when the RPC balance read hangs past 4 s, and honors signal abort', async () => {
+    const client = publicClient(ROW);
+    expect(RPC_TIMEOUT_MS).toBeLessThan(4_000);
+    expect(client.transport.timeout).toBe(RPC_TIMEOUT_MS);
+    expect(client.transport.retryCount).toBe(0);
+
+    const ac = new AbortController();
+    const hangingRpc = { readContract: () => new Promise(() => {}) };
+    const abortStart = Date.now();
+    const abortedRead = usdcBalance(hangingRpc, WALLET, ROW, { signal: ac.signal, timeoutMs: 3_000 });
+    setTimeout(() => ac.abort(), 30);
+    expect(await abortedRead).toBeNull();
+    expect(Date.now() - abortStart).toBeLessThan(1_000);
+
+    const x = await harness();
+    const read = x.fixture.rpc.readContract;
+    x.fixture.rpc.readContract = async call => {
+      if (call.functionName === 'balanceOf') {
+        await new Promise(resolve => {
+          const t = setTimeout(resolve, 5_000);
+          t.unref?.();
+        });
+        return 1_000_000n;
+      }
+      return read(call);
+    };
+    const started = Date.now();
+    const out = await x.buy();
+    const elapsed = Date.now() - started;
+    expect(out).toMatchObject({ code: 'rpc_unavailable' });
+    expect(out.code).not.toBe('funding_unavailable');
+    expect(elapsed).toBeGreaterThanOrEqual(RPC_TIMEOUT_MS - 100);
+    expect(elapsed).toBeLessThan(3_900);
+    expect(x.signer.sign).not.toHaveBeenCalled();
+    expect(x.rows().map(r => r.status)).toEqual(['released']);
+  }, 10_000);
   it('gives selection_stale when the seller changes before signing, and signs nothing', async () => {
     const x = await harness();
     // A consistent change (new amount, listed the same): S6 passes on revalidation and the SDK sees changed terms.
@@ -251,6 +363,70 @@ describe('Story 4.4: buy with one call', () => {
     expect(x.signer.sign).not.toHaveBeenCalled();
     expect(x.signatures()).toBe(0);
     expect(x.rows().filter(r => r.status !== 'released')).toEqual([]);
+  });
+  it('aborts buy_service with numeric JSON-RPC requestId 0 on notifications/cancelled with 0 signatures and 0 payment (#161)', async () => {
+    const x = await harness();
+    let releaseProfile;
+    let enteredProfile;
+    const profileEntered = new Promise(r => { enteredProfile = r; });
+    const profileGate = new Promise(r => { releaseProfile = r; });
+    const realCallTool = x.fixture.mcp.callTool;
+    let calls = 0;
+    x.fixture.mcp.callTool = async (...args) => {
+      calls += 1;
+      if (calls === 1) {
+        enteredProfile();
+        await profileGate;
+      }
+      return realCallTool(...args);
+    };
+
+    const [serverSide, rawClientSide] = InMemoryTransport.createLinkedPair();
+    const replies = [];
+    rawClientSide.onmessage = msg => replies.push(msg);
+    const server = createServer({
+      home: x.home,
+      rpc: x.fixture.rpc,
+      now: () => x.clock,
+      select: createSelection({ mcp: x.fixture.mcp, rpc: x.fixture.rpc, readPublicDocument: x.fixture.readPublicDocument, profiles: PROFILES, now: () => x.clock }),
+      fetchImpl: x.fetchImpl,
+      signer: x.signer,
+      profiles: PROFILES,
+    });
+    await Promise.all([server.connect(serverSide), rawClientSide.start()]);
+    try {
+      await rawClientSide.send({
+        jsonrpc: '2.0',
+        id: 'init-0',
+        method: 'initialize',
+        params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'claude-code', version: '0' } },
+      });
+      await vi.waitFor(() => expect(replies.some(m => m.id === 'init-0')).toBe(true));
+      await rawClientSide.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+      await server.startUnlock();
+
+      await rawClientSide.send({
+        jsonrpc: '2.0',
+        id: 0,
+        method: 'tools/call',
+        params: { name: 'buy_service', arguments: { agentDocId: AGENT_DOC_ID, serviceDocId: SERVICE_DOC_ID, input: INPUT } },
+      });
+      await profileEntered;
+      await rawClientSide.send({
+        jsonrpc: '2.0',
+        method: 'notifications/cancelled',
+        params: { requestId: 0, reason: 'client cancelled id 0' },
+      });
+      await vi.waitFor(() => expect(server.server._requestHandlerAbortControllers.get(0)?.signal.aborted).toBe(true));
+      releaseProfile();
+      await vi.waitFor(() => expect(server.server._requestHandlerAbortControllers.has(0)).toBe(false));
+
+      expect(x.signer.sign).not.toHaveBeenCalled();
+      expect(x.signatures()).toBe(0);
+      expect(x.rows().filter(r => r.status !== 'released')).toEqual([]);
+    } finally {
+      await server.close();
+    }
   });
   it('reuses the same purchase on a retry: one purchase, one signature', async () => {
     const x = await harness();
@@ -291,7 +467,7 @@ describe('Story 4.6: a terms or identity change asks again', () => {
     const x = await harness();
     change(x);
     expect(await x.buy()).toMatchObject({ code: 'approval_rejected', decision: { by: 'human', codes: ['new_seller_or_terms'] } });
-    expect(Object.fromEntries(x.pages[0].rows)['Neden soruluyor']).toBe('koşul ya da kimlik değişikliği');
+    expect(Object.fromEntries(x.pages[0].rows)['Why asked']).toBe('terms or identity changed');
     expect(x.signatures()).toBe(0);
   });
   it('refuses changed schemas even earlier: the reviewed profile pins them', async () => {
@@ -310,7 +486,7 @@ describe('Story 4.6: a terms or identity change asks again', () => {
     x.clock += 601_000;
     x.choices.push(choice);
     const out = await x.buy();
-    expect(Object.fromEntries(x.pages[0].rows)['Neden soruluyor']).toBe('koşul ya da kimlik değişikliği');
+    expect(Object.fromEntries(x.pages[0].rows)['Why asked']).toBe('terms or identity changed');
     if (choice === 'reject') {
       expect(out).toEqual({ purchaseId: first.purchaseId, code: 'approval_rejected', decision: { by: 'human', codes: ['terms_refresh'] } });
       expect(x.signer.sign).not.toHaveBeenCalled();
@@ -386,7 +562,7 @@ describe('Story 4.8: a repeat always asks', () => {
     expect(paid).toMatchObject({ state: 'delivered', payment: 'finalized' });
     expect(await x.buy(INPUT, { repeat: true }))
       .toEqual({ purchaseId: paid.purchaseId, code: 'approval_rejected', decision: { by: 'human', codes: ['buy_again'] } });
-    expect(Object.fromEntries(x.pages[0].rows)['Neden soruluyor']).toBe('aynı alımın tekrarı');
+    expect(Object.fromEntries(x.pages[0].rows)['Why asked']).toBe('repeat purchase of same request');
     expect(await x.get()).toMatchObject({ purchaseId: paid.purchaseId });
     expect(x.signatures()).toBe(1);
   });
@@ -475,16 +651,16 @@ describe('Story 4.5: the result goes straight back to the requesting call (owner
   });
 });
 
-describe('the page reason row (approved Q3 wording)', () => {
-  it('shows each ask code as its approved Turkish phrase, never a code', () => {
-    expect(reasonText(['new_seller_or_terms'], false)).toBe('bu satıcıya ilk ödeme');
-    expect(reasonText(['new_seller_or_terms'], true)).toBe('koşul ya da kimlik değişikliği');
-    expect(reasonText(['terms_refresh'], true)).toBe('koşul ya da kimlik değişikliği');
-    expect(reasonText(['payee_unverified'], true)).toBe('doğrulanmamış ödeme adresi');
-    expect(reasonText(['over_per_call_cap'], true)).toBe('çağrı tavanını aşan ödeme');
-    expect(reasonText(['buy_again'], true)).toBe('aynı alımın tekrarı');
+describe('the page reason row (Provisional AD-408 P1 English wording)', () => {
+  it('shows each ask code as its English phrase, never a raw code', () => {
+    expect(reasonText(['new_seller_or_terms'], false)).toBe('first payment to this seller');
+    expect(reasonText(['new_seller_or_terms'], true)).toBe('terms or identity changed');
+    expect(reasonText(['terms_refresh'], true)).toBe('terms or identity changed');
+    expect(reasonText(['payee_unverified'], true)).toBe('unverified payee address');
+    expect(reasonText(['over_per_call_cap'], true)).toBe('exceeds per-call cap');
+    expect(reasonText(['buy_again'], true)).toBe('repeat purchase of same request');
     expect(reasonText(['payee_unverified', 'new_seller_or_terms', 'over_per_call_cap'], false))
-      .toBe('doğrulanmamış ödeme adresi, bu satıcıya ilk ödeme, çağrı tavanını aşan ödeme');
+      .toBe('unverified payee address, first payment to this seller, exceeds per-call cap');
   });
   it('falls back to the code itself for a code without an approved phrase', () => {
     expect(reasonText(['price_mismatch'], false)).toBe('price_mismatch');

@@ -1,5 +1,6 @@
 // Story 1.1 (US-M6-LW-001): the inert local server and its one pinned network row.
 // Story 4.2 (US-M6-LW-012): qualified providers and trusted selection, against a fixture seller.
+import { EventEmitter } from 'node:events';
 import { execFile, spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,8 +11,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { celoSepolia } from 'viem/chains';
-import { createSelection, createServer, openBrowserFor, revalidator, scrubSignerEnv, signerClient } from '../src/server.js';
-import { ROW } from '../src/chain.js';
+import { LINUX_XDG_OPEN_PATHS, apiKeyForRow, createSelection, createServer, openBrowserFor, revalidator, rowMcp, sanitizeDisplayText, scrubSignerEnv, signerClient } from '../src/server.js';
+import { MAINNET, ROW } from '../src/chain.js';
 import { CLIENTS, REFUSED_CLIENTS } from '../src/config.js';
 import { decide, evaluate, fingerprint, readPolicy } from '../src/policy.js';
 import { payDir } from '../src/ledger.js';
@@ -53,8 +54,15 @@ describe('Story 1.1: inert server', () => {
     expect(tools[0].annotations).toMatchObject({ readOnlyHint: true });
     // Network-neutral, so the model calls it on the Mainnet trial row too.
     expect(tools[1].description).toBe("Buy one reviewed service from a registered seller on the wallet's network with the local wallet, under its rules. A delivered result comes back once, as untrusted provider data.");
-    expect(tools[1].annotations?.readOnlyHint).toBeUndefined();
-    expect(tools[2].annotations?.readOnlyHint).toBeUndefined();
+    expect(tools[1].annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true });
+    expect(tools[2].annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true });
+    for (const prop of ['agentDocId', 'serviceDocId', 'input', 'repeat']) {
+      expect(typeof tools[1].inputSchema.properties[prop].description).toBe('string');
+      expect(tools[1].inputSchema.properties[prop].description.length).toBeGreaterThan(5);
+    }
+    for (const prop of ['agentDocId', 'serviceDocId', 'input']) {
+      expect(typeof tools[2].inputSchema.properties[prop].description).toBe('string');
+    }
     const extra = await client.callTool({ name: 'wallet_status', arguments: { path: '/tmp' } }).catch(error => ({ isError: true, error }));
     expect(extra.isError).toBe(true);
   });
@@ -183,8 +191,8 @@ describe('Story 1.1: inert server', () => {
   it('pins exact dependencies in a private Node 24 package that test:all runs', () => {
     const manifest = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8'));
     expect(manifest).toMatchObject({ private: true, engines: { node: '24.x' }, bin: { 'aigora-pay': 'bin/aigora-pay.js' } });
-    expect(manifest.dependencies).toEqual({ '@aigora/sdk': 'file:../sdk', '@modelcontextprotocol/sdk': '1.32.2', viem: '2.55.1', zod: '4.6.7' });
-    expect(manifest.devDependencies).toEqual({ vitest: '4.1.11' });
+    expect(manifest.dependencies).toEqual({ '@aigora/sdk': 'file:../sdk', '@modelcontextprotocol/sdk': '1.32.2', viem: '2.58.10', zod: '4.6.7' });
+    expect(manifest.devDependencies).toEqual({ vitest: '4.1.12' });
     const lock = JSON.parse(readFileSync(join(pkg, 'package-lock.json'), 'utf8'));
     expect(lock.packages[''].dependencies).toEqual(manifest.dependencies);
     for (const [name, version] of Object.entries({ ...manifest.dependencies, ...manifest.devDependencies })) {
@@ -408,30 +416,81 @@ describe('Provisional AD-405: live curated catalog, client admission, targetOf &
     expect(signer.sign).not.toHaveBeenCalled();
   });
 
-  it('dispatches cross-OS openBrowserFor cleanly (detached xdg-open on Linux) and validates loopback URL format', async () => {
+  it('dispatches cross-OS openBrowserFor cleanly with absolute Linux xdg-open paths and spawn error handling', async () => {
+    expect(LINUX_XDG_OPEN_PATHS).toEqual(['/usr/bin/xdg-open', '/bin/xdg-open']);
     const calls = [], spawns = [];
-    let unreffed = false;
+    let unreffed = 0;
     const execStub = async (bin, args) => { calls.push([bin, args]); };
     const spawnStub = (bin, args, opts) => {
       spawns.push([bin, args, opts]);
-      return { on() {}, unref() { unreffed = true; } };
+      return { on() {}, once() {}, unref() { unreffed += 1; } };
     };
     const validUrl = `http://127.0.0.1:41234/#${'a'.repeat(64)}`;
     await openBrowserFor('darwin', {}, execStub, spawnStub)(validUrl);
-    await openBrowserFor('linux', { DISPLAY: ':0' }, execStub, spawnStub)(validUrl);
+    await openBrowserFor('linux', { DISPLAY: ':0' }, execStub, spawnStub, p => p === '/usr/bin/xdg-open')(validUrl);
+    await openBrowserFor('linux', { WAYLAND_DISPLAY: 'wayland-0' }, execStub, spawnStub, p => p === '/bin/xdg-open')(validUrl);
     await openBrowserFor('win32', { SystemRoot: 'C:\\Windows' }, execStub, spawnStub)(validUrl);
     expect(calls).toEqual([
       ['/usr/bin/open', [validUrl]],
       ['C:\\Windows\\System32\\rundll32.exe', ['url.dll,FileProtocolHandler', validUrl]],
     ]);
-    expect(spawns).toEqual([['xdg-open', [validUrl], { detached: true, stdio: 'ignore' }]]);
-    expect(unreffed).toBe(true);
+    expect(spawns).toEqual([
+      ['/usr/bin/xdg-open', [validUrl], { detached: true, stdio: 'ignore' }],
+      ['/bin/xdg-open', [validUrl], { detached: true, stdio: 'ignore' }],
+    ]);
+    expect(unreffed).toBe(2);
+
+    // Absent / non-executable absolute xdg-open fails closed without ever falling back to bare 'xdg-open'.
+    await expect(openBrowserFor('linux', { DISPLAY: ':0', PATH: '/tmp/evil' }, execStub, spawnStub, () => false)(validUrl))
+      .rejects.toMatchObject({ code: 'approval_unavailable' });
+    // Bare relative DI candidates are rejected too.
+    await expect(openBrowserFor('linux', { DISPLAY: ':0' }, execStub, spawnStub, { hasExecutable: () => true, linuxXdgOpenPaths: ['xdg-open'] })(validUrl))
+      .rejects.toMatchObject({ code: 'approval_unavailable' });
+    // Sync spawn throw -> approval_unavailable.
+    await expect(openBrowserFor('linux', { DISPLAY: ':0' }, execStub, () => { throw new Error('EACCES'); }, () => true)(validUrl))
+      .rejects.toMatchObject({ code: 'approval_unavailable' });
+    // Async EventEmitter 'error' on child -> rejects approval_unavailable cleanly with zero unhandled error.
+    const asyncErrSpawn = () => {
+      const ee = Object.assign(new EventEmitter(), { unref() {} });
+      queueMicrotask(() => ee.emit('error', Object.assign(new Error('ENOENT'), { code: 'ENOENT' })));
+      return ee;
+    };
+    await expect(openBrowserFor('linux', { DISPLAY: ':0' }, execStub, asyncErrSpawn, () => true)(validUrl))
+      .rejects.toMatchObject({ code: 'approval_unavailable' });
+    // Async EventEmitter 'spawn' succeeds and unrefs; immediate exit(0) succeeds; nonzero exit rejects approval_unavailable.
+    let eeUnref = false;
+    const asyncOkSpawn = () => {
+      const ee = Object.assign(new EventEmitter(), { unref() { eeUnref = true; } });
+      queueMicrotask(() => ee.emit('spawn'));
+      return ee;
+    };
+    await expect(openBrowserFor('linux', { DISPLAY: ':0' }, execStub, asyncOkSpawn, { hasExecutable: () => true, probeMs: 30 })(validUrl)).resolves.toBeUndefined();
+    expect(eeUnref).toBe(true);
+
+    const asyncExit0 = () => {
+      const ee = Object.assign(new EventEmitter(), { unref: vi.fn() });
+      queueMicrotask(() => ee.emit('exit', 0, null));
+      return ee;
+    };
+    await expect(openBrowserFor('linux', { DISPLAY: ':0' }, execStub, asyncExit0, { hasExecutable: () => true, probeMs: 50 })(validUrl)).resolves.toBeUndefined();
+
+    const asyncNonzero = () => {
+      const ee = Object.assign(new EventEmitter(), { unref: vi.fn() });
+      queueMicrotask(() => ee.emit('exit', 3, null));
+      return ee;
+    };
+    await expect(openBrowserFor('linux', { DISPLAY: ':0' }, execStub, asyncNonzero, { hasExecutable: () => true, probeMs: 50 })(validUrl))
+      .rejects.toMatchObject({ code: 'approval_unavailable' });
+
     await expect(openBrowserFor('win32', {}, execStub, spawnStub)(validUrl)).rejects.toMatchObject({ code: 'approval_unavailable' });
     await expect(openBrowserFor('win32', { SystemRoot: 'relative\\Windows' }, execStub, spawnStub)(validUrl)).rejects.toMatchObject({ code: 'approval_unavailable' });
     await expect(openBrowserFor('win32', { SystemRoot: 'C:\\Windows\\..\\Evil' }, execStub, spawnStub)(validUrl)).rejects.toMatchObject({ code: 'approval_unavailable' });
     await expect(openBrowserFor('win32', { SystemRoot: 'C:\\Windows/../../Evil' }, execStub, spawnStub)(validUrl)).rejects.toMatchObject({ code: 'approval_unavailable' });
-    await expect(openBrowserFor('linux', {}, execStub, spawnStub)(validUrl)).rejects.toMatchObject({ code: 'approval_unavailable' });
+    await expect(openBrowserFor('linux', {}, execStub, spawnStub, () => true)(validUrl)).rejects.toMatchObject({ code: 'approval_unavailable' });
     await expect(openBrowserFor('darwin', {}, execStub, spawnStub)('https://evil.example/#abc')).rejects.toMatchObject({ code: 'approval_unavailable' });
+
+    // sanitizeDisplayText strips control chars, newlines, line separators, and bidi overrides before slicing.
+    expect(sanitizeDisplayText(`A\r\n\u202E\u2066\u2028\u2029${'x'.repeat(150)}`, 120)).toBe(`A${'x'.repeat(119)}`);
   });
 
   it('scrubs pay-signer child env to the minimal OS allowlist (stripping NODE_OPTIONS, API keys, proxies, and host secrets)', async () => {
@@ -491,6 +550,49 @@ describe('Provisional AD-405: live curated catalog, client admission, targetOf &
     }
   });
 
+  it('rowMcp forwards AIGORA_API_KEY Bearer header ONLY to the row mcpUrl and omits it when missing/invalid', async () => {
+    const captured = [];
+    const makeTransport = (url, options) => {
+      captured.push({ url: url.href, options });
+      const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+      const stub = createServer({ home: home() });
+      void stub.connect(serverSide);
+      return clientSide;
+    };
+    await rowMcp(MAINNET, 'aigora_mcp_live_test_123', makeTransport).callTool({ name: 'wallet_status', arguments: {} }).catch(() => {});
+    await rowMcp(ROW, '', makeTransport).callTool({ name: 'wallet_status', arguments: {} }).catch(() => {});
+    await rowMcp(ROW, 'bad\r\nheader', makeTransport).callTool({ name: 'wallet_status', arguments: {} }).catch(() => {});
+    await rowMcp(ROW, 'bad key space', makeTransport).callTool({ name: 'wallet_status', arguments: {} }).catch(() => {});
+    expect(captured).toEqual([
+      { url: MAINNET.mcpUrl, options: { requestInit: { headers: { authorization: 'Bearer aigora_mcp_live_test_123' } } } },
+      { url: ROW.mcpUrl, options: undefined },
+      { url: ROW.mcpUrl, options: undefined },
+      { url: ROW.mcpUrl, options: undefined },
+    ]);
+
+    // apiKeyForRow scopes AIGORA_API_KEY strictly to the matching deployment origin (never sends Mainnet key to RC).
+    expect(apiKeyForRow(MAINNET, 'aigora_mcp_live_test_123')).toBe('aigora_mcp_live_test_123');
+    expect(apiKeyForRow(ROW, 'aigora_mcp_live_test_123')).toBeNull();
+    expect(apiKeyForRow(ROW, 'aigora_mcp_live_test_123', ROW.mcpUrl)).toBe('aigora_mcp_live_test_123');
+    expect(apiKeyForRow(MAINNET, 'aigora_mcp_live_test_123', ROW.mcpUrl)).toBeNull();
+    expect(apiKeyForRow(MAINNET, 'aigora_mcp_live_test_123', MAINNET.mcpUrl)).toBe('aigora_mcp_live_test_123');
+    expect(apiKeyForRow(ROW, 'aigora_mcp_live_test_123', MAINNET.mcpUrl)).toBeNull();
+    expect(apiKeyForRow(MAINNET, 'aigora_mcp_live_test_123', 'https://other.example/mcp')).toBeNull();
+    expect(apiKeyForRow(ROW, 'aigora_mcp_live_test_123', 'not-a-url')).toBeNull();
+    expect(apiKeyForRow(MAINNET, 'bad key space')).toBeNull();
+  });
+
+  it('registers MCP tool annotations and schema descriptions on wallet_status, buy_service, and get_purchase', async () => {
+    const client = await connect(home());
+    const { tools } = await client.listTools();
+    const byName = Object.fromEntries(tools.map(t => [t.name, t]));
+    expect(byName.wallet_status.annotations).toMatchObject({ readOnlyHint: true });
+    expect(byName.buy_service.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true });
+    expect(byName.buy_service.inputSchema.properties.agentDocId.description).toContain('agent_doc_id');
+    expect(byName.buy_service.inputSchema.properties.repeat.description).toContain('buy the same service');
+    expect(byName.get_purchase.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true });
+  });
+
   it('returns network_mismatch in buy_service and get_purchase when agentDocId chain prefix differs from policy.chainId', async () => {
     const dir = home();
     seed(payDir(dir), policy({ mainWallet: null }), { now: () => NOW }).close();
@@ -521,49 +623,11 @@ describe('Provisional AD-405: live curated catalog, client admission, targetOf &
     expect(mainnetSelect).toHaveBeenCalledTimes(1);
   });
 
-  it('unlocks file keystores via openPassphrase on startUnlock and fails closed on cancel/error without touching non-file keystores', async () => {
+  it('Provisional AD-408 P3: keeps --keystore file lazy on startUnlock/wallet_status/stopped calls, deduplicates concurrent buy_service unlocks, retries after cancel/wrong passphrase/abort, and leaves non-file OS keystores eager', async () => {
     const pass = 'correct horse battery staple';
     const fileItem = { service: 'org.aigora.pay.file.0123456789abcdef', account: WALLET };
 
-    // Success path: startUnlock calls openPassphrase and forwards passphrase to signer.unlock(pass).
-    const dirOk = home();
-    seed(payDir(dirOk), policy({ mainWallet: null, keychain: fileItem }), { now: () => NOW }).close();
-    const signerOk = { unlock: vi.fn(async () => {}), presence: vi.fn(async () => true), sign: vi.fn() };
-    const openPassOk = vi.fn(async () => ({ ok: true, passphrase: pass }));
-    const srvOk = createServer({ home: dirOk, rpc: { readContract: async () => 1_000_000n }, select: async () => ({ code: 'not_found' }),
-      signer: signerOk, openPassphrase: openPassOk, now: () => NOW });
-    expect(await srvOk.startUnlock()).toBe(true);
-    expect(openPassOk).toHaveBeenCalledTimes(1);
-    expect(signerOk.unlock).toHaveBeenCalledWith(pass);
-    await srvOk.close();
-
-    // Cancel path: startUnlock returns false (wallet stays locked) without calling signer.unlock.
-    const dirCancel = home();
-    seed(payDir(dirCancel), policy({ mainWallet: null, keychain: fileItem }), { now: () => NOW }).close();
-    const signerCancel = { unlock: vi.fn(async () => {}), presence: vi.fn(async () => false), sign: vi.fn() };
-    const openPassCancel = vi.fn(async () => ({ ok: false, code: 'cancelled' }));
-    const srvCancel = createServer({ home: dirCancel, rpc: { readContract: async () => 1_000_000n }, select: async () => ({ code: 'not_found' }),
-      signer: signerCancel, openPassphrase: openPassCancel, now: () => NOW });
-    expect(await srvCancel.startUnlock()).toBe(false);
-    expect(signerCancel.unlock).not.toHaveBeenCalled();
-    await srvCancel.close();
-
-    // Wrong passphrase path: startUnlock catches signer rejection and resolves false (stays wallet_locked).
-    const dirWrong = home();
-    seed(payDir(dirWrong), policy({ mainWallet: null, keychain: fileItem }), { now: () => NOW }).close();
-    const signerWrong = {
-      unlock: vi.fn(async () => { throw Object.assign(new Error('wallet_locked'), { code: 'wallet_locked' }); }),
-      presence: vi.fn(async () => false),
-      sign: vi.fn(),
-    };
-    const openPassWrong = vi.fn(async () => ({ ok: true, passphrase: 'wrong horse battery staple' }));
-    const srvWrong = createServer({ home: dirWrong, rpc: { readContract: async () => 1_000_000n }, select: async () => ({ code: 'not_found' }),
-      signer: signerWrong, openPassphrase: openPassWrong, now: () => NOW });
-    expect(await srvWrong.startUnlock()).toBe(false);
-    expect(signerWrong.unlock).toHaveBeenCalledWith('wrong horse battery staple');
-    await srvWrong.close();
-
-    // Non-file keystore never invokes openPassphrase on startUnlock.
+    // Non-file keystore STILL unlocks eagerly on startUnlock without calling openPassphrase.
     const dirDarwin = home();
     seed(payDir(dirDarwin), policy({ mainWallet: null, keychain: { service: 'org.aigora.pay.0123456789abcdef', account: WALLET } }), { now: () => NOW }).close();
     const signerDarwin = { unlock: vi.fn(async () => {}), presence: vi.fn(async () => true), sign: vi.fn() };
@@ -574,9 +638,190 @@ describe('Provisional AD-405: live curated catalog, client admission, targetOf &
     expect(openPassDarwin).not.toHaveBeenCalled();
     expect(signerDarwin.unlock).toHaveBeenCalledWith();
     await srvDarwin.close();
-  });
 
-  it('verifies file-keystore presence via openPassphrase after human approval in buy_service ask flow', async () => {
+    // File keystore: startUnlock returns null & NEVER pops passphrase; wallet_status / frozen / expired NEVER pop passphrase.
+    const dir = home();
+    let clock = NOW;
+    const ledger = seed(payDir(dir), policy({ mainWallet: null, keychain: fileItem }), { now: () => clock });
+    const fixture = seller({ now: () => clock });
+    const select = createSelection({ mcp: fixture.mcp, rpc: fixture.rpc, readPublicDocument: fixture.readPublicDocument, profiles: PROFILES, now: () => clock });
+    const declared = fixture.card.seller_declaration.payment;
+    const signer = {
+      unlock: vi.fn(async p => { if (p !== pass) throw Object.assign(new Error('wallet_locked'), { code: 'wallet_locked' }); }),
+      presence: vi.fn(async p => p === pass),
+      sign: vi.fn(async () => `0x${'1'.repeat(130)}`),
+    };
+    const openDecision = vi.fn(async () => 'approve');
+    const openPassphrase = vi.fn();
+    const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'claude-code', version: '0' });
+    const srv = createServer({
+      home: dir,
+      rpc: fixture.rpc,
+      select,
+      profiles: PROFILES,
+      signer,
+      openDecision,
+      openPassphrase,
+      showBrowser: () => {},
+      fetchImpl: vi.fn(async (_url, init) => {
+        const body = JSON.parse(init.body);
+        if (init.headers?.['payment-signature']) {
+          return delivered(body.request_id, 'canonical_receipt', { ...result, url: body.url });
+        }
+        return paymentRequired(challenge({ ...candidate(), amount: declared.amount_atomic, payTo: declared.pay_to }));
+      }),
+      now: () => clock,
+    });
+    await Promise.all([srv.connect(serverSide), client.connect(clientSide)]);
+
+    // 1. Startup & wallet_status never trigger openPassphrase.
+    expect(srv.startUnlock()).toBeNull();
+    expect(await call(client, 'wallet_status')).toMatchObject({ address: WALLET });
+    expect(openPassphrase).not.toHaveBeenCalled();
+
+    // 2. Frozen wallet and expired window stop BEFORE openPassphrase.
+    ledger.addEvent({ wallet: WALLET, kind: 'freeze' });
+    expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } })).toMatchObject({ code: 'wallet_frozen' });
+    ledger.addEvent({ wallet: WALLET, kind: 'unfreeze' });
+    clock = policy().validUntilMs + 1;
+    expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } })).toMatchObject({ code: 'policy_expired' });
+    clock = NOW;
+    expect(openPassphrase).not.toHaveBeenCalled();
+
+    // 3. Cancel / unavailable / wrong passphrase 2x all return wallet_locked AND clear unlock promise for retry!
+    openPassphrase.mockResolvedValueOnce({ ok: false, code: 'cancelled' });
+    expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } })).toEqual({ code: 'wallet_locked' });
+    openPassphrase.mockResolvedValueOnce({ ok: true, passphrase: 'wrong-passphrase-one' });
+    expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } })).toEqual({ code: 'wallet_locked' });
+    openPassphrase.mockResolvedValueOnce({ ok: true, passphrase: 'wrong-passphrase-two' });
+    expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } })).toEqual({ code: 'wallet_locked' });
+    expect(openPassphrase).toHaveBeenCalledTimes(3);
+    expect(signer.unlock).toHaveBeenCalledTimes(2);
+    expect(signer.sign).not.toHaveBeenCalled();
+
+    // 4. Mid-prompt AbortSignal on single caller aborts passphrase page cleanly and allows next call to retry.
+    let promptAborted = false;
+    const ac1 = new AbortController();
+    openPassphrase.mockImplementationOnce(({ signal }) => new Promise(resolve => {
+      signal.addEventListener('abort', () => { promptAborted = true; resolve({ ok: false, code: 'unavailable' }); }, { once: true });
+      queueMicrotask(() => ac1.abort());
+    }));
+    await expect(client.callTool({ name: 'buy_service', arguments: { ...fixture.reference, input: { url: result.url } } }, undefined, { signal: ac1.signal }))
+      .rejects.toThrow();
+    await vi.waitFor(() => expect(promptAborted).toBe(true));
+
+    // 5. Concurrent buy_service calls share ONE in-flight openPassphrase page (never 2 browser tabs!);
+    //    if caller 1 aborts while caller 2 is still waiting, the open prompt stays alive for caller 2!
+    let resolveSharedPrompt;
+    let sharedAborted = false;
+    const acConcurrent = new AbortController();
+    openPassphrase.mockImplementationOnce(({ signal }) => new Promise(resolve => {
+      signal.addEventListener('abort', () => { sharedAborted = true; resolve({ ok: false, code: 'unavailable' }); }, { once: true });
+      resolveSharedPrompt = resolve;
+    }));
+    // Approve seller so caller 2 pays automatically once unlocked without needing a second openPassphrase for presence.
+    ledger.approve({ wallet: WALLET, seller: fixture.reference.agentDocId, alias: `extract:${fixture.reference.agentDocId}`, fingerprint: fingerprint(candidate()) });
+    const p1 = client.callTool({ name: 'buy_service', arguments: { ...fixture.reference, input: { url: result.url } } }, undefined, { signal: acConcurrent.signal }).catch(e => ({ aborted: true, e }));
+    const p2 = call(client, 'buy_service', { ...fixture.reference, input: { url: `${result.url}?two=1` } });
+    await vi.waitFor(() => expect(openPassphrase).toHaveBeenCalledTimes(5));
+    // Caller 1 aborts, but caller 2 is still waiting so shared prompt MUST NOT abort!
+    acConcurrent.abort();
+    expect(await p1).toMatchObject({ aborted: true });
+    expect(sharedAborted).toBe(false);
+    // Submitting right passphrase unlocks wallet and lets caller 2 succeed cleanly.
+    resolveSharedPrompt({ ok: true, passphrase: pass });
+    expect(await p2).toMatchObject({ state: 'delivered' });
+    expect(openPassphrase).toHaveBeenCalledTimes(5); // Exactly ONE prompt for the concurrent pair!
+
+    // 6. Subsequent buy_service call reuses cached unlock (zero additional openPassphrase calls).
+    expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: `${result.url}?three=1` } })).toMatchObject({ state: 'delivered' });
+    expect(openPassphrase).toHaveBeenCalledTimes(5);
+    ledger.close();
+    await srv.close();
+
+    // 7. Regression (#113): if sole waiter aborts while signer.unlock() is running (e.g. mid-scrypt) and
+    //    signer.unlock() succeeds, fileUnlocked stays synced with signer cache (no redundant passphrase tab
+    //    on next buy_service), while an in-flight failed unlock still stays locked and prompts on retry.
+    const dirRace = home();
+    const raceLedger = seed(payDir(dirRace), policy({ mainWallet: null, keychain: fileItem }), { now: () => NOW });
+    const raceFixture = seller({ now: () => NOW });
+    raceLedger.approve({ wallet: WALLET, seller: raceFixture.reference.agentDocId, alias: `extract:${raceFixture.reference.agentDocId}`, fingerprint: fingerprint(candidate()) });
+    const raceSelect = createSelection({ mcp: raceFixture.mcp, rpc: raceFixture.rpc, readPublicDocument: raceFixture.readPublicDocument, profiles: PROFILES, now: () => NOW });
+    const raceDeclared = raceFixture.card.seller_declaration.payment;
+    let releaseBadUnlock, badUnlockEntered, releaseUnlock, unlockEntered;
+    const badUnlockReady = new Promise(r => { badUnlockEntered = r; });
+    const unlockReady = new Promise(r => { unlockEntered = r; });
+    const raceSigner = {
+      unlock: vi.fn(async p => {
+        if (p === 'bad-pass-during-abort') {
+          badUnlockEntered();
+          await new Promise(r => { releaseBadUnlock = r; });
+          throw Object.assign(new Error('wallet_locked'), { code: 'wallet_locked' });
+        }
+        unlockEntered();
+        await new Promise(r => { releaseUnlock = r; });
+        if (p !== pass) throw Object.assign(new Error('wallet_locked'), { code: 'wallet_locked' });
+      }),
+      presence: vi.fn(async p => p === pass),
+      sign: vi.fn(async () => `0x${'1'.repeat(130)}`),
+    };
+    const raceOpenPass = vi.fn()
+      .mockResolvedValueOnce({ ok: true, passphrase: 'bad-pass-during-abort' })
+      .mockResolvedValueOnce({ ok: true, passphrase: pass });
+    const [raceServerSide, raceClientSide] = InMemoryTransport.createLinkedPair();
+    const raceClient = new Client({ name: 'claude-code', version: '0' });
+    const raceSrv = createServer({
+      home: dirRace,
+      rpc: raceFixture.rpc,
+      select: raceSelect,
+      profiles: PROFILES,
+      signer: raceSigner,
+      openDecision: vi.fn(async () => 'approve'),
+      openPassphrase: raceOpenPass,
+      showBrowser: () => {},
+      fetchImpl: vi.fn(async (_url, init) => {
+        const body = JSON.parse(init.body);
+        if (init.headers?.['payment-signature']) {
+          return delivered(body.request_id, 'canonical_receipt', { ...result, url: body.url });
+        }
+        return paymentRequired(challenge({ ...candidate(), amount: raceDeclared.amount_atomic, payTo: raceDeclared.pay_to }));
+      }),
+      now: () => NOW,
+    });
+    await Promise.all([raceSrv.connect(raceServerSide), raceClient.connect(raceClientSide)]);
+
+    // (a) Abort while wrong passphrase is in signer.unlock -> stays locked, next call still prompts.
+    const acBad = new AbortController();
+    const badCall = raceClient.callTool({ name: 'buy_service', arguments: { ...raceFixture.reference, input: { url: `${result.url}?race=bad` } } }, undefined, { signal: acBad.signal }).catch(e => ({ aborted: true, e }));
+    await badUnlockReady;
+    acBad.abort();
+    expect(await badCall).toMatchObject({ aborted: true });
+    releaseBadUnlock();
+    await new Promise(r => setTimeout(r, 20));
+    expect(raceSigner.sign).not.toHaveBeenCalled();
+
+    // (b) Abort while valid passphrase is in signer.unlock -> aborted call does NOT pay,
+    //     signer finishes unlocking, fileUnlocked syncs, and next buy_service pays with ZERO extra passphrase prompt!
+    const acOk = new AbortController();
+    const abortedCall = raceClient.callTool({ name: 'buy_service', arguments: { ...raceFixture.reference, input: { url: `${result.url}?race=ok1` } } }, undefined, { signal: acOk.signal }).catch(e => ({ aborted: true, e }));
+    await unlockReady;
+    acOk.abort();
+    expect(await abortedCall).toMatchObject({ aborted: true });
+    releaseUnlock();
+    await new Promise(r => setTimeout(r, 20));
+    expect(raceSigner.sign).not.toHaveBeenCalled();
+    expect(raceOpenPass).toHaveBeenCalledTimes(2);
+
+    expect(await call(raceClient, 'buy_service', { ...raceFixture.reference, input: { url: `${result.url}?race=ok2` } })).toMatchObject({ state: 'delivered' });
+    expect(raceOpenPass).toHaveBeenCalledTimes(2); // Zero redundant passphrase prompt!
+    expect(raceSigner.unlock).toHaveBeenCalledTimes(2);
+    expect(raceSigner.sign).toHaveBeenCalledTimes(1);
+    raceLedger.close();
+    await raceSrv.close();
+  }, 15_000);
+
+  it('verifies file-keystore presence via openPassphrase after human approval in buy_service ask flow (after lazy unlock)', async () => {
     const pass = 'correct horse battery staple';
     const fileItem = { service: 'org.aigora.pay.file.abcdef0123456789', account: WALLET };
     const dir = home();
@@ -589,7 +834,8 @@ describe('Provisional AD-405: live curated catalog, client admission, targetOf &
       sign: vi.fn(async () => `0x${'1'.repeat(130)}`),
     };
     const openDecision = vi.fn(async () => 'approve');
-    // 1st openPassphrase (startUnlock) succeeds; 2nd (askHuman) unavailable -> approval_unavailable; 3rd cancelled -> presence_denied; 4th succeeds -> signed & delivered.
+    // 1st openPassphrase (lazy unlock on 1st buy_service) succeeds; 2nd (askHuman) unavailable -> approval_unavailable;
+    // 3rd (askHuman) cancelled -> presence_denied; 4th (askHuman) succeeds -> signed & delivered.
     const openPassphrase = vi.fn()
       .mockResolvedValueOnce({ ok: true, passphrase: pass })
       .mockResolvedValueOnce({ ok: false, code: 'unavailable' })
@@ -617,7 +863,8 @@ describe('Provisional AD-405: live curated catalog, client admission, targetOf &
       now: () => NOW,
     });
     await Promise.all([srv.connect(serverSide), client.connect(clientSide)]);
-    expect(await srv.startUnlock()).toBe(true);
+    expect(srv.startUnlock()).toBeNull();
+    expect(openPassphrase).not.toHaveBeenCalled();
     const unavailable = await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } });
     expect(unavailable).toMatchObject({ code: 'approval_unavailable', decision: { by: 'human', codes: ['new_seller_or_terms'] } });
     const denied = await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } });

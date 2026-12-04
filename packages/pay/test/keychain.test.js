@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { MIN_PASSPHRASE_LENGTH, SCRYPT_PARAMS, SERVICE, backendFromService, createKeyStore, decryptKeyRecord, encryptKeyRecord, serviceName, win32SystemBin } from '../src/keychain.js';
+import { LINUX_SECRET_TOOL_PATHS, MIN_PASSPHRASE_LENGTH, SCRYPT_PARAMS, SERVICE, backendFromService, createKeyStore, decryptKeyRecord, encryptKeyRecord, serviceName, win32SystemBin } from '../src/keychain.js';
 import { TEST_KEY, WALLET } from './helpers/fixtures.js';
 import { fakeSecurity } from './helpers/fakeSecurity.js';
 
@@ -95,10 +95,56 @@ describe('linux secret-tool adapter', () => {
     expect(store.deleteCommand(item)).toBe(`secret-tool clear service ${item.service} account ${WALLET}`);
   });
 
-  it('falls back to 0600 AES-256-GCM file keystore when GUI/D-Bus or secret-tool is unavailable', () => {
+  it('falls back to 0600 AES-256-GCM file keystore when GUI/D-Bus or secret-tool is unavailable, and never resolves secret-tool via PATH', async () => {
+    expect(LINUX_SECRET_TOOL_PATHS).toEqual(['/usr/bin/secret-tool', '/bin/secret-tool']);
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'aigora-linux-fallback-')));
     expect(createKeyStore({ platform: 'linux', env: {}, dir, hasCommand: () => true }).backend).toBe('file');
     expect(createKeyStore({ platform: 'linux', env: { DISPLAY: ':0', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/tmp/bus' }, dir, hasCommand: () => false }).backend).toBe('file');
+
+    // Planted executable named `secret-tool` in a PATH directory must NEVER be resolved.
+    const evilDir = realpathSync(mkdtempSync(join(tmpdir(), 'aigora-evil-path-')));
+    const evilBin = join(evilDir, 'secret-tool');
+    writeFileSync(evilBin, '#!/bin/sh\necho hijacked\n');
+    chmodSync(evilBin, 0o755);
+    const checked = [];
+    const pathStore = createKeyStore({
+      platform: 'linux',
+      env: { DISPLAY: ':0', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/tmp/bus', PATH: `${evilDir}:/usr/bin:/bin` },
+      dir,
+      hasCommand: cmd => { checked.push(cmd); return cmd === evilBin; },
+    });
+    expect(pathStore.backend).toBe('file');
+    expect(checked).toEqual(['/usr/bin/secret-tool', '/bin/secret-tool', '/usr/bin/secret-tool', '/bin/secret-tool']);
+
+    // Resolves /bin/secret-tool when /usr/bin/secret-tool is absent.
+    const binFallback = createKeyStore({
+      platform: 'linux',
+      env: { DISPLAY: ':0', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/tmp/bus' },
+      dir,
+      hasCommand: cmd => cmd === '/bin/secret-tool',
+    });
+    expect(binFallback.backend).toBe('secret-tool');
+
+    // Bare relative secretToolBin is refused (falls back to file in auto mode, fails closed in forced mode).
+    const bareAuto = createKeyStore({
+      platform: 'linux',
+      env: { DISPLAY: ':0', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/tmp/bus' },
+      dir,
+      secretToolBin: 'secret-tool',
+      hasCommand: () => true,
+    });
+    expect(bareAuto.backend).toBe('file');
+    const bareForced = createKeyStore({
+      platform: 'linux',
+      backend: 'secret-tool',
+      env: { DISPLAY: ':0', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/tmp/bus' },
+      dir,
+      secretToolBin: 'secret-tool',
+      hasCommand: () => true,
+    });
+    const item = { service: serviceName('secret-tool'), account: WALLET };
+    await expect(bareForced.add(item, TEST_KEY)).rejects.toMatchObject({ code: 'keychain_unavailable' });
+    await expect(bareForced.read(item)).rejects.toMatchObject({ code: 'wallet_locked' });
   });
 });
 

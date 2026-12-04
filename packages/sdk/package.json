@@ -10,6 +10,7 @@
     ".": "./src/index.js",
     "./direct": "./src/direct.js",
     "./direct/node": "./src/directNode.js",
+    "./direct/node/store": "./src/directNodeStore.js",
     "./direct/node/review": "./src/directNodeReviewServer.js"
   },
   "scripts": {
@@ -18,14 +19,14 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@x402/core": "~2.18.0",
-    "@x402/evm": "~2.18.0",
+    "@x402/core": "^2.18.0",
+    "@x402/evm": "^2.18.0",
     "viem": "^2.55.1"
   },
   "devDependencies": {
     "@types/node": "24.19.2",
     "typescript": "^5.6.0",
-    "vitest": "^4.1.11"
+    "vitest": "^4.1.12"
   },
   "overrides": {
     "nanoid": "3.3.18",
