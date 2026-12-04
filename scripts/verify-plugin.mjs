@@ -7,7 +7,7 @@ import { parseJson, readApprovedSkills, readRegularTree, sha256, sourceGit, veri
 
 export const DISTRIBUTION_REPOSITORY = 'https://github.com/trionlabs/agent-search-mcp-aigora';
 export const ENDPOINT = 'https://mcp.aigora.org/mcp';
-const BRIDGE_BASE = '978e66196ce320211eba970a7d48e1a8ffe0ca61';
+const BRIDGE_BASE = '5954282fde7073b7dd5d6c546e00d517b19e9ab9';
 const NATIVE_FILES = ['.claude-plugin/plugin.json', '.mcp.json', 'mcp.json', 'plugin.json'];
 const safeJson = parseJson;
 const matches = (actual, expected, message) => assert(isDeepStrictEqual(actual, expected), message);

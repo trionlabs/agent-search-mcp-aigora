@@ -172,7 +172,7 @@ test('snapshot_check_is_nonmutating_and_rejects_unrelated_output', async (t) => 
   assert.deepEqual(await snapshot(f.packageRoot), withExtra);
 });
 
-const BRIDGE_BASE = '978e66196ce320211eba970a7d48e1a8ffe0ca61';
+const BRIDGE_BASE = '5954282fde7073b7dd5d6c546e00d517b19e9ab9';
 const NATIVE_PATHS = [
   '.agents/plugins/marketplace.json', '.claude-plugin/marketplace.json',
   'plugins/aigora/plugin.json', 'plugins/aigora/mcp.json',
@@ -316,10 +316,10 @@ test('new_plugin_paths_excluded_from_npm_roster', async (t) => {
   const before = await snapshot(join(f.packageRoot, 'plugins'));
   await verifyPlugin(f);
   assert.deepEqual(await snapshot(join(f.packageRoot, 'plugins')), before);
-  const packageJson = JSON.parse(await readFile(join(f.packageRoot, 'package.json'), 'utf8'));
+  const packageJson = JSON.parse(await readFile(join(f.packageRoot, 'packages/mcp/package.json'), 'utf8'));
   assert(!packageJson.files.includes('plugins/'));
   assert(!packageJson.files.includes('.github/'));
-  assert.equal(packageJson.version, '0.1.2');
+  assert.equal(packageJson.version, '0.3.0');
 });
 
 test('workspace_layout_frozen_npm_inputs_and_roster', async (t) => {
