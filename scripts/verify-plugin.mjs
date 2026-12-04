@@ -7,8 +7,9 @@ import { parseJson, readApprovedSkills, readRegularTree, sha256, sourceGit, veri
 
 export const DISTRIBUTION_REPOSITORY = 'https://github.com/trionlabs/agent-search-mcp-aigora';
 export const ENDPOINT = 'https://mcp.aigora.org/mcp';
-const BRIDGE_BASE = '5954282fde7073b7dd5d6c546e00d517b19e9ab9';
+const BRIDGE_BASE = 'ac0843a3ed1523c9907b902e3bcd57526150a365';
 const NATIVE_FILES = ['.claude-plugin/plugin.json', '.mcp.json', 'mcp.json', 'plugin.json'];
+const REQUIRED_RECEIPT_PATHS = [...NATIVE_FILES, 'skills-source.json'];
 const safeJson = parseJson;
 const matches = (actual, expected, message) => assert(isDeepStrictEqual(actual, expected), message);
 function keys(value, expected, label) {
@@ -119,14 +120,27 @@ export async function verifyFrozenNpmInputs(packageRoot, baseCommit = BRIDGE_BAS
   return { baseCommit, filesChecked: hashes.length, sha256: payloadDigest(hashes) };
 }
 
-function validatePriorReceipt(receipt, filePaths) {
+function validatePriorReceipt(receipt) {
   assert(receipt && receipt.schemaVersion === 1 && typeof receipt.version === 'string' &&
-    Array.isArray(receipt.files) && /^[a-f0-9]{64}$/.test(receipt.payloadSha256 ?? ''), 'invalid prior baseline receipt');
+    Array.isArray(receipt.files) && receipt.files.length > 0 && /^[a-f0-9]{64}$/.test(receipt.payloadSha256 ?? ''), 'invalid prior baseline receipt');
   assert(receipt.distributionRepository === DISTRIBUTION_REPOSITORY, 'prior receipt belongs to a different distribution home/repository');
   versionParts(receipt.version);
-  const paths = receipt.files.map((file) => file.path);
-  matches(paths, filePaths, 'prior baseline receipt file roster differs');
-  assert(receipt.files.every((file) => /^[a-f0-9]{64}$/.test(file.sha256 ?? '')), 'invalid prior baseline file hash');
+  const paths = [];
+  for (const file of receipt.files) {
+    keys(file, ['path', 'sha256'], 'prior baseline file entry');
+    assert(typeof file.path === 'string' && file.path.length > 0 && !file.path.startsWith('/') && !/[:\\\0]/.test(file.path) &&
+      !file.path.split('/').some((seg) => seg === '' || seg === '.' || seg === '..'), 'invalid prior baseline file path');
+    assert(/^[a-f0-9]{64}$/.test(file.sha256 ?? ''), 'invalid prior baseline file hash');
+    paths.push(file.path);
+  }
+  const sortedUnique = [...new Set(paths)].sort();
+  matches(paths, sortedUnique, 'prior baseline receipt file paths must be sorted and unique');
+  for (const required of REQUIRED_RECEIPT_PATHS) {
+    assert(paths.includes(required), 'prior baseline receipt missing required path: ' + required);
+  }
+  const requiredSet = new Set(REQUIRED_RECEIPT_PATHS);
+  const priorSkills = paths.filter((path) => !requiredSet.has(path));
+  assert(priorSkills.length > 0 && priorSkills.every((path) => path.startsWith('skills/')), 'prior baseline receipt skill roster invalid');
   assert(payloadDigest(receipt.files) === receipt.payloadSha256, 'prior baseline receipt hash is inconsistent');
 }
 
@@ -177,7 +191,7 @@ export async function verifyPlugin(input) {
   const files = expectedPaths.map((path) => ({ path, sha256: sha256(pluginFiles.get(path)) }));
   const payloadSha256 = payloadDigest(files);
   if (!bootstrap) {
-    validatePriorReceipt(prior, expectedPaths);
+    validatePriorReceipt(prior);
     const order = compareVersions(input.expectedVersion, prior.version);
     assert(order >= 0 && (order > 0 || payloadSha256 === prior.payloadSha256), 'changed payload requires a new version in this home');
   }

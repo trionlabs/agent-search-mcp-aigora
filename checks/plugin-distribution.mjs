@@ -16,6 +16,7 @@ const PATHS = [
   'skills/aigora-feedback/references/other-feedback-form.md',
   'skills/aigora-mcp/SKILL.md',
   'skills/aigora-mcp/references/install.md',
+  'skills/aigora-pay/SKILL.md',
   'skills/aigora-register/SKILL.md',
   'skills/aigora-register/references/registration-fields.md',
 ];
@@ -172,7 +173,7 @@ test('snapshot_check_is_nonmutating_and_rejects_unrelated_output', async (t) => 
   assert.deepEqual(await snapshot(f.packageRoot), withExtra);
 });
 
-const BRIDGE_BASE = '5954282fde7073b7dd5d6c546e00d517b19e9ab9';
+const BRIDGE_BASE = 'ac0843a3ed1523c9907b902e3bcd57526150a365';
 const NATIVE_PATHS = [
   '.agents/plugins/marketplace.json', '.claude-plugin/marketplace.json',
   'plugins/aigora/plugin.json', 'plugins/aigora/mcp.json',
@@ -271,7 +272,7 @@ test('both_manifests_equal_within_home', async (t) => {
   const result = await verifyPlugin(f);
   assert.equal(result.version, '0.2.0'); // Legacy's independent line is 0.1.2.
   assert.equal(result.distributionRepository, 'https://github.com/trionlabs/agent-search-mcp-aigora');
-  assert.equal(result.files.length, 13);
+  assert.equal(result.files.length, 14);
   await changeJson(f, 'plugins/aigora/.claude-plugin/plugin.json', (x) => { x.version = '0.2.1'; });
   await assert.rejects(verifyPlugin(f), /version/i);
 });
@@ -291,6 +292,33 @@ test('first_release_bootstrap_then_same_home_baseline', async (t) => {
   const foreign = { ...first, distributionRepository: 'https://github.com/trionlabs/aigora-skills', version: '0.1.2' };
   await assert.rejects(verifyPlugin({ ...f, expectedVersion: '0.2.1', bootstrap: false, previousHomeReleaseReceipt: foreign }), /home|repository/i);
   await assert.rejects(verifyPlugin({ ...f, expectedVersion: '0.2.1', bootstrap: false, previousHomeReleaseReceipt: { version: '0.2.0' } }), /receipt|baseline/i);
+  // Additive skill growth across versions: an earlier 8-skill-file (13-file) receipt validates a newer 9-skill-file
+  // (14-file) release, while same-version roster mismatch or malformed prior receipts still fail closed.
+  const priorFiles = first.files.filter((file) => file.path !== 'skills/aigora-pay/SKILL.md');
+  const makePrior = (files) => ({ ...first, version: '0.2.2', files, payloadSha256: hash(Buffer.from(JSON.stringify(files))) });
+  const prior13 = makePrior(priorFiles);
+  for (const path of ['plugins/aigora/plugin.json', 'plugins/aigora/.claude-plugin/plugin.json']) {
+    await changeJson(f, path, (x) => { x.version = '0.3.0'; });
+  }
+  const additive = await verifyPlugin({ ...f, expectedVersion: '0.3.0', bootstrap: false, previousHomeReleaseReceipt: prior13 });
+  assert.equal(additive.version, '0.3.0');
+  assert.equal(additive.files.length, 14);
+  for (const path of ['plugins/aigora/plugin.json', 'plugins/aigora/.claude-plugin/plugin.json']) {
+    await changeJson(f, path, (x) => { x.version = '0.2.2'; });
+  }
+  await assert.rejects(verifyPlugin({ ...f, expectedVersion: '0.2.2', bootstrap: false, previousHomeReleaseReceipt: prior13 }), /version/i);
+  for (const path of ['plugins/aigora/plugin.json', 'plugins/aigora/.claude-plugin/plugin.json']) {
+    await changeJson(f, path, (x) => { x.version = '0.3.0'; });
+  }
+  const sortByPath = (files) => [...files].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  const traversalPrior = makePrior(sortByPath([...priorFiles, { path: '../escape.md', sha256: '0'.repeat(64) }]));
+  await assert.rejects(verifyPlugin({ ...f, expectedVersion: '0.3.0', bootstrap: false, previousHomeReleaseReceipt: traversalPrior }), /invalid prior baseline file path/);
+  const unsortedPrior = makePrior([...priorFiles].reverse());
+  await assert.rejects(verifyPlugin({ ...f, expectedVersion: '0.3.0', bootstrap: false, previousHomeReleaseReceipt: unsortedPrior }), /prior baseline receipt file paths must be sorted and unique/);
+  const missingNativePrior = makePrior(priorFiles.filter((file) => file.path !== 'mcp.json'));
+  await assert.rejects(verifyPlugin({ ...f, expectedVersion: '0.3.0', bootstrap: false, previousHomeReleaseReceipt: missingNativePrior }), /prior baseline receipt missing required path: mcp\.json/);
+  const nonSkillPrior = makePrior(sortByPath([...priorFiles, { path: 'extra.txt', sha256: '0'.repeat(64) }]));
+  await assert.rejects(verifyPlugin({ ...f, expectedVersion: '0.3.0', bootstrap: false, previousHomeReleaseReceipt: nonSkillPrior }), /prior baseline receipt skill roster invalid/);
 });
 
 test('changed_payload_requires_new_version', async (t) => {

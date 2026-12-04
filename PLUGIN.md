@@ -12,7 +12,7 @@ If your plugin came from trionlabs/aigora-skills, keep it and update it there. T
 
 A refresh follows your selected source; it does not replace that source. No automatic replacement or sunset is included in this release. A future explicit source-replacement path needs its own verified instructions; there is no one-line migration procedure here.
 
-Your optional Tier-1 settings and client permissions remain yours. The plugin embeds no shared key and runs no npm bridge or install hook. From 0.2.1 it connects to `https://mcp.aigora.org/mcp`. It is not a sandbox or an enforced read-only channel: some tools can publish to IPFS before a wallet signature. Read the guide before approving a tool.
+Your optional Tier-1 settings and client permissions remain yours. The plugin embeds no shared key and runs no npm bridge or install hook. From 0.2.1 it connects to `https://mcp.aigora.org/mcp`. From 0.3.0 it also bundles `aigora-pay` as opt-in guidance for the separate local stdio bridge (the plugin never installs or runs it; local payment flows and plugin+bridge coexistence are outside this home's HTTP read qualification). It is not a sandbox or an enforced read-only channel: some tools can publish to IPFS before a wallet signature. Read the guide before approving a tool.
 
 ## Client and release evidence
 
@@ -32,7 +32,7 @@ The publisher releases the new-home candidate first, the coordinated legacy guid
 
 ## Maintainer checks
 
-The snapshot helper reads only Git blobs at the exact qualified upstream commit and verifies the eight independently supplied file hashes. Check mode does not write. A changed upstream SHA must be reviewed and regenerated; no automatic source or client synchronization is promised.
+The snapshot helper reads only Git blobs at the exact qualified upstream commit and verifies the nine independently supplied file hashes. Check mode does not write. A changed upstream SHA must be reviewed and regenerated; no automatic source or client synchronization is promised.
 
 The verifier checks catalogs, the complete plugin payload, same-home version history, guide links and frozen bridge source inputs. The first new-home release creates its own receipt; later releases compare against that home's accepted receipt. Receipts from another home are rejected.
 

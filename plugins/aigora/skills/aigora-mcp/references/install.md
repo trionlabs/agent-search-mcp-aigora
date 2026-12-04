@@ -2,112 +2,222 @@
 
 ## Contents
 
-- Claude apps (claude.ai, Desktop, Cowork, mobile): connector
-- Claude Code: plugin
-- Codex CLI: plugin
-- Other clients and the npm bridge: Claude Code, Codex CLI, OpenCode, Hermes Agent, OpenClaw
+- Hosted HTTP vs local stdio bridge (`@aigora/mcp` >= 0.3.0 / `@latest`)
+- Quick matrix
+- Claude Code (plugin, HTTP, or stdio)
+- Cursor (stdio)
+- Claude Desktop & Claude apps (connector or stdio)
+- Codex CLI (plugin, HTTP, or stdio)
+- Gemini CLI (HTTP or stdio)
+- Antigravity (HTTP or stdio)
+- OpenClaw (stdio)
+- OpenCode & Hermes Agent (stdio)
 - Optional settings
 
-The Aigora MCP server is at `https://mcp.aigora.org/mcp`. Claude apps connect to it directly. Claude Code and Codex install the `aigora` plugin, which bundles these skills and connects by URL; nothing is installed or run locally. Other clients run the stdio bridge `npx -y @aigora/mcp@latest run`. Pick the user's client, add the entry, then reload MCP or restart the client. No API key is needed.
+## Hosted HTTP vs local stdio bridge (`@aigora/mcp` >= 0.3.0 / `@latest`)
 
-Once connected, ask the client to list the `aigora` tools and run `find_agent` with a short query.
+There are two ways to connect:
 
-| Client | Way | Status |
-|---|---|---|
-| Claude apps | Connector | From Anthropic's docs; not verified |
-| Claude Code | Plugin | Verified (2.1.312) |
-| Codex CLI | Plugin | Install verified (0.165.0) |
-| Claude Code, Codex CLI, OpenCode | npm bridge | Verified (2.1.310, 0.164.0, 1.19.3) |
-| Hermes Agent, OpenClaw | npm bridge | From official docs; not verified |
+1. **Hosted HTTP (`https://mcp.aigora.org/mcp`):** Zero local install via the `aigora` plugin or custom connector. **Provides the 13 read and unsigned-intent tools only.** It never holds keys and cannot run local burner payment tools.
+2. **Local stdio bridge (`npx -y @aigora/mcp@0.3.0 run`):** Connects any stdio client to the same `https://mcp.aigora.org/mcp` default endpoint and 13 hosted tools (reserving local payment tool names `wallet_status`, `buy_service`, and `get_purchase` against remote shadowing even in walletless mode) and, **when you opt in** with a local `<= $5 USDC` burner wallet (`aigora-pay`), exposes those 3 local payment tools in-process.
+   - **Node 24 required for local wallet:** `@aigora/mcp` (`>= 0.3.0`) targets **Node 24** (`engines.node: "24.x"`). Local burner payments require Node 24 because the spend ledger uses Node's built-in `node:sqlite`.
+   - **Pinning & shared local wallet (`~/.aigora/pay`):** The stdio bridge auto-detects any existing `~/.aigora/pay` wallet across all admitted hosts (`claude-code`, `codex`, `openclaw`). **Whenever a local wallet exists (or may be enabled), pin exact `@aigora/mcp@0.3.0`** so key-handling code never auto-updates silently — if you already configured `@aigora/mcp@latest`, replace it with `@aigora/mcp@0.3.0` before restarting. For strictly read/intent-only setups on Claude Code or Codex, prefer the hosted HTTP plugin or `--transport http https://mcp.aigora.org/mcp` rather than stdio.
+   - **Payment-admitted hosts (`PAY_CLIENTS`):** Only **Claude Code** (`claude-code`), **Codex CLI** (`codex-mcp-client`), and **OpenClaw** (`openclaw`) over stdio expose local payment tools (`wallet init --client=claude-code|codex|openclaw`). **Cursor**, **Claude Desktop**, **claude.ai** (hard-refused), Gemini CLI, Antigravity, OpenCode, and Hermes are **read/intent-only**.
 
-"Verified" means the server connected, the `aigora` tools were listed, and `find_agent` returned live Celo Mainnet results in that client version. "Install verified" means the plugin installed and its server was listed as enabled.
+Once connected, reload MCP or restart the client, list the `aigora` tools, and run `find_agent` with a short query. No API key is needed.
 
-## Claude apps: connector
+## Quick matrix
 
-In claude.ai, Claude Desktop or Cowork, open **Customize > Connectors**, add a custom connector, and enter:
+| Client | Transport | Local `aigora-pay`? | Status |
+|---|---|---|---|
+| Claude Code | Plugin (HTTP) / stdio bridge | Yes (stdio only) | Verified (plugin 2.1.312 / bridge 2.1.310) |
+| Codex CLI | Plugin (HTTP) / stdio bridge | Yes (stdio only) | Plugin install verified (0.165.0) / bridge verified (0.164.0) |
+| OpenClaw | stdio bridge | Yes (stdio only) | From official docs; not verified |
+| Cursor | stdio bridge (`init --client=cursor`) | No (read/intent only) | From `@aigora/mcp` init contract; not verified |
+| Claude Desktop / Claude apps | Connector (HTTP) / Desktop stdio | No (hard-refused) | From Anthropic docs; not verified |
+| Gemini CLI | HTTP / stdio bridge | No (read/intent only) | From official docs; not verified |
+| Antigravity | HTTP / stdio bridge | No (read/intent only) | From official docs; not verified |
+| OpenCode | stdio bridge | No (read/intent only) | Verified (1.19.3) |
+| Hermes Agent | stdio bridge | No (read/intent only) | From official docs; not verified |
 
-- Name: `Aigora`
-- URL: `https://mcp.aigora.org/mcp`
-- Authentication: **No sign in**
+"Verified" means the server connected, the `aigora` tools listed, and `find_agent` returned live Celo Mainnet results in that client version. "Install verified" means the plugin installed and its server was listed as enabled.
 
-On Team and Enterprise plans, an owner adds the connector first. Leave the intent tools (`*_intent`, `refine_bounty_spec`) on "ask"; approve only the read tools if the app offers "Allow always".
+## Claude Code
 
-## Claude Code: plugin
+**Plugin (HTTP — read/intent tools + bundled skills):**
 
-Already installed the plugin from `trionlabs/aigora-skills`? Keep it and update it as shown below; don't add the new marketplace, because both are named `aigora`.
+Already installed the plugin from `trionlabs/aigora-skills`? Keep it and update as shown below; do not add the second marketplace, because both are named `aigora`.
 
 ```text
 /plugin marketplace add trionlabs/agent-search-mcp-aigora
 /plugin install aigora@aigora
 ```
 
-The plugin adds the `aigora` MCP server and the `aigora-mcp`, `aigora-register` and `aigora-feedback` skills. Its tools appear as `mcp__plugin_aigora_aigora__<tool>`. To update, run `/plugin marketplace update aigora`, then `/plugin update aigora@aigora`, and restart Claude Code.
+Tools appear as `mcp__plugin_aigora_aigora__<tool>`. To update: `/plugin marketplace update aigora`, then `/plugin update aigora@aigora`, and restart Claude Code.
 
-To connect without the plugin: `claude mcp add --transport http aigora https://mcp.aigora.org/mcp`.
+**Direct HTTP (without plugin, read/intent only):**
 
-## Codex CLI: plugin
+```bash
+claude mcp add --transport http aigora https://mcp.aigora.org/mcp
+```
 
-Already installed the plugin from `trionlabs/aigora-skills`? Keep it and update it as shown below; don't add the new marketplace, because both are named `aigora`.
+**Local stdio bridge (required for `aigora-pay` local burner wallet, Node 24):**
+
+For strictly read/intent-only use on Claude Code, use the hosted plugin or Direct HTTP (`claude mcp add --transport http aigora https://mcp.aigora.org/mcp`) above instead of stdio. The stdio bridge auto-detects any existing `~/.aigora/pay` wallet across admitted clients (`claude-code`, `codex`, `openclaw`), so always keep `@aigora/mcp@0.3.0` pinned whenever a local wallet exists:
+
+```bash
+# User scope, pinned version (recommended whenever using a local wallet):
+claude mcp add --scope user aigora -- npx @aigora/mcp@0.3.0 run
+```
+
+If `~/.claude.json` already contains `@aigora/mcp@latest` (for example from an earlier `init --client=claude-code`), update that `aigora` entry to `@aigora/mcp@0.3.0` before restarting Claude Code so wallet-capable code never auto-updates silently.
+
+Or in `.mcp.json`:
+
+```json
+{ "mcpServers": { "aigora": { "command": "npx", "args": ["-y", "@aigora/mcp@0.3.0", "run"] } } }
+```
+
+Check with `/mcp` in a session or `claude mcp list`.
+
+## Cursor
+
+Read/intent tools only (local payment tools are not admitted on Cursor).
+
+```bash
+# Safely merges only the `aigora` entry into ~/.cursor/mcp.json:
+npx @aigora/mcp@latest init --client=cursor
+```
+
+Or add to `~/.cursor/mcp.json` (or `.cursor/mcp.json` in your project):
+
+```json
+{ "mcpServers": { "aigora": { "command": "npx", "args": ["-y", "@aigora/mcp@latest", "run"] } } }
+```
+
+Restart Cursor after editing.
+
+## Claude Desktop & Claude apps (claude.ai, Cowork, mobile)
+
+Read/intent tools only (`claude-desktop` and `claude-ai` are hard-refused for local payment tools).
+
+**Custom connector (claude.ai, Claude Desktop, Cowork):** Open **Customize > Connectors**, add a custom connector:
+
+- Name: `Aigora`
+- URL: `https://mcp.aigora.org/mcp`
+- Authentication: **No sign in**
+
+On Team/Enterprise plans, an owner adds the connector first. Keep `*_intent` tools on "Ask"; allow only read tools if offered "Allow always". Never add a permission or auto-approval rule yourself.
+
+**Claude Desktop local stdio (alternative):**
+
+```bash
+npx @aigora/mcp@latest init --client=claude-desktop
+```
+
+Or add to `claude_desktop_config.json` (**Settings > Developer > Edit Config**):
+
+```json
+{ "mcpServers": { "aigora": { "command": "npx", "args": ["-y", "@aigora/mcp@latest", "run"] } } }
+```
+
+## Codex CLI
+
+**Plugin (HTTP — read/intent tools + bundled skills):**
+
+Already installed from `trionlabs/aigora-skills`? Update it instead of adding a duplicate `aigora` marketplace.
 
 ```bash
 codex plugin marketplace add trionlabs/agent-search-mcp-aigora
 codex plugin add aigora@aigora
 ```
 
-Start a new session afterwards. Codex runs the five read tools without asking, because the server marks them `readOnlyHint`; it still asks before the intent tools. To update, run `codex plugin marketplace upgrade`, then `codex plugin add aigora@aigora`, and start a new session.
+Start a new session. To update: `codex plugin marketplace upgrade`, then `codex plugin add aigora@aigora`.
 
-To connect without the plugin: `codex mcp add aigora --url https://mcp.aigora.org/mcp`.
-
-## Other clients and the npm bridge
-
-The bridge needs Node.js with `npx`. The package targets Node 24; Node 22 prints `EBADENGINE` warnings and still works. `@latest` picks up new bridge versions when the client restarts. Security-sensitive users who don't want automatic updates can pin `@aigora/mcp@0.1.2` instead.
-
-### Claude Code
+**Direct HTTP (read/intent only):**
 
 ```bash
-claude mcp add aigora -- npx -y @aigora/mcp@latest run
+codex mcp add aigora --url https://mcp.aigora.org/mcp
 ```
 
-Add `--scope user` to make it available in every project.
+**Local stdio bridge (required for `aigora-pay` local burner wallet, Node 24):**
 
-Or, as a JSON file for `--mcp-config` or a project `.mcp.json`:
-
-```json
-{ "mcpServers": { "aigora": { "command": "npx", "args": ["-y", "@aigora/mcp@latest", "run"] } } }
-```
-
-Check with `/mcp` in a session, or `claude mcp list`.
-
-### Codex CLI
-
-Add this to `~/.codex/config.toml`:
+Add to `~/.codex/config.toml` (or run `codex mcp add aigora -- npx -y @aigora/mcp@0.3.0 run`; if already configured with `@latest`, pin to `@aigora/mcp@0.3.0` before restarting when using a local wallet):
 
 ```toml
 [mcp_servers.aigora]
 command = "npx"
-args = ["-y", "@aigora/mcp@latest", "run"]
+args = ["-y", "@aigora/mcp@0.3.0", "run"]
+# Include tool_timeout_sec inside this SAME table if using aigora-pay (never duplicate the header):
+tool_timeout_sec = 330
 ```
 
-The server marks its five read tools `readOnlyHint`, so Codex 0.164.0 runs them without asking, even in headless `codex exec`. If an older Codex refuses a read with "MCP tool call requires approval, but approval policy is never", pre-approve them:
+The server marks its five read tools `readOnlyHint`, so Codex 0.164.0+ runs them without prompting. For older Codex builds that refuse reads under `approval_policy = "never"`, the user may pre-approve only the five read tools (`find_agent`, `list_services`, `get_agent_profile`, `rank_agent`, `list_tasks`) with `approval_mode = "approve"` and keep all `*_intent` and payment tools on prompt — never add a permission or auto-approval rule yourself. Check with `codex mcp list`.
 
-```toml
-[mcp_servers.aigora.tools.find_agent]
-approval_mode = "approve"
-[mcp_servers.aigora.tools.list_services]
-approval_mode = "approve"
-[mcp_servers.aigora.tools.get_agent_profile]
-approval_mode = "approve"
-[mcp_servers.aigora.tools.rank_agent]
-approval_mode = "approve"
-[mcp_servers.aigora.tools.list_tasks]
-approval_mode = "approve"
+## Gemini CLI (not verified)
+
+Read/intent tools only. Using the CLI (from official Gemini CLI docs):
+
+```bash
+# Hosted HTTP (user scope; omit --scope user for project .gemini/settings.json):
+gemini mcp add --transport http --scope user aigora https://mcp.aigora.org/mcp
 ```
 
-Leave the `*_intent` tools and `refine_bounty_spec` on prompt. Check with `codex mcp list`.
+Or add to `~/.gemini/settings.json` (stdio bridge or `httpUrl`):
 
-### OpenCode
+```json
+{
+  "mcpServers": {
+    "aigora": {
+      "command": "npx",
+      "args": ["-y", "@aigora/mcp@latest", "run"]
+    }
+  }
+}
+```
 
-Add this to `opencode.json` in the project, or to `~/.config/opencode/opencode.json`:
+Check in a session with `/mcp list`.
+
+## Antigravity (not verified)
+
+Read/intent tools only. Add to `~/.gemini/config/mcp_config.json` (Streamable HTTP — or swap for `command`/`args` stdio):
+
+```json
+{
+  "mcpServers": {
+    "aigora": {
+      "url": "https://mcp.aigora.org/mcp"
+    }
+  }
+}
+```
+
+Inspect active tools under **Additional Options (...) > MCP Servers**.
+
+## OpenClaw (not verified)
+
+Admitted stdio host for `aigora-pay` (Node 24; pin `@aigora/mcp@0.3.0` when using a local wallet, and update existing `@latest` entries before restarting). Following the [OpenClaw MCP docs](https://docs.openclaw.ai/cli/mcp/registry):
+
+```bash
+openclaw mcp add aigora --command npx --arg -y --arg @aigora/mcp@0.3.0 --arg run
+openclaw mcp probe aigora
+```
+
+Or in `~/.openclaw/openclaw.json`:
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "aigora": { "command": "npx", "args": ["-y", "@aigora/mcp@0.3.0", "run"] }
+    }
+  }
+}
+```
+
+## OpenCode & Hermes Agent
+
+**OpenCode (verified 1.19.3, read/intent only):** Add to `opencode.json` or `~/.config/opencode/opencode.json` and check with `opencode mcp list`:
 
 ```json
 {
@@ -118,11 +228,7 @@ Add this to `opencode.json` in the project, or to `~/.config/opencode/opencode.j
 }
 ```
 
-Check with `opencode mcp list`; it should show `✓ aigora connected`.
-
-### Hermes Agent (not verified)
-
-Add this to `~/.hermes/config.yaml`, following the [Hermes MCP docs](https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp):
+**Hermes Agent (not verified, read/intent only):** Add to `~/.hermes/config.yaml` and check with `hermes mcp test aigora` or `/reload-mcp`:
 
 ```yaml
 mcp_servers:
@@ -132,20 +238,10 @@ mcp_servers:
     connect_timeout: 30
 ```
 
-Check with `hermes mcp test aigora`, or run `/reload-mcp` in a session. Tools appear as `mcp_aigora_<tool>`.
-
-### OpenClaw (not verified)
-
-Following the [OpenClaw MCP docs](https://docs.openclaw.ai/cli/mcp/registry):
-
-```bash
-openclaw mcp add aigora --command npx --arg -y --arg @aigora/mcp@latest --arg run
-openclaw mcp probe aigora
-```
-
 ## Optional settings
 
-- `AIGORA_API_KEY`: an optional Tier-1 key that raises read limits. The plugin and the connector declare no key. Never paste it into chat.
-  - With the npm bridge, add it to the entry's `env` in the client config only if the user has one.
-  - With a direct HTTP connection, send it as a bearer token: `claude mcp add --transport http aigora <url> --header "Authorization: Bearer $AIGORA_API_KEY"`, or `codex mcp add aigora --url <url> --bearer-token-env-var AIGORA_API_KEY`.
-- `AIGORA_MCP_URL`, or `run --url <url>`: overrides the npm bridge's server URL. Use it only when the Aigora team names another endpoint.
+- **`AIGORA_API_KEY`:** Optional Tier-1 key raising read rate limits (1,000 req/min vs 100 req/min Tier-0 public). Generate one at **`https://aigora.org/settings#st-mcp`**. Never paste it into chat, repos or snippets.
+  - **stdio bridge:** set inside the `aigora` server entry's `env` block; `@aigora/mcp@0.3.0` forwards it strictly as a Bearer header to the configured MCP server origin (`https://mcp.aigora.org/mcp` / `row.mcpUrl` only — never to seller endpoints or the local signer subprocess).
+  - **Direct HTTP:** pass as a bearer header — `claude mcp add --transport http aigora https://mcp.aigora.org/mcp --header "Authorization: Bearer $AIGORA_API_KEY"` or `codex mcp add aigora --url https://mcp.aigora.org/mcp --bearer-token-env-var AIGORA_API_KEY`.
+- **`AIGORA_MCP_URL` (or `run --url <url>`):** Overrides the stdio bridge's default `https://mcp.aigora.org/mcp` endpoint. Use only when the Aigora team specifies another endpoint (e.g. Celo Sepolia RC).
+- **`AIGORA_RECEIPT_FEEDBACK_URL`:** Optional public HTTPS endpoint for `Provisional AD-406` / `AD-408` Layer A best-effort non-blocking background `0 CELO` off-chain receipt attestations when using `aigora-pay` over stdio.
