@@ -39,7 +39,7 @@ const tubeTerms = { service: 'tube_summary', version: '2', path: '/tube/summary'
 const siteTerms = { service: 'site_brief', version: '2', path: '/web/brief' };
 const tubeBody = JSON.stringify({ url: video, language: 'en', request_id: 'purchase-1' });
 const siteBody = JSON.stringify({ url: 'https://acme.dev/', request_id: 'purchase-1' });
-const validate = (terms, body, out) => validateDirectOperationResult(terms, body, out, { cryptoImpl: webcrypto });
+const validate = (terms, body, out) => validateDirectOperationResult(terms, body, out, { cryptoImpl: /** @type {any} */ (webcrypto) });
 
 it.each(['old', 'new'])('accepts a YouTube Summary result with the %s last limitation', async which => {
   const out = tube(tubeLast[which]);

@@ -1,3 +1,5 @@
+> **Current release (`0.2.1`):** See [`packages/mcp/RELEASE_NOTES.md`](packages/mcp/RELEASE_NOTES.md) and [`packages/mcp/release/0.2.1.json`](packages/mcp/release/0.2.1.json). Like `0.1.0` and `0.1.2`, `0.2.1` was published from the owner's machine with npm 2FA (without SLSA provenance; verifiable via `npm run verify:release`). Below are the historical `0.1.x` release notes preserved from the pre-workspace layout (`release/0.1.*.json` now live under `packages/mcp/release/`).
+
 # @aigora/mcp 0.1.2 — release candidate notes
 
 Documentation release on top of 0.1.1 (it includes everything in 0.1.1, which is not published to npm):

@@ -6,16 +6,16 @@ const read = async (path) => JSON.parse(await readFile(new URL(path, import.meta
 
 // AD-372 §2 / OA-102: a published version freezes its default authority. The release evidence records it, so a
 // later bridge.js change (custom domain, recreated service) fails here instead of silently diverging from npm.
-it('the release evidence binds the published default MCP URL and preserves 0.1.0 and 0.2.0 evidence', async () => {
+it('the release evidence binds the published default MCP URL and preserves historical 0.1.x and 0.2.0 evidence', async () => {
   const pkg = await read('../package.json');
   expect(pkg.version).toBe('0.2.1');
   expect(pkg.dependencies).toEqual({});
   expect(pkg.optionalDependencies).toBeUndefined();
 
-  const legacy010 = await read('../release/0.1.0.json');
-  expect(legacy010.package).toBe('@aigora/mcp@0.1.0');
-  const legacy020 = await read('../release/0.2.0.json');
-  expect(legacy020.package).toBe('@aigora/mcp@0.2.0');
+  for (const historical of ['0.1.0', '0.1.1', '0.1.2', '0.2.0']) {
+    const rec = await read(`../release/${historical}.json`);
+    expect(rec.package).toBe(`@aigora/mcp@${historical}`);
+  }
 
   const evidence = await read(`../release/${pkg.version}.json`);
   expect(evidence.package).toBe('@aigora/mcp@0.2.1');

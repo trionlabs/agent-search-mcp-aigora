@@ -10,7 +10,6 @@ import {
   stat,
   writeFile,
 } from 'node:fs/promises';
-import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -262,31 +261,6 @@ async function directoryBytes(path) {
     total += info.isDirectory() ? await directoryBytes(child) : info.size;
   }
   return total;
-}
-
-async function freePort() {
-  const listener = createServer();
-  listener.listen(0, '127.0.0.1');
-  await once(listener, 'listening');
-  const address = listener.address();
-  const port = typeof address === 'object' && address ? address.port : 0;
-  listener.close();
-  await once(listener, 'close');
-  return port;
-}
-
-async function waitForHealth(url, child) {
-  for (let attempt = 0; attempt < 80; attempt += 1) {
-    if (child.exitCode != null) throw new Error(`MCP server exited before health (${child.exitCode})`);
-    try {
-      const response = await fetch(url);
-      if (response.ok) return;
-    } catch {
-      // Cold start: retry within the bounded loop.
-    }
-    await new Promise((resolveWait) => setTimeout(resolveWait, 100));
-  }
-  throw new Error('MCP server health timeout');
 }
 
 function sendRpc(child, message) {

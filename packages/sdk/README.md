@@ -2,7 +2,7 @@
 
 The SDK builds unsigned transactions and provides the shared direct HTTP/x402 buyer. The client owns its external wallet. The SDK holds no signing key and the public MCP server never pays for a client.
 
-This package is **private source**. Local exports and tests do not establish npm publication, a configured wallet in an MCP host, or live purchase acceptance.
+This package is open-source (`Apache-2.0`, workspace-internal `private: true` for `@aigora/mcp` and `@aigora/pay`). Local exports and tests do not establish standalone npm publication, a configured wallet in an MCP host, or live purchase acceptance.
 
 | Entry | Purpose |
 | --- | --- |
@@ -14,7 +14,7 @@ The browser entry imports no Node storage or networking. This SDK-only source ad
 
 ## Host integration
 
-Read [the client contract](../../docs/direct-client-consumption-v1.md) before integrating. A host must supply its own trusted wallet, human confirmation, current owner/epoch, funding policy, read-only chain client and private execution boundary. An agent's model arguments cannot supply those capabilities. No default RPC, provider account, key, spending budget or payment approval is created.
+Review the direct-client consumption contract and host isolation requirements below before integrating. A host must supply its own trusted wallet, human confirmation, current owner/epoch, funding policy, read-only chain client and private execution boundary. An agent's model arguments cannot supply those capabilities. No default RPC, provider account, key, spending budget or payment approval is created.
 
 1. Use Aigora MCP's existing discovery/reputation tools to obtain an agent document ID and service document ID.
 2. Compose `createDirectSelectionResolver` with the existing MCP profile reader, `createDirectRegistrationReader`, `createNodeDirectDocumentReader` and human-controlled reviewed schema/profile pins. It returns a **candidate**, not approval.
@@ -82,4 +82,4 @@ Extract v2 additionally requires the reviewed version `2` and the exact string `
 
 V2 input must satisfy the same codec before a quote is requested and after delivery. Private v2 result use goes through the continuation's separately approved, target-bound `disclose` action, which preserves provider provenance before bounded content. The historical Sepolia chat-sharing helper remains v1-only and refuses v2 before payment; it never relabels a v2 result as v1.
 
-The [Codex rejection-only reference](../../docs/mcp-reference-host-v1.md) describes the first owner-approved host design. It has not established real host isolation or wallet acceptance. The facade also rejects inconsistent retained display terms before signer lookup/confirmation; that guard protects invalid local state and does not replace isolation or authenticate arbitrary hostile files.
+The Codex rejection-only reference host design describes the first owner-approved host isolation model. It has not established real host isolation or wallet acceptance. The facade also rejects inconsistent retained display terms before signer lookup/confirmation; that guard protects invalid local state and does not replace isolation or authenticate arbitrary hostile files.

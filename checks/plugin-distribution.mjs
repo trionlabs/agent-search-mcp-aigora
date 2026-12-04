@@ -322,6 +322,47 @@ test('new_plugin_paths_excluded_from_npm_roster', async (t) => {
   assert.equal(packageJson.version, '0.1.2');
 });
 
+test('workspace_layout_frozen_npm_inputs_and_roster', async (t) => {
+  const { verifyFrozenNpmInputs } = await verifier();
+  const root = await mkdtemp(join(tmpdir(), 'aigora-plugin-workspace-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  git(root, ['init', '--quiet']);
+  const seedFiles = [
+    'package.json',
+    'README.md',
+    '.github/workflows/ci.yml',
+    '.github/workflows/release.yml',
+    'packages/mcp/package.json',
+    'packages/mcp/README.md',
+    'PLUGIN.md',
+    'scripts/verify-plugin.mjs',
+  ];
+  for (const rel of seedFiles) {
+    await mkdir(dirname(join(root, rel)), { recursive: true });
+    await writeFile(join(root, rel), await readFile(join(ROOT, rel)));
+  }
+  git(root, ['add', '--', ...seedFiles]);
+  const tree = git(root, ['write-tree']);
+  const base = git(root, ['commit-tree', tree, '-m', 'workspace-bridge-base']);
+
+  // Plugin/policy/verifier edits do NOT trip the workspace-scoped npm freeze.
+  await writeFile(join(root, 'PLUGIN.md'), '# updated plugin policy\n');
+  await writeFile(join(root, 'scripts/verify-plugin.mjs'), '// updated verifier\n');
+  const ok = await verifyFrozenNpmInputs(root, base);
+  assert.equal(ok.baseCommit, base);
+  assert.equal(ok.filesChecked, 6);
+
+  // Published @aigora/mcp manifest stays 0.2.1 and excludes plugins/ and .github/.
+  const mcpPkg = JSON.parse(await readFile(join(ROOT, 'packages/mcp/package.json'), 'utf8'));
+  assert.equal(mcpPkg.version, '0.2.1');
+  assert(!mcpPkg.files.includes('plugins/'));
+  assert(!mcpPkg.files.includes('.github/'));
+
+  // Any mutation to a frozen npm package file fails closed.
+  await writeFile(join(root, 'packages/mcp/README.md'), 'unreviewed mcp README\n');
+  await assert.rejects(verifyFrozenNpmInputs(root, base), /frozen|npm/i);
+});
+
 test('malformed_manifest_errors_do_not_echo_content', async (t) => {
   const { verifyPlugin } = await verifier();
   const f = await packageFixture(t);

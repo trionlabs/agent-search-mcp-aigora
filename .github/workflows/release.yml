@@ -1,7 +1,7 @@
 name: release
 # A v* tag on main publishes that version through npm trusted publishing (OIDC) with provenance, after the
-# npm-publish environment's approval. A tag for an already published version (v0.1.0, v0.2.1, published from the
-# owner's machine) only reads the registry back against the committed evidence.
+# npm-publish environment's approval. A tag for an already published version (v0.1.0, v0.1.2, v0.2.1, published
+# from the owner's machine with npm 2FA) only reads the registry back against the committed evidence.
 # Jobs run on Blacksmith, except publish: npm trusted publishing supports only GitHub-hosted runners. publish checks
 # the artifact against the committed evidence itself, so where verify built it does not matter.
 on:
@@ -130,13 +130,19 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          fetch-depth: 0
           persist-credentials: false
           sparse-checkout: /packages/mcp/release/
           sparse-checkout-cone-mode: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.21.0
-      - name: Registry integrity equals the committed evidence
+      - name: Tag is on main and registry integrity equals committed evidence
         run: |
           V="${GITHUB_REF_NAME#v}"
-          test "$(npm view "@aigora/mcp@$V" dist.integrity)" = "$(node -p "require('./packages/mcp/release/$V.json').integrity")"
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          got="$(npm view "@aigora/mcp@$V" dist.integrity)"
+          want="$(node -p "require('./packages/mcp/release/$V.json').integrity")"
+          [[ "$want" =~ ^sha512-[A-Za-z0-9+/]+=*$ ]] || { echo "invalid evidence integrity"; exit 1; }
+          [[ "$got" =~ ^sha512-[A-Za-z0-9+/]+=*$ ]] || { echo "invalid registry integrity"; exit 1; }
+          test "$got" = "$want"
