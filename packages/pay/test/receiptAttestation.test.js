@@ -89,8 +89,8 @@ describe('Provisional AD-406 — signer.attestReceipt', () => {
     return { dir, ledger, rowId, signer };
   }
 
-  it('signs a 0-CELO-gas EIP-712 attestation strictly for a signed + settled ledger row, once per row', async () => {
-    const { ledger, rowId, signer } = setupSettledRow();
+  it('signs a 0-CELO-gas EIP-712 attestation strictly for a signed + settled ledger row with exact payment_tx_hash, durably once even across signer restart', async () => {
+    const { dir, ledger, rowId, signer } = setupSettledRow();
     await signer.unlock();
     const typedData = sampleAttestation();
 
@@ -100,13 +100,21 @@ describe('Provisional AD-406 — signer.attestReceipt', () => {
     // Mark signed, still no terminal settled outcome -> still refused.
     const d = details();
     ledger.markSigned(
-      { rowId, nonce: d.nonce, payTo: PAY_TO, amount: '50000', chainId: 11142220 },
+      { rowId, nonce: d.nonce, payTo: PAY_TO, amount: '50000', chainId: 11142220, validAfter: '0', validBefore: d.validBefore },
       () => ({ result: 'ok', wallet: WALLET, chainId: 11142220 }),
     );
     await expect(signer.attestReceipt({ typedData, rowId })).rejects.toThrow('reservation_mismatch');
 
-    // Mark settled outcome='canonical' -> attestation signs cleanly and verifies under SDK EIP-712 verifier.
+    // Settled outcome WITHOUT recorded payment_tx_hash -> refused fail-closed.
     ledger.setOutcome(d.purchaseId, 'canonical');
+    await expect(signer.attestReceipt({ typedData, rowId })).rejects.toThrow('reservation_mismatch');
+
+    // Record settled payment_tx_hash -> mismatched/forged paymentTxHash still refused!
+    ledger.setOutcome(d.purchaseId, 'canonical', TX_HASH);
+    await expect(signer.attestReceipt({ typedData: sampleAttestation({ paymentTxHash: `0x${'cd'.repeat(32)}` }), rowId }))
+      .rejects.toThrow('reservation_mismatch');
+
+    // Exact matching paymentTxHash signs cleanly and verifies under SDK EIP-712 verifier.
     const { signature } = await signer.attestReceipt({ typedData, rowId });
     // Pinned Sepolia EIP-712 golden vector from real pay signer (cross-verified below with SDK verifier).
     expect(signature).toBe('0x5c4df2ce60ec85f86eb5f49e0cd19db74660a91633162eb8c4c50c3f5a0f41b51ac920d658e51a52cd0d8817b8b27e4b51839fc577429cb1e54ab98c10295aa81c');
@@ -121,21 +129,27 @@ describe('Provisional AD-406 — signer.attestReceipt', () => {
     expect(verified.ok).toBe(true);
     expect(verified.signer.toLowerCase()).toBe(WALLET);
 
-    // Same row cannot be attested a second time in the signer.
+    // Same row cannot be attested a second time in the same signer process...
     await expect(signer.attestReceipt({ typedData, rowId })).rejects.toThrow('reservation_mismatch');
     signer.close();
+
+    // ...AND cannot be replayed after a signer process restart (durable attested_at in SQLite)!
+    const restartedSigner = createSigner({ dir, keyStore: { read: vi.fn(async () => TEST_KEY) }, now: () => NOW });
+    await restartedSigner.unlock();
+    await expect(restartedSigner.attestReceipt({ typedData, rowId })).rejects.toThrow('reservation_mismatch');
+    restartedSigner.close();
     ledger.close();
   });
 
-  it('refuses frozen wallets, mismatched payTo/amount/service/agentId, and malformed typed data', async () => {
+  it('refuses frozen wallets, mismatched payTo/amount/service/agentId/txHash, and malformed typed data', async () => {
     const { ledger, rowId, signer } = setupSettledRow();
     await signer.unlock();
     const d = details();
     ledger.markSigned(
-      { rowId, nonce: d.nonce, payTo: PAY_TO, amount: '50000', chainId: 11142220 },
+      { rowId, nonce: d.nonce, payTo: PAY_TO, amount: '50000', chainId: 11142220, validAfter: '0', validBefore: d.validBefore },
       () => ({ result: 'ok', wallet: WALLET, chainId: 11142220 }),
     );
-    ledger.setOutcome(d.purchaseId, 'finalized');
+    ledger.setOutcome(d.purchaseId, 'finalized', TX_HASH);
 
     // Mismatched payTo/amount/service/agentId refused by ledger check.
     await expect(signer.attestReceipt({ typedData: sampleAttestation({ payTo: `0x${'e'.repeat(40)}` }), rowId })).rejects.toThrow('reservation_mismatch');
@@ -180,10 +194,13 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
     attestReceiptImpl = undefined,
     resultExpiresAtSec = undefined,
     paidResponse = undefined,
+    getResponse = undefined,
     childSigner = true,
     autoApprove = false,
     feedbackStatus = undefined,
     feedbackThrow = false,
+    feedbackStall = false,
+    signerStallAttest = false,
     markdown = undefined,
   } = {}) {
     let clock = NOW;
@@ -197,16 +214,24 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
     fixture.registration.balanceOf = 5_000_000n;
     approve(dir, candidate({ amount: amountAtomic }), NOW);
 
-    const defaultExpires = String(Math.floor(Date.now() / 1000) + 86_400);
+    const defaultExpires = String(Math.floor(NOW / 1000) + 86_400);
     const feedbackPosts = [];
     const fetchUrls = [];
     const feedbackDnsLookupSpy = vi.fn(async (host, opts) => {
       if (feedbackDnsLookup) return feedbackDnsLookup(host, opts);
       return [{ address: '93.184.216.34', family: 4 }];
     });
+    let stalledHttpsDestroyed = false;
     const feedbackHttpsRequestSpy = vi.fn((url, opts, cb) => {
       if (feedbackHttpsRequest) return feedbackHttpsRequest(url, opts, cb);
       if (feedbackThrow) throw new Error('feedback network unreachable');
+      if (feedbackStall) {
+        return {
+          once() {},
+          destroy() { stalledHttpsDestroyed = true; },
+          end() {},
+        };
+      }
       return {
         once() {},
         destroy() {},
@@ -223,6 +248,17 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
     });
     const fetchImpl = vi.fn(async (url, init) => {
       fetchUrls.push(String(url));
+      if (init.method === 'GET') {
+        const id = new URL(url).pathname.split('/').pop();
+        if (getResponse) return getResponse(id);
+        const resp = delivered(id, 'canonical_receipt', {
+          ...result,
+          url: INPUT.url,
+          ...(markdown ? { markdown } : {}),
+        });
+        resp.headers.set('x-aigora-result-expires-at', defaultExpires);
+        return resp;
+      }
       const body = JSON.parse(init.body);
       if (init.headers['payment-signature']) {
         clock += 1_250;
@@ -258,7 +294,9 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
         })();
     const signer = attestReceiptImpl
       ? { ...baseSigner, attestReceipt: (data, rowId) => attestReceiptImpl(data, rowId, baseSigner) }
-      : baseSigner;
+      : signerStallAttest
+        ? { ...baseSigner, attestReceipt: () => new Promise(() => {}) }
+        : baseSigner;
 
     const select = createSelection({
       mcp: fixture.mcp,
@@ -302,6 +340,7 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
     await server.startUnlock();
 
     return {
+      dir,
       client,
       server,
       signer,
@@ -310,6 +349,7 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
       fetchUrls,
       feedbackDnsLookupSpy,
       feedbackHttpsRequestSpy,
+      isStalledHttpsDestroyed: () => stalledHttpsDestroyed,
       async buy(input = INPUT, options = undefined) {
         const res = await client.callTool({
           name: 'buy_service',
@@ -343,7 +383,7 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
       expect(parsed.state).toBe('delivered');
       expect(parsed.feedbackPrompt).toBeUndefined(); // Routine $0.01 call NEVER prompts (Layer B).
       expect(parsed.receiptAttestation).toEqual({
-        status: 'submitted',
+        status: 'queued',
         value: 100,
         valueDecimals: 0,
         tag1: 'starred',
@@ -351,6 +391,8 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
       });
       // Model-facing output deliberately omits paymentTxHash (matching directContinuation publicStatus boundary).
       expect(parsed.receiptAttestation.paymentTxHash).toBeUndefined();
+
+      expect(await h.server.waitForFeedback()).toEqual([{ status: 'submitted' }]);
       expect(h.feedbackPosts).toHaveLength(1);
       // Even when fetchImpl is injected for the x402 seller, receiptFeedbackUrl ALWAYS routes through
       // postPinnedReceiptFeedback (feedbackDnsLookup + feedbackHttpsRequest) and NEVER through fetchImpl.
@@ -374,10 +416,20 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
         expectedChainId: 11142220,
       });
       expect(verified.ok).toBe(true);
+
+      // Durable persistence: payment_tx_hash and attested_at are recorded on the settled SQLite row.
+      const db = new DatabaseSync(join(h.dir, 'ledger.sqlite'), { readOnly: true });
+      try {
+        const persisted = db.prepare('SELECT payment_tx_hash, attested_at FROM payments WHERE purchase_id = ?').get(parsed.purchaseId);
+        expect(persisted.payment_tx_hash).toBe(wire.message.paymentTxHash.toLowerCase());
+        expect(Number.isSafeInteger(persisted.attested_at)).toBe(true);
+      } finally {
+        db.close();
+      }
     } finally {
       await h.close();
     }
-  });
+  }, 15_000);
 
   it('surfaces Layer B exception-only prompt on high-value (> $0.50) purchases with user-funded CELO only and stays within OA-485 8192 B', async () => {
     const submitted = [];
@@ -395,12 +447,13 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
       const { parsed, rawBytes } = await h.buy();
       expect(rawBytes).toBeLessThanOrEqual(8192);
       expect(parsed.state).toBe('delivered');
-      expect(parsed.receiptAttestation).toMatchObject({ status: 'submitted', value: 100, valueDecimals: 0, tag1: 'starred', tag2: 'service' });
+      expect(parsed.receiptAttestation).toMatchObject({ status: 'queued', value: 100, valueDecimals: 0, tag1: 'starred', tag2: 'service' });
       expect(parsed.feedbackPrompt).toEqual({
         reason: 'high_value',
         anchorFunding: 'user_funded_celo_only',
         optionalTool: 'give_feedback_intent',
       });
+      expect(await h.server.waitForFeedback()).toEqual([{ status: 'submitted' }]);
       expect(submitted).toHaveLength(1);
     } finally {
       await h.close();
@@ -437,7 +490,8 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
       const { parsed } = await hDup.buy();
       expect(parsed.state).toBe('delivered');
       expect(parsed.result).toBeDefined();
-      expect(parsed.receiptAttestation?.status).toBe('duplicate');
+      expect(parsed.receiptAttestation?.status).toBe('queued');
+      expect(await hDup.server.waitForFeedback()).toEqual([{ status: 'duplicate' }]);
     } finally {
       await hDup.close();
     }
@@ -458,13 +512,14 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
       expect(rawBytes).toBeLessThanOrEqual(8192);
       expect(parsed.state).toBe('delivered');
       expect(parsed.result?.truncated).toBe(true);
-      expect(parsed.receiptAttestation?.status).toBe('failed');
+      expect(parsed.receiptAttestation?.status).toBe('queued');
       expect(parsed.feedbackPrompt?.reason).toBe('high_value');
+      expect(await h500.server.waitForFeedback()).toEqual([{ status: 'failed' }]);
     } finally {
       await h500.close();
     }
 
-    // Network throw on feedback POST -> delivery still succeeds
+    // Network throw on feedback POST -> delivery still succeeds with zero unhandled rejections
     const hThrow = await harness({
       amountAtomic: '10000',
       receiptFeedbackUrl: endpoint,
@@ -475,7 +530,8 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
       const { parsed } = await hThrow.buy();
       expect(parsed.state).toBe('delivered');
       expect(parsed.result).toBeDefined();
-      expect(parsed.receiptAttestation?.status).toBe('failed');
+      expect(parsed.receiptAttestation?.status).toBe('queued');
+      expect(await hThrow.server.waitForFeedback()).toEqual([{ status: 'failed' }]);
     } finally {
       await hThrow.close();
     }
@@ -650,122 +706,296 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
     expect(abortReqSpy).not.toHaveBeenCalled();
   });
 
-  it('keeps disclosure unconsumed and recoverable via get_purchase when aborted during delayed Layer A receiver or delayed signer.attestReceipt', async () => {
+  it('never blocks or drops one-shot paid result delivery when signer.attestReceipt or the feedback endpoint stalls, and drains cleanly on close', async () => {
     const endpoint = 'https://feedback.aigora.example/receiptFeedback';
+    for (const [label, opts] of [
+      ['stalled signer', { receiptFeedbackUrl: endpoint, signerStallAttest: true, childSigner: false }],
+      ['stalled feedback POST', { receiptFeedbackUrl: endpoint, feedbackStall: true, childSigner: false }],
+    ]) {
+      const h = await harness({ amountAtomic: '10000', ...opts });
+      try {
+        const started = Date.now();
+        const { parsed, rawBytes } = await h.buy();
+        const elapsed = Date.now() - started;
+        expect(elapsed, label).toBeLessThan(1_500);
+        expect(rawBytes, label).toBeLessThanOrEqual(8192);
+        expect(parsed.state, label).toBe('delivered');
+        expect(parsed.result?.trust, label).toBe('untrusted_provider_data');
+        expect(parsed.receiptAttestation?.status, label).toBe('queued');
+      } finally {
+        const closeStart = Date.now();
+        await h.close();
+        expect(Date.now() - closeStart, `${label} close drain`).toBeLessThan(1_500);
+        if (opts.feedbackStall) expect(h.isStalledHttpsDestroyed()).toBe(true);
+      }
+    }
 
-    // (a1) Client aborts during delayed Layer A pinned HTTPS receiver -> disclosure stays unconsumed and get_purchase recovers paid result.
-    const cancelReceiver = new AbortController();
-    let receiverDestroyed = false;
-    const hReceiver = await harness({
+    // DNS rebinding to metadata IP fails closed in background without dropping paid result delivery.
+    const blockedHttps = vi.fn();
+    const hRebind = await harness({
       amountAtomic: '10000',
       receiptFeedbackUrl: endpoint,
+      feedbackDnsLookup: async () => [{ address: '169.254.169.254', family: 4 }],
+      feedbackHttpsRequest: blockedHttps,
       childSigner: false,
-      feedbackHttpsRequest: (_url, opts) => ({
-        once() {},
-        destroy() { receiverDestroyed = true; },
-        end() {
-          expect(opts.signal).toBeDefined();
-          cancelReceiver.abort();
-        },
-      }),
     });
     try {
-      await expect(hReceiver.buy(INPUT, { signal: cancelReceiver.signal })).rejects.toThrow();
-      await vi.waitFor(() => expect(receiverDestroyed).toBe(true));
+      const { parsed } = await hRebind.buy();
+      expect(parsed.state).toBe('delivered');
+      expect(parsed.result?.trust).toBe('untrusted_provider_data');
+      expect(parsed.receiptAttestation?.status).toBe('queued');
+      expect(await hRebind.server.waitForFeedback()).toEqual([{ status: 'failed' }]);
+      expect(blockedHttps).not.toHaveBeenCalled();
+    } finally {
+      await hRebind.close();
+    }
+  });
 
-      const recovered = await hReceiver.getPurchase();
+  it('applies signer-free Layer B feedbackPrompt parity in get_purchase (silent on paid_pending/unpaid/routine; prompts on settled > $0.50 or settled failure, within 8192 B)', async () => {
+    // Routine <= $0.50 recovered after dropped paid response -> delivered, silent
+    const hRoutine = await harness({
+      amountAtomic: '10000',
+      paidResponse: () => { throw new Error('dropped'); },
+      childSigner: false,
+    });
+    try {
+      const first = await hRoutine.buy();
+      expect(first.parsed.payment).toBe('unknown');
+      const rec = await hRoutine.getPurchase();
+      expect(rec.rawBytes).toBeLessThanOrEqual(8192);
+      expect(rec.parsed.state).toBe('delivered');
+      expect(rec.parsed.payment).toBe('canonical');
+      expect(rec.parsed.feedbackPrompt).toBeUndefined();
+      expect(rec.parsed.receiptAttestation).toBeUndefined();
+    } finally {
+      await hRoutine.close();
+    }
+
+    // High-value (> $0.50) recovered via get_purchase -> surfaces Layer B high_value prompt without calling signer
+    const hHigh = await harness({
+      amountAtomic: '500001',
+      perCallAtomic: '100000',
+      autoApprove: true,
+      paidResponse: () => { throw new Error('dropped'); },
+      markdown: 'B'.repeat(12_000),
+      childSigner: false,
+    });
+    try {
+      await hHigh.buy();
+      const rec = await hHigh.getPurchase();
+      expect(rec.rawBytes).toBeLessThanOrEqual(8192);
+      expect(rec.parsed.state).toBe('delivered');
+      expect(rec.parsed.payment).toBe('canonical');
+      expect(rec.parsed.result?.truncated).toBe(true);
+      expect(rec.parsed.feedbackPrompt).toEqual({
+        reason: 'high_value',
+        anchorFunding: 'user_funded_celo_only',
+        optionalTool: 'give_feedback_intent',
+      });
+      expect(rec.parsed.receiptAttestation).toBeUndefined();
+    } finally {
+      await hHigh.close();
+    }
+
+    // Transient paid_pending on get_purchase -> stays silent; settled 410 result_expired -> fires execution_failure
+    let recoverMode = 'pending';
+    const hFailure = await harness({
+      amountAtomic: '10000',
+      paidResponse: () => { throw new Error('dropped'); },
+      getResponse: (id) => {
+        const ok = delivered(id, 'finalized');
+        if (recoverMode === 'pending') {
+          return Response.json(
+            { code: 'paid_result_unavailable' },
+            { status: 503, headers: { 'payment-response': ok.headers.get('payment-response'), 'x-request-id': id } },
+          );
+        }
+        return Response.json(
+          { code: 'result_expired' },
+          {
+            status: 410,
+            headers: {
+              'payment-response': ok.headers.get('payment-response'),
+              'x-aigora-payment-confirmation': 'finalized',
+              'x-request-id': id,
+            },
+          },
+        );
+      },
+      childSigner: false,
+    });
+    try {
+      await hFailure.buy();
+      const pending = await hFailure.getPurchase();
+      expect(pending.parsed.state).toBe('paid_pending');
+      expect(pending.parsed.feedbackPrompt).toBeUndefined();
+
+      recoverMode = 'expired';
+      const failed = await hFailure.getPurchase();
+      expect(failed.parsed.state).toBe('expired');
+      expect(failed.parsed.payment).toBe('finalized');
+      expect(failed.parsed.feedbackPrompt).toEqual({
+        reason: 'execution_failure',
+        anchorFunding: 'user_funded_celo_only',
+        optionalTool: 'give_feedback_intent',
+      });
+    } finally {
+      await hFailure.close();
+    }
+  });
+
+  it('keeps disclosure unconsumed and recoverable via get_purchase when client aborts right after settled payment', async () => {
+    const cancelPostPay = new AbortController();
+    const hAbort = await harness({
+      amountAtomic: '10000',
+      submitReceiptFeedback: vi.fn(async () => ({ status: 'submitted' })),
+      paidResponse: (id) => {
+        cancelPostPay.abort();
+        const resp = delivered(id, 'canonical_receipt', { ...result, url: INPUT.url });
+        resp.headers.set('x-aigora-result-expires-at', String(Math.floor(NOW / 1000) + 86_400));
+        return resp;
+      },
+      childSigner: false,
+    });
+    try {
+      await expect(hAbort.buy(INPUT, { signal: cancelPostPay.signal })).rejects.toThrow();
+      // Deterministically wait for the server-side buy() call to finish recording settled outcome before recovering.
+      await vi.waitFor(() => {
+        const db = new DatabaseSync(join(hAbort.dir, 'ledger.sqlite'), { readOnly: true });
+        try {
+          const row = db.prepare("SELECT outcome FROM payments WHERE status = 'signed' LIMIT 1").get();
+          expect(row?.outcome).toBe('canonical');
+        } finally {
+          db.close();
+        }
+      }, { timeout: 5_000 });
+
+      const recovered = await hAbort.getPurchase();
       expect(recovered.parsed.state).toBe('delivered');
       expect(recovered.parsed.resultCode).toBeUndefined();
       expect(recovered.parsed.result).toMatchObject({ trust: 'untrusted_provider_data' });
       expect(JSON.parse(recovered.parsed.result.content).markdown).toBe(result.markdown);
 
       // Single-release semantics remain intact after recovery.
-      const second = await hReceiver.getPurchase();
+      const second = await hAbort.getPurchase();
       expect(second.parsed.result).toBeUndefined();
       expect(second.parsed.resultCode).toBe('disclosure_consumed');
     } finally {
-      await hReceiver.close();
-    }
-
-    // (a2) Client aborts during delayed signer.attestReceipt -> disclosure stays unconsumed, receiver never runs, get_purchase recovers.
-    const cancelSigner = new AbortController();
-    let releaseAttest = () => {};
-    let attestEntered = false;
-    const submitSpy = vi.fn(async () => ({ status: 'submitted' }));
-    const hSigner = await harness({
-      amountAtomic: '10000',
-      submitReceiptFeedback: submitSpy,
-      childSigner: false,
-      attestReceiptImpl: () => new Promise((resolve) => {
-        attestEntered = true;
-        releaseAttest = () => resolve(`0x${'00'.repeat(65)}`);
-        cancelSigner.abort();
-      }),
-    });
-    try {
-      await expect(hSigner.buy(INPUT, { signal: cancelSigner.signal })).rejects.toThrow();
-      await vi.waitFor(() => expect(attestEntered).toBe(true));
-      // Allow server notification handling to settle before recovery.
-      await new Promise((r) => setTimeout(r, 50));
-
-      expect(submitSpy).not.toHaveBeenCalled();
-      const recovered = await hSigner.getPurchase();
-      expect(recovered.parsed.state).toBe('delivered');
-      expect(recovered.parsed.resultCode).toBeUndefined();
-      expect(recovered.parsed.result).toMatchObject({ trust: 'untrusted_provider_data' });
-      expect(JSON.parse(recovered.parsed.result.content).markdown).toBe(result.markdown);
-    } finally {
-      releaseAttest();
-      await hSigner.close();
+      await hAbort.close();
     }
   });
 
-  it('skips Layer A cleanly on short result TTL (budgetMs < 1000) and bounds hung signer.attestReceipt via feedbackSignal without hanging delivery', async () => {
-    // (b) Short result TTL: 2.75s remaining => budgetMs = 750ms < 1000ms => Layer A skipped cleanly, paid result still delivered.
-    const attestSpy = vi.fn();
+  it('refuses to bind payment_tx_hash or attest Layer A when getPrivate returns a newer purchaseId from a concurrent repeat (#126 #3)', async () => {
     const submitSpy = vi.fn(async () => ({ status: 'submitted' }));
-    const hShortTtl = await harness({
-      amountAtomic: '10000',
-      submitReceiptFeedback: submitSpy,
-      attestReceiptImpl: attestSpy,
-      resultExpiresAtSec: (clockMs) => Math.floor(clockMs / 1000) + 3,
-      childSigner: false,
+    const newerTxHash = `0x${'ee'.repeat(32)}`;
+    const home = realpathSync(mkdtempSync(join(tmpdir(), 'aigora-ad406-repeat-race-')));
+    const dir = payDir(home);
+    let clock = NOW;
+    let firstId = null;
+    let paidReturned = false;
+    let advanced = false;
+    const now = () => {
+      if (paidReturned && !advanced && firstId) {
+        // Runs synchronously right after continuation.pay() completes (latencyMs calc) and strictly BEFORE
+        // server.js calls continuation.getPrivate(request), deterministically simulating a concurrent repeat
+        // advancing the intent pointer to a newer purchaseId with a different tx hash.
+        const storeDb = new DatabaseSync(join(dir, 'store', 'data.sqlite'));
+        try {
+          const row = storeDb.prepare('SELECT owner_key, digest, json FROM intents LIMIT 1').get();
+          const rec = storeDb.prepare('SELECT owner_key, id, json FROM records WHERE id = ?').get(firstId);
+          if (row && rec && JSON.parse(rec.json).state === 'delivered') {
+            advanced = true;
+            const newerId = `${firstId}-concurrent-repeat`;
+            const parsedRec = JSON.parse(rec.json);
+            const nextIntent = { ...JSON.parse(row.json), purchaseId: newerId };
+            const nextRec = {
+              ...parsedRec,
+              id: newerId,
+              payment: 'finalized',
+              confirmation: 'finalized',
+              receipt: parsedRec.receipt ? { ...parsedRec.receipt, transaction: newerTxHash } : parsedRec.receipt,
+              paymentTransactionHash: newerTxHash,
+              result: parsedRec.result ? { ...parsedRec.result, markdown: 'PURCHASE_B_DISTINCT_CONTENT' } : parsedRec.result,
+            };
+            storeDb.prepare('INSERT INTO records(owner_key, id, version, json) VALUES (?, ?, 1, ?)').run(rec.owner_key, newerId, JSON.stringify(nextRec));
+            storeDb.prepare('UPDATE intents SET purchase_id = ?, json = ?, version = version + 1 WHERE owner_key = ? AND digest = ?')
+              .run(newerId, JSON.stringify(nextIntent), row.owner_key, row.digest);
+          }
+        } finally {
+          storeDb.close();
+        }
+      }
+      return clock;
+    };
+    const ledger = seed(dir, policy(), { now });
+    const fixture = seller({ now });
+    fixture.card.seller_declaration.payment.amount_atomic = '10000';
+    fixture.profile.services[0].price_usdc = usdc('10000');
+    fixture.registration.balanceOf = 5_000_000n;
+    approve(dir, candidate({ amount: '10000' }), NOW);
+    const core = createSigner({ dir, keyStore: { read: vi.fn(async () => TEST_KEY) }, now });
+    const signer = {
+      unlock: () => core.unlock(),
+      presence: () => core.presence().then(r => r.present),
+      sign: (data, rowId) => core.sign({ typedData: data, rowId }).then(r => r.signature),
+      attestReceipt: (data, rowId) => core.attestReceipt({ typedData: data, rowId }).then(r => r.signature),
+      close: () => core.close(),
+    };
+    const select = createSelection({ mcp: fixture.mcp, rpc: fixture.rpc, readPublicDocument: target => fixture.readPublicDocument(target), profiles: PROFILES, now });
+    const fetchImpl = vi.fn(async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (init.headers['payment-signature']) {
+        firstId = body.request_id;
+        clock += 1_250;
+        const resp = delivered(body.request_id, 'canonical_receipt', { ...result, url: body.url });
+        resp.headers.set('x-aigora-result-expires-at', String(Math.floor(NOW / 1000) + 86_400));
+        paidReturned = true;
+        return resp;
+      }
+      return paymentRequired(challenge({ ...candidate(), amount: '10000', payTo: PAY_TO }));
     });
+    const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'claude-code', version: '0' });
+    const server = createServer({ home, rpc: fixture.rpc, now, select, fetchImpl, signer, profiles: PROFILES, submitReceiptFeedback: submitSpy });
+    await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
+    await server.startUnlock();
     try {
-      const { parsed } = await hShortTtl.buy();
+      const res = await client.callTool({ name: 'buy_service', arguments: { agentDocId: AGENT_DOC_ID, serviceDocId: SERVICE_DOC_ID, input: INPUT } });
+      const parsed = JSON.parse(res.content[0].text);
+      expect(advanced).toBe(true);
+      expect(parsed.purchaseId).toBe(firstId);
       expect(parsed.state).toBe('delivered');
-      expect(parsed.result).toMatchObject({ trust: 'untrusted_provider_data' });
+      // #166 #2: Call 1 must NOT consume or return Purchase B's one-shot disclosure.
+      expect(parsed.result).toBeUndefined();
+      expect(parsed.resultCode).toBe('result_unavailable');
       expect(parsed.receiptAttestation).toBeUndefined();
-      expect(attestSpy).not.toHaveBeenCalled();
+      expect(await server.waitForFeedback()).toEqual([]);
       expect(submitSpy).not.toHaveBeenCalled();
-    } finally {
-      await hShortTtl.close();
-    }
 
-    // (c) Hung signer.attestReceipt: bounded by budgetMs (~1.75s with +4s TTL) via feedbackSignal, never hangs delivery.
-    let releaseHung = () => {};
-    const submitAfterHungSpy = vi.fn(async () => ({ status: 'submitted' }));
-    const hHung = await harness({
-      amountAtomic: '10000',
-      submitReceiptFeedback: submitAfterHungSpy,
-      resultExpiresAtSec: (clockMs) => Math.floor(clockMs / 1000) + 4,
-      attestReceiptImpl: () => new Promise((resolve) => {
-        releaseHung = () => resolve(`0x${'00'.repeat(65)}`);
-      }),
-      childSigner: false,
-    });
-    try {
-      const started = Date.now();
-      const { parsed } = await hHung.buy();
-      const elapsedMs = Date.now() - started;
-      expect(elapsedMs).toBeLessThan(4_500);
-      expect(parsed.state).toBe('delivered');
-      expect(parsed.result).toMatchObject({ trust: 'untrusted_provider_data' });
-      expect(parsed.receiptAttestation).toEqual({ status: 'failed' });
-      expect(submitAfterHungSpy).not.toHaveBeenCalled();
+      // Purchase B's disclosure must still be intact and recoverable once via get_purchase.
+      const recoveredRes = await client.callTool({ name: 'get_purchase', arguments: { agentDocId: AGENT_DOC_ID, serviceDocId: SERVICE_DOC_ID, input: INPUT } });
+      const recovered = JSON.parse(recoveredRes.content[0].text);
+      expect(recovered.purchaseId).toBe(`${firstId}-concurrent-repeat`);
+      expect(recovered.state).toBe('delivered');
+      expect(recovered.result?.trust).toBe('untrusted_provider_data');
+      expect(JSON.parse(recovered.result.content).markdown).toBe('PURCHASE_B_DISTINCT_CONTENT');
+
+      const secondRecoverRes = await client.callTool({ name: 'get_purchase', arguments: { agentDocId: AGENT_DOC_ID, serviceDocId: SERVICE_DOC_ID, input: INPUT } });
+      const secondRecover = JSON.parse(secondRecoverRes.content[0].text);
+      expect(secondRecover.result).toBeUndefined();
+      expect(secondRecover.resultCode).toBe('disclosure_consumed');
+
+      const db = new DatabaseSync(join(dir, 'ledger.sqlite'), { readOnly: true });
+      try {
+        const persisted = db.prepare('SELECT outcome, payment_tx_hash, attested_at FROM payments WHERE purchase_id = ?').get(firstId);
+        expect(persisted).toEqual({ outcome: 'canonical', payment_tx_hash: null, attested_at: null });
+      } finally {
+        db.close();
+      }
     } finally {
-      releaseHung();
-      await hHung.close();
+      signer.close();
+      await server.close();
+      ledger.close();
     }
   });
 });

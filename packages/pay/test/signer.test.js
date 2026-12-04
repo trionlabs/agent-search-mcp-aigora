@@ -33,8 +33,8 @@ function setup({ key = TEST_KEY, human = true } = {}) {
   const dir = join(realpathSync(mkdtempSync(join(tmpdir(), 'aigora-signer-'))), '.aigora', 'pay');
   const ledger = seed(dir, policy(), { now: () => NOW });
   const keyStore = { read: vi.fn(async () => key) };
-  const reserve = (nonce = NONCE, purchaseId = 'purchase-1') => ledger.reserve(evaluate({ row: ROW, kind: 'payment', context: context(),
-    profiles: PROFILES, details: details() }), record({ human, nonce, purchaseId })).rowId;
+  const reserve = (nonce = NONCE, purchaseId = 'purchase-1', validBefore = details().validBefore) => ledger.reserve(evaluate({ row: ROW, kind: 'payment', context: context(),
+    profiles: PROFILES, details: details() }), record({ human, nonce, purchaseId, validBefore })).rowId;
   return { dir, ledger, keyStore, reserve, signer: createSigner({ dir, keyStore, now: () => NOW }) };
 }
 
@@ -163,7 +163,7 @@ describe('sign', () => {
     await createExactEvmPaymentPayload({ paymentRequired: required, requirement: required.accepts[0],
       signer: { address: WALLET, signTypedData: async data => { captured = data; return `0x${'0'.repeat(130)}`; } } });
     expect(typeof captured.message.value).toBe('bigint');
-    const rowId = x.reserve(captured.message.nonce);
+    const rowId = x.reserve(captured.message.nonce, 'purchase-1', String(captured.message.validBefore));
     await x.signer.unlock();
     const { signature } = await x.signer.sign({ typedData: captured, rowId });
     expect((await recoverTypedDataAddress({ ...captured, signature })).toLowerCase()).toBe(WALLET);
@@ -182,6 +182,8 @@ describe('sign', () => {
     ['another from', {}, { from: `0x${'e'.repeat(40)}` }],
     ['a bad nonce', {}, { nonce: '0x1234' }],
     ['a non-integer value', {}, { value: 'lots' }],
+    ['validAfter equal to validBefore', {}, { validAfter: BigInt(Math.floor(NOW / 1000) + 120), validBefore: BigInt(Math.floor(NOW / 1000) + 120) }],
+    ['validAfter greater than validBefore', {}, { validAfter: BigInt(Math.floor(NOW / 1000) + 121), validBefore: BigInt(Math.floor(NOW / 1000) + 120) }],
   ])('refuses %s before reading or touching anything', async (_, overrides, message) => {
     const x = setup(), rowId = x.reserve();
     await x.signer.unlock();
@@ -189,7 +191,12 @@ describe('sign', () => {
     expect(x.ledger.payments()[0].status).toBe('approved');
     expect(x.keyStore.read).toHaveBeenCalledTimes(1);
   });
-  it.each([['to', { to: `0x${'e'.repeat(40)}` }], ['value', { value: 50001n }], ['nonce', { nonce: `0x${'8'.repeat(64)}` }]])(
+  it.each([
+    ['to', { to: `0x${'e'.repeat(40)}` }],
+    ['value', { value: 50001n }],
+    ['nonce', { nonce: `0x${'8'.repeat(64)}` }],
+    ['validBefore extended past reservation', { validBefore: BigInt(Math.floor(NOW / 1000) + 121) }],
+  ])(
     'refuses a %s that does not match the reservation', async (_, message) => {
       const x = setup(), rowId = x.reserve();
       await x.signer.unlock();

@@ -222,9 +222,10 @@ export function verifySettledReceipt({
   );
   if (!checked.ok) return { ok: false, reason: checked.reason };
 
-  const receiptRecipient = candidate?.payTo ?? candidate?.recipient;
-  if (receiptRecipient !== undefined && !sameAddress(receiptRecipient, payTo)) {
-    return { ok: false, reason: 'settlement_payto_mismatch' };
+  for (const field of ['payTo', 'recipient']) {
+    if (candidate?.[field] !== undefined && !sameAddress(candidate[field], payTo)) {
+      return { ok: false, reason: 'settlement_payto_mismatch' };
+    }
   }
 
   const paymentTxHash = /** @type {`0x${string}`} */ (String(candidate.transaction).toLowerCase());

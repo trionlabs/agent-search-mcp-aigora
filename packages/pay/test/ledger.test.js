@@ -33,7 +33,7 @@ const query = (overrides = {}) => ({ wallet: WALLET, seller: AGENT_DOC_ID, alias
 /** Reserve one auto-approved payment: a human first approves the seller (A3), then signs. */
 function approveSeller(ledger) {
   const { rowId } = ledger.reserve(evaluate(input()), record({ human: true, purchaseId: 'first', nonce: `0x${'1'.repeat(64)}` }));
-  ledger.markSigned({ rowId, nonce: `0x${'1'.repeat(64)}`, payTo: candidate().payTo, amount: '50000', chainId: 11142220 }, recheck(ROWS));
+  ledger.markSigned({ rowId, nonce: `0x${'1'.repeat(64)}`, payTo: candidate().payTo, amount: '50000', chainId: 11142220, validAfter: '0', validBefore: details().validBefore }, recheck(ROWS));
   clock += 61_000;
 }
 
@@ -87,7 +87,7 @@ describe('reserve()', () => {
     expect(rowId).toBeTypeOf('number');
     expect(pay('q', '4').decision).toEqual({ result: 'stop', code: 'daily_cap_reached' });
     expect(rows(dir).map(r => [r.purchase_id, r.status])).toEqual([['p', 'released'], ['p', 'released'], ['p', 'approved']]);
-    ledger.markSigned({ rowId, nonce: `0x${'3'.repeat(64)}`, payTo: big.payTo, amount: '100000', chainId: 11142220 }, recheck(ROWS));
+    ledger.markSigned({ rowId, nonce: `0x${'3'.repeat(64)}`, payTo: big.payTo, amount: '100000', chainId: 11142220, validAfter: '0', validBefore: details().validBefore }, recheck(ROWS));
     clock += 25 * 3_600_000;
     expect(pay('p', '5').decision).toEqual({ result: 'stop', code: 'total_cap_reached' });
     expect(pay('q', '6').decision).toEqual({ result: 'stop', code: 'total_cap_reached' });
@@ -143,12 +143,22 @@ describe('burst freeze', () => {
 });
 
 describe('markSigned()', () => {
-  const signing = (rowId, overrides = {}) => ({ rowId, nonce: details().nonce, payTo: candidate().payTo, amount: '50000', chainId: 11142220, ...overrides });
-  it('moves approved to signed once, only on an exact match (changes() = 1)', () => {
+  const signing = (rowId, overrides = {}) => ({ rowId, nonce: details().nonce, payTo: candidate().payTo, amount: '50000', chainId: 11142220,
+    validAfter: '0', validBefore: details().validBefore, ...overrides });
+  it('moves approved to signed once, only on an exact match including valid_before (changes() = 1) and enforces validAfter < validBefore', () => {
     const { dir, ledger } = open();
     const { rowId } = ledger.reserve(evaluate(input()), record({ human: true }));
-    for (const bad of [{ nonce: `0x${'8'.repeat(64)}` }, { payTo: `0x${'e'.repeat(40)}` }, { amount: '50001' }, { rowId: rowId + 1 }, { chainId: 42220 }]) {
+    for (const bad of [{ nonce: `0x${'8'.repeat(64)}` }, { payTo: `0x${'e'.repeat(40)}` }, { amount: '50001' }, { rowId: rowId + 1 }, { chainId: 42220 },
+      { validBefore: String(BigInt(details().validBefore) + 1n) }]) {
       expect(() => ledger.markSigned(signing(rowId, bad), recheck(ROWS))).toThrow('reservation_mismatch');
+    }
+    for (const badWindow of [
+      { validAfter: details().validBefore, validBefore: details().validBefore },
+      { validAfter: String(BigInt(details().validBefore) + 1n), validBefore: details().validBefore },
+      { validAfter: 'bad', validBefore: details().validBefore },
+      { validAfter: '0', validBefore: undefined },
+    ]) {
+      expect(() => ledger.markSigned(signing(rowId, badWindow), recheck(ROWS))).toThrow('typed_data_refused');
     }
     ledger.markSigned(signing(rowId, { payTo: candidate().payTo.toUpperCase().replace('0X', '0x') }), recheck(ROWS));
     expect(() => ledger.markSigned(signing(rowId), recheck(ROWS))).toThrow('reservation_mismatch');
@@ -199,26 +209,48 @@ describe('sums, release and events', () => {
   it('release touches only approved rows', () => {
     const { ledger } = open();
     const { rowId } = ledger.reserve(evaluate(input()), record({ human: true }));
-    ledger.markSigned({ rowId, nonce: details().nonce, payTo: candidate().payTo, amount: '50000', chainId: 11142220 }, recheck(ROWS));
+    ledger.markSigned({ rowId, nonce: details().nonce, payTo: candidate().payTo, amount: '50000', chainId: 11142220, validAfter: '0', validBefore: details().validBefore }, recheck(ROWS));
     expect(ledger.release([rowId])).toBe(0);
     expect(ledger.payments()[0].status).toBe('signed');
   });
-  it('sums in-flight signed rows that are still valid and have no terminal outcome', () => {
+  it('sums live signed (including non-expired closed_unpaid) and competing approved rows in inFlightAtomic, excluding own rowId', () => {
     const { dir, ledger } = open();
     const sign = (purchaseId, nonce, validBefore) => {
       const { rowId } = ledger.reserve(evaluate(input()), record({ human: true, purchaseId, nonce, validBefore }));
-      ledger.markSigned({ rowId, nonce, payTo: candidate().payTo, amount: '50000', chainId: 11142220 }, recheck(ROWS));
+      expect(rowId, purchaseId).toBeTypeOf('number');
+      ledger.markSigned({ rowId, nonce, payTo: candidate().payTo, amount: '50000', chainId: 11142220, validAfter: '0', validBefore }, recheck(ROWS));
       return rowId;
     };
     expect(ledger.inFlightAtomic(WALLET)).toBe('0');
     const s = Math.floor(NOW / 1000);
-    sign('live', `0x${'1'.repeat(64)}`, String(s + 60));
-    sign('expired', `0x${'2'.repeat(64)}`, String(s));
-    const settled = sign('settled', `0x${'3'.repeat(64)}`, String(s + 60));
-    ledger.reserve(evaluate(input()), record({ human: true, purchaseId: 'unsigned', nonce: `0x${'4'.repeat(64)}`, validBefore: String(s + 60) }));
+    sign('expired', `0x${'2'.repeat(64)}`, String(s + 60));
+    const unpaidExpired = sign('unpaid-expired', `0x${'6'.repeat(64)}`, String(s + 60));
+    clock = NOW + 61_000;
+    const liveValidBefore = String(s + 300);
+    sign('live', `0x${'1'.repeat(64)}`, liveValidBefore);
+    const settled = sign('settled', `0x${'3'.repeat(64)}`, liveValidBefore);
+    const unpaidLive = sign('unpaid-live', `0x${'5'.repeat(64)}`, liveValidBefore);
+    const { rowId: unsignedRowId } = ledger.reserve(evaluate(input()), record({ human: true, purchaseId: 'unsigned', nonce: `0x${'4'.repeat(64)}`, validBefore: liveValidBefore }));
+    expect(unsignedRowId).toBeTypeOf('number');
     const db = new DatabaseSync(join(dir, 'ledger.sqlite'));
-    db.prepare("UPDATE payments SET outcome='finalized' WHERE id=?").run(settled); db.close();
-    expect(ledger.inFlightAtomic(WALLET)).toBe('50000');
+    db.prepare("UPDATE payments SET outcome='finalized' WHERE id=?").run(settled);
+    db.prepare("UPDATE payments SET outcome='closed_unpaid' WHERE id IN (?, ?)").run(unpaidLive, unpaidExpired);
+    db.close();
+    // Includes live (50k) + non-expired closed_unpaid (50k) + live approved unsigned (50k) = 150k.
+    expect(ledger.inFlightAtomic(WALLET)).toBe('150000');
+    expect(ledger.inFlightRows(WALLET)).toHaveLength(3);
+    // Excluding unsigned's own rowId leaves live + non-expired closed_unpaid = 100k.
+    expect(ledger.inFlightAtomic(WALLET, { excludeRowId: unsignedRowId })).toBe('100000');
+    expect(ledger.inFlightRows(WALLET, { excludeRowId: unsignedRowId })).toHaveLength(2);
+    // Invalid validBefore in reserve fails with typed_data_refused.
+    for (const badValidBefore of ['0', '-1', 'bad', undefined]) {
+      expect(() => ledger.reserve(evaluate(input()), record({ human: true, purchaseId: 'bad-vb', nonce: `0x${'7'.repeat(64)}`, validBefore: badValidBefore })))
+        .toThrow('typed_data_refused');
+    }
+    // Once clock advances past valid_before, expired rows (including closed_unpaid) drop out.
+    clock = NOW + 301_000;
+    expect(ledger.inFlightAtomic(WALLET)).toBe('0');
+    expect(ledger.inFlightRows(WALLET)).toEqual([]);
   });
   it('takes "latest" and the frozen state by the greatest id, not by time', () => {
     const { ledger } = open();
@@ -288,6 +320,67 @@ describe('open and reopen', () => {
     renameSync(join(dir, 'ledger.sqlite'), join(dir, 'real.sqlite'));
     symlinkSync(join(dir, 'real.sqlite'), join(dir, 'ledger.sqlite'));
     expect(() => openLedger(dir)).toThrow('storage_path_unsafe');
+  });
+  it('safely and idempotently migrates an existing pre-0.2.2 SQLite database missing payment_tx_hash and attested_at', () => {
+    const dir = payDir();
+    const seedLedger = seed(dir, policy(), { now });
+    const { rowId } = seedLedger.reserve(evaluate(input()), record({ human: true }));
+    seedLedger.markSigned({ rowId, nonce: details().nonce, payTo: candidate().payTo, amount: '50000', chainId: 11142220, validAfter: '0', validBefore: details().validBefore }, recheck(ROWS));
+    seedLedger.close();
+
+    // Recreate the pre-0.2.2 `payments` table without payment_tx_hash and attested_at, preserving existing row data.
+    const db = new DatabaseSync(join(dir, 'ledger.sqlite'));
+    db.exec(`
+      ALTER TABLE payments RENAME TO payments_new;
+      CREATE TABLE payments (
+        id INTEGER PRIMARY KEY, wallet TEXT NOT NULL, chain_id INTEGER NOT NULL, purchase_id TEXT NOT NULL,
+        intent_digest TEXT NOT NULL, nonce TEXT NOT NULL, valid_before TEXT NOT NULL, seller TEXT NOT NULL,
+        service_doc_id TEXT NOT NULL, input_sha256 TEXT NOT NULL, service_key TEXT NOT NULL, pay_to TEXT NOT NULL,
+        payee_association TEXT NOT NULL, amount_atomic INTEGER NOT NULL CHECK (amount_atomic > 0),
+        terms_hash TEXT NOT NULL, fingerprint TEXT NOT NULL, binding_json TEXT NOT NULL,
+        decided_by TEXT NOT NULL CHECK (decided_by IN ('policy', 'human')), reasons TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('approved', 'signed', 'released')), outcome TEXT,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE (purchase_id, nonce)
+      );
+      INSERT INTO payments SELECT id, wallet, chain_id, purchase_id, intent_digest, nonce, valid_before, seller,
+        service_doc_id, input_sha256, service_key, pay_to, payee_association, amount_atomic, terms_hash,
+        fingerprint, binding_json, decided_by, reasons, status, outcome, created_at, updated_at FROM payments_new;
+      DROP TABLE payments_new;
+    `);
+    const beforeCols = db.prepare('PRAGMA table_info(payments)').all().map(c => c.name);
+    expect(beforeCols).not.toContain('payment_tx_hash');
+    expect(beforeCols).not.toContain('attested_at');
+    db.close();
+
+    // Reopening via openLedger upgrades cleanly without corrupting or locking out existing wallet data.
+    const upgraded = openLedger(dir, { now });
+    expect(upgraded.currentWallet()).toBe(WALLET);
+    expect(upgraded.payments()).toHaveLength(1);
+    const txHash = `0x${'ab'.repeat(32)}`;
+    upgraded.setOutcome('purchase-1', 'canonical', txHash);
+    // Subsequent setOutcome with a different hash must NOT overwrite the recorded payment_tx_hash.
+    upgraded.setOutcome('purchase-1', 'finalized', `0x${'cd'.repeat(32)}`);
+    expect(upgraded.markAttested({
+      rowId, chainId: 11142220, payTo: candidate().payTo, amount: '50000',
+      serviceDocId: 'service-opaque-01', registryAgentId: '1', paymentTxHash: txHash,
+    }, recheck(ROWS))).toBe(true);
+    // Durable single-use: second attestation fails even after close + reopen.
+    upgraded.close();
+    const reopened = openLedger(dir, { now });
+    expect(() => reopened.markAttested({
+      rowId, chainId: 11142220, payTo: candidate().payTo, amount: '50000',
+      serviceDocId: 'service-opaque-01', registryAgentId: '1', paymentTxHash: txHash,
+    }, recheck(ROWS))).toThrow('reservation_mismatch');
+    // Single-use per (chain_id, payment_tx_hash) across ALL rows: a second row carrying the same tx hash is also refused!
+    const secondNonce = `0x${'2'.repeat(64)}`;
+    const { rowId: rowId2 } = reopened.reserve(evaluate(input()), record({ human: true, purchaseId: 'purchase-2', nonce: secondNonce }));
+    reopened.markSigned({ rowId: rowId2, nonce: secondNonce, payTo: candidate().payTo, amount: '50000', chainId: 11142220, validAfter: '0', validBefore: details().validBefore }, recheck(ROWS));
+    reopened.setOutcome('purchase-2', 'canonical', txHash);
+    expect(() => reopened.markAttested({
+      rowId: rowId2, chainId: 11142220, payTo: candidate().payTo, amount: '50000',
+      serviceDocId: 'service-opaque-01', registryAgentId: '1', paymentTxHash: txHash,
+    }, recheck(ROWS))).toThrow('reservation_mismatch');
+    reopened.close();
   });
   it('invokes assertWin32Paths on win32 during openLedger and fails closed with storage_path_unsafe before opening SQLite', () => {
     const { dir, ledger } = open();

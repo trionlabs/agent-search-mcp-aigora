@@ -15,6 +15,18 @@ const clone = value => structuredClone(value);
 const LOCAL_DRAFT_TTL = 30 * 86400_000;
 const QUOTE_TTL_SECONDS = 600;
 
+/** Validate a settlement receipt against expected terms and optional recipient (`payTo`/`recipient`) consistency.
+ * Receipts that omit both optional recipient fields stay accepted; any present field must match `expected.payTo`. */
+function isValidDirectReceipt(candidate, expected, payerWallet) {
+  if (!validateSettlement(candidate, expected, payerWallet).ok) return false;
+  for (const field of ['payTo', 'recipient']) {
+    if (candidate?.[field] !== undefined) {
+      if (!address(candidate[field]) || candidate[field].toLowerCase() !== expected.payTo.toLowerCase()) return false;
+    }
+  }
+  return true;
+}
+
 function matchDirectTerms(required, expected, nowSeconds) {
   // Quote freshness and the seller's future signature window are separate.
   // The shared DM matcher reserves authorization time inside a proposal expiry;
@@ -73,7 +85,7 @@ function publicView(r) {
     ? { nonce: authorization.nonce, validBefore: authorization.validBefore } : null;
   const paymentTransactionHash = !r.conflict && ['canonical', 'finalized'].includes(r.payment)
     && ['canonical_receipt', 'finalized'].includes(r.confirmation)
-    && r.receipt && validateSettlement(r.receipt, r.expected, r.owner.wallet).ok
+    && r.receipt && isValidDirectReceipt(r.receipt, r.expected, r.owner.wallet)
     ? r.receipt.transaction : null;
   return clone({ id: r.id, state: r.conflict ? 'recoverable_error' : r.state, payment: r.payment, serviceKey: r.serviceKey,
     needsQuote: false,
@@ -290,7 +302,7 @@ export function createDirectBuyer({ bindings, getOwner, storage, locks, fetchImp
       try {
         if (encoded.length > 32768) fail('invalid_receipt');
         const candidate = decodePaymentResponse(encoded);
-        if (validateSettlement(candidate, r.expected, r.owner.wallet).ok) receipt = candidate;
+        if (isValidDirectReceipt(candidate, r.expected, r.owner.wallet)) receipt = candidate;
       } catch { /* Ambiguous payment remains recoverable; do not expose server text. */ }
     }
     const responseId = response.headers.get('x-request-id');
@@ -360,7 +372,7 @@ export function createDirectBuyer({ bindings, getOwner, storage, locks, fetchImp
       }
     } else if (response.status === 503 && body.code === 'paid_result_unavailable' || receipt && !sellerProblem) {
       const knownReceipt = receipt ?? r.receipt;
-      const validReceipt = knownReceipt && validateSettlement(knownReceipt, r.expected, r.owner.wallet).ok;
+      const validReceipt = knownReceipt && isValidDirectReceipt(knownReceipt, r.expected, r.owner.wallet);
       const heldDelivery = r.state === 'delivered' && !!r.result;
       if (receipt) r.receipt = receipt;
       if (validReceipt) {

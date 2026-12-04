@@ -7,12 +7,13 @@
 // Sibling packages/sdk/src/directNodeStore.js enforces private local filesystems on darwin, linux, and win32.
 import { execFile } from 'node:child_process';
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
-import { accessSync, closeSync, constants, existsSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
+import { accessSync, closeSync, constants, existsSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { assertWin32LocalPrivatePaths } from '@aigora/sdk/direct/node';
 
 export const SERVICE = 'org.aigora.pay';
+export const LINUX_SECRET_TOOL_PATHS = Object.freeze(['/usr/bin/secret-tool', '/bin/secret-tool']);
 const BACKEND_TAG = { 'secret-tool': 'st', dpapi: 'dpapi', file: 'file' };
 export function serviceName(backend = 'darwin', id = randomBytes(8).toString('hex')) {
   const tag = BACKEND_TAG[backend];
@@ -55,16 +56,30 @@ const exec = (bin, args, input = '', timeoutMs = 60_000) => new Promise((resolve
   child.stdin.end(input);
 });
 
-function defaultHasCommand(cmd, env = {}, platform = process.platform) {
-  if (typeof cmd !== 'string' || !cmd) return false;
-  if (isAbsolute(cmd)) {
-    try { accessSync(cmd, constants.X_OK); return true; } catch { return false; }
+function isSafeAbsoluteBin(cmd, platform = process.platform) {
+  if (typeof cmd !== 'string' || !cmd || /[\0\r\n]/.test(cmd)) return false;
+  return platform === 'win32' ? /^[A-Za-z]:\\/.test(cmd) : isAbsolute(cmd);
+}
+
+function defaultHasCommand(cmd, _env = {}, platform = process.platform) {
+  if (!isSafeAbsoluteBin(cmd, platform)) return false;
+  try {
+    if (platform !== 'win32' && !statSync(cmd).isFile()) return false;
+    accessSync(cmd, constants.X_OK);
+    return true;
+  } catch { return false; }
+}
+
+function resolveLinuxSecretToolBin({ secretToolBin = undefined, env = {}, hasCommand = defaultHasCommand, platform = process.platform, requireExecutable = true } = {}) {
+  if (secretToolBin !== undefined) {
+    if (!isSafeAbsoluteBin(secretToolBin, platform)) return null;
+    if (requireExecutable && !hasCommand(secretToolBin, env, platform)) return null;
+    return secretToolBin;
   }
-  const dirs = String(env.PATH ?? '').split(platform === 'win32' ? ';' : ':').filter(Boolean);
-  for (const d of dirs) {
-    try { accessSync(join(d, cmd), constants.X_OK); return true; } catch {}
+  for (const candidate of LINUX_SECRET_TOOL_PATHS) {
+    if (hasCommand(candidate, env, platform)) return candidate;
   }
-  return false;
+  return null;
 }
 
 export function assertSafeDir(dir) {
@@ -180,7 +195,7 @@ const DPAPI_UNPROTECT_PS = [
   '[Console]::Out.WriteLine($enc.GetString($raw))',
 ].join(' ');
 
-function resolveBackend({ platform = process.platform, env = {}, dir, bin, keychain, backend, secretToolBin = 'secret-tool',
+function resolveBackend({ platform = process.platform, env = {}, dir, bin, keychain, backend, secretToolBin = undefined,
   powershellBin = undefined, hasCommand = defaultHasCommand }) {
   if (backend) return backend;
   if (bin || keychain) return 'darwin';
@@ -189,7 +204,8 @@ function resolveBackend({ platform = process.platform, env = {}, dir, bin, keych
   if (platform === 'darwin') return 'darwin';
   if (platform === 'linux') {
     const hasGui = Boolean((env.DISPLAY || env.WAYLAND_DISPLAY) && env.DBUS_SESSION_BUS_ADDRESS);
-    return hasGui && hasCommand(secretToolBin, env, platform) ? 'secret-tool' : 'file';
+    const resolvedBin = resolveLinuxSecretToolBin({ secretToolBin, env, hasCommand, platform, requireExecutable: true });
+    return hasGui && resolvedBin ? 'secret-tool' : 'file';
   }
   if (platform === 'win32') {
     const psBin = powershellBin ?? win32SystemBin('WindowsPowerShell\\v1.0\\powershell.exe', env);
@@ -208,16 +224,24 @@ export function createKeyStore(options = {}) {
     timeoutMs = 60_000,
     dir = join(homedir(), '.aigora', 'pay'),
     env = {},
-    secretToolBin = 'secret-tool',
+    secretToolBin = undefined,
     powershellBin = undefined,
     keystorePath = join(dir, 'keystore.json'),
     dpapiPath = join(dir, 'keystore.dpapi.json'),
     askPassphrase,
+    hasCommand = defaultHasCommand,
     assertWin32Paths = assertWin32LocalPrivatePaths,
   } = options;
   const resolvedPowershellBin = powershellBin ?? win32SystemBin('WindowsPowerShell\\v1.0\\powershell.exe', env);
-  const backend = resolveBackend(options);
   const effectivePlatform = options.platform ?? process.platform;
+  const resolvedSecretToolBin = resolveLinuxSecretToolBin({
+    secretToolBin,
+    env,
+    hasCommand,
+    platform: effectivePlatform,
+    requireExecutable: false,
+  });
+  const backend = resolveBackend(options);
   const runWin32PathCheck = process.platform === 'win32'
     || (effectivePlatform === 'win32' && typeof options.assertWin32Paths === 'function');
   const run = (args, input = '') => exec(bin, args, input, timeoutMs);
@@ -240,13 +264,18 @@ export function createKeyStore(options = {}) {
       deleteCommand: item => `security delete-generic-password -s ${item.service} -a ${item.account}`,
     },
     'secret-tool': {
-      run: (args, input = '') => exec(secretToolBin, args, input, timeoutMs),
+      run: (args, input = '') => {
+        if (!resolvedSecretToolBin) return Promise.reject(Object.assign(new Error('keychain_unavailable'), { code: 'keychain_unavailable' }));
+        return exec(resolvedSecretToolBin, args, input, timeoutMs);
+      },
       async add(item, key) {
-        await exec(secretToolBin, ['store', '--label=Aigora pay wallet', 'service', item.service, 'account', item.account], `${key}\n`, timeoutMs);
+        if (!resolvedSecretToolBin) fail('keychain_unavailable');
+        await exec(resolvedSecretToolBin, ['store', '--label=Aigora pay wallet', 'service', item.service, 'account', item.account], `${key}\n`, timeoutMs);
       },
       async read({ service, account }) {
+        if (!resolvedSecretToolBin) fail('wallet_locked');
         let output;
-        try { output = await exec(secretToolBin, ['lookup', 'service', service, 'account', account], '', timeoutMs); }
+        try { output = await exec(resolvedSecretToolBin, ['lookup', 'service', service, 'account', account], '', timeoutMs); }
         catch (error) { fail(error?.code === 1 ? 'wallet_not_set_up' : 'wallet_locked'); }
         if (!String(output ?? '').trim()) fail('wallet_not_set_up');
         return normalizeKey(output);

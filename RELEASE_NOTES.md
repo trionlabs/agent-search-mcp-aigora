@@ -1,4 +1,19 @@
-> **Current release (`0.2.1`):** See [`packages/mcp/RELEASE_NOTES.md`](packages/mcp/RELEASE_NOTES.md) and [`packages/mcp/release/0.2.1.json`](packages/mcp/release/0.2.1.json). Like `0.1.0` and `0.1.2`, `0.2.1` was published from the owner's machine with npm 2FA (without SLSA provenance; verifiable via `npm run verify:release`). Below are the historical `0.1.x` release notes preserved from the pre-workspace layout (`release/0.1.*.json` now live under `packages/mcp/release/`).
+> **Current release (`0.3.0`):** See [`packages/mcp/RELEASE_NOTES.md`](packages/mcp/RELEASE_NOTES.md) and [`packages/mcp/release/0.3.0.json`](packages/mcp/release/0.3.0.json). `@aigora/mcp@0.3.0` switches the default MCP endpoint to `https://mcp.aigora.org/mcp` (carrying forward the unpublished `0.2.2` security & UX hardening checkpoint), ships zero runtime dependencies and zero `npm audit` vulnerabilities, and publishes via `.github/workflows/release.yml` using npm OIDC trusted publishing with SLSA `--provenance` (gated by the `npm-publish` environment).
+
+# @aigora/mcp 0.3.0 — custom-domain default MCP endpoint (`https://mcp.aigora.org/mcp`)
+
+Minor release building on `0.2.1` and folding in the unpublished `0.2.2` hardening checkpoint (`packages/mcp/release/0.2.2.json`):
+
+- **Custom-domain default MCP endpoint (`https://mcp.aigora.org/mcp`):** replaces the retired raw Cloud Run URL in both the bridge default (`DEFAULT_MCP_URL`) and the Celo Mainnet payment row (`MAINNET.mcpUrl`), using a minor version bump per semver policy (Celo Sepolia RC keeps its RC endpoint);
+- **English UX, paying-client matrix & lazy `--keystore file` unlock:** all local burner disclosures, terminal confirmations (`yes`; legacy `evet` still accepted), and loopback approval/passphrase pages render in English; `openclaw` joins `claude-code` and `codex` as supported paying clients (`cursor`, `claude-desktop`, `claude-ai` remain read/intent-only); `--keystore file` no longer opens a passphrase tab at client `initialize`, unlocking lazily on the first `buy_service` call with `pagehide` cancel beacon and clean retries;
+- **Walletless + wallet-mode anti-shadowing & multiplexer hardening:** reserves `wallet_status`, `buy_service`, and `get_purchase` even without a local wallet; enforces strict client `msg.id` validation, concurrent duplicate/type-collision blocking (`activeTargetIds`), cancel-settlement tracking (`PAY_CANCELLED`, including numeric `id: 0`), and exact-origin `AIGORA_API_KEY` scoping (`apiKeyForRow`);
+- **Payment & SDK resilience:** adds bounded `3s` RPC timeouts (`rpc_unavailable`), non-blocking background Layer A receipt attestation with durable cross-row `(chain_id, payment_tx_hash)` single-use guard, Layer B `feedbackPrompt` parity on delivered `get_purchase`, target-bound `disclose({ purchaseId })`, absolute Linux paths for `secret-tool`/`xdg-open`, isolated `<dl>/<bdi>` review HTML rows, Linux local-FS precheck before keygen, signer `valid_before` + `inFlightRows` TOCTOU union, single-copy `~2.04 MB` bundle, and `0` `npm audit` vulnerabilities.
+
+`packages/mcp/release/0.3.0.json` qualifies this Node 24 tarball (`sha256: 8d9962b37747710fd884ab109b8c51b1fb997e250ec61e0db7ad329402831799`); `npm run verify:release` fails if the packed artifact or default URL diverges.
+
+---
+
+> **Previous published release (`0.2.1`):** See [`packages/mcp/RELEASE_NOTES.md`](packages/mcp/RELEASE_NOTES.md) and [`packages/mcp/release/0.2.1.json`](packages/mcp/release/0.2.1.json). Like `0.1.0` and `0.1.2`, `0.2.1` was published from the owner's machine with npm 2FA (without SLSA provenance). Below are the historical `0.1.x` release notes preserved from the pre-workspace layout (`release/0.1.*.json` now live under `packages/mcp/release/`).
 
 # @aigora/mcp 0.1.2 — release candidate notes
 

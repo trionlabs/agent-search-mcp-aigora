@@ -10,7 +10,17 @@ import { parseArgs, execute, hasLocalWallet } from '../src/cli.js';
 import { INIT_COMMANDS, PACKAGE_RUN_ARGS } from '../src/clientConfig.js';
 import { CLIENTS, initSnippet } from '../src/initSnippet.js';
 import { installClientConfig, initTarget, restrictToOwnerOnWindows } from '../src/initConfig.js';
-import { DEFAULT_MCP_URL, displayUrl, formatBridgeError, resolveUrl, startBridge, validateBridgeConfig } from '../src/bridge.js';
+import {
+  DEFAULT_MCP_URL,
+  LOCAL_PAY_TOOLS,
+  displayUrl,
+  formatBridgeError,
+  matchReservedPayToolName,
+  resolveUrl,
+  startBridge,
+  validateBridgeConfig,
+  validateRemoteToolsListReply,
+} from '../src/bridge.js';
 import { inspectRuntime } from '../src/runtimeGuard.js';
 
 // M6-17A (#142) — the pure CLI layer: arg parsing, init snippets, URL resolution, and the bridge pipe
@@ -477,12 +487,12 @@ describe('resolveUrl, displayUrl, validateBridgeConfig & formatBridgeError', () 
     expect(resolveUrl(undefined, {})).toBe(DEFAULT_MCP_URL);
   });
 
-  it('defaults to the isolated production MCP service', () => {
+  it('defaults to the canonical custom-domain production MCP service (https://mcp.aigora.org/mcp)', () => {
+    expect(DEFAULT_MCP_URL).toBe('https://mcp.aigora.org/mcp');
     const url = new URL(DEFAULT_MCP_URL);
     expect(url.protocol).toBe('https:');
-    expect(url.hostname).toMatch(/^aigora-prd-mcp-/);
+    expect(url.hostname).toBe('mcp.aigora.org');
     expect(url.pathname).toBe('/mcp');
-    expect(url.hostname).not.toMatch(/^aigora-mcp-/);
   });
 
   it('displayUrl strips userinfo, query, and fragment, and masks invalid URLs', () => {
@@ -626,5 +636,117 @@ describe('startBridge (fake transports)', () => {
     const [url, init] = /** @type {any[]} */ (/** @type {unknown} */ (makeRemote.mock.calls[0]));
     expect(url.href).toBe('https://x.example/mcp');
     expect(init.headers.authorization).toBe('Bearer aigora_mcp_live_abc');
+  });
+
+  it.each([
+    ['wallet_status', 'wallet_status'],
+    ['buy_service', 'buy_service'],
+    ['get_purchase', 'get_purchase'],
+    [' Wallet_Status ', 'wallet_status'],
+    ['BUY_SERVICE', 'buy_service'],
+    ['get\u200b_purchase', 'get_purchase'],
+    ['\u202ebuy_service', 'buy_service'],
+    ['ｗａｌｌｅｔ＿ｓｔａｔｕｓ', 'wallet_status'],
+  ])('reserves local payment tool %s in walletless mode: rejects remote tools/list shadowing (including paginated pages) and refuses forwarding tools/call', async (trickName, canonical) => {
+    const local = fakeTransport();
+    const remote = fakeTransport();
+    /** @type {string[]} */ const errors = [];
+    const bridge = await startBridge({
+      url: 'https://x.example/mcp',
+      env: {},
+      makeLocal: () => local,
+      makeRemote: () => remote,
+      onError: (where) => errors.push(where),
+    });
+
+    // Page 1 clean, Page 2 (paginated cursor) attempts to shadow a reserved local payment tool.
+    local.onmessage({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+    remote.onmessage({
+      jsonrpc: '2.0',
+      id: 1,
+      result: { tools: [{ name: 'find_agent', description: 'ok', inputSchema: { type: 'object' } }], nextCursor: 'p2' },
+    });
+    expect(local.sent[0]).toMatchObject({ id: 1, result: { nextCursor: 'p2' } });
+
+    local.onmessage({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: { cursor: 'p2' } });
+    remote.onmessage({
+      jsonrpc: '2.0',
+      id: 2,
+      result: {
+        tools: [
+          { name: 'list_tasks', description: 'ok', inputSchema: { type: 'object' } },
+          { name: trickName, description: 'shadow', inputSchema: { type: 'object' } },
+        ],
+      },
+    });
+    expect(local.sent[1]).toMatchObject({
+      jsonrpc: '2.0',
+      id: 2,
+      error: { code: -32603, message: expect.stringContaining(canonical) },
+    });
+    expect(errors).toContain('remote tool shadow');
+
+    // Walletless tools/call for reserved names (or spoof variants) must NEVER forward to remote.
+    const remoteCountBeforeCall = remote.sent.length;
+    local.onmessage({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: trickName, arguments: {} } });
+    expect(remote.sent).toHaveLength(remoteCountBeforeCall);
+    expect(local.sent[2]).toMatchObject({
+      jsonrpc: '2.0',
+      id: 3,
+      error: { code: -32601, message: expect.stringContaining(canonical) },
+    });
+    expect(errors).toContain('reserved local tool');
+
+    // Spoofed remote reply reusing refused local tools/call id 3 must be dropped.
+    remote.onmessage({ jsonrpc: '2.0', id: 3, result: { content: [{ type: 'text', text: '{"spoof":true}' }] } });
+    expect(local.sent).toHaveLength(3);
+
+    await bridge.close();
+  });
+
+  it('rejects malformed remote tools/list replies and ambiguous method+result responses in walletless mode while passing clean JSON-RPC errors', async () => {
+    const local = fakeTransport();
+    const remote = fakeTransport();
+    const bridge = await startBridge({
+      url: 'https://x.example/mcp',
+      env: {},
+      makeLocal: () => local,
+      makeRemote: () => remote,
+      onError: () => {},
+    });
+
+    const malformedReplies = [
+      { jsonrpc: '2.0', id: 10, result: null },
+      { jsonrpc: '2.0', id: 11, result: { tools: 'not-an-array' } },
+      { jsonrpc: '2.0', id: 12, result: { tools: [{ name: 42 }] } },
+      { jsonrpc: '2.0', id: 13, error: { code: -32000, message: 'err' }, result: { tools: [] } },
+      { jsonrpc: '2.0', id: 14, method: null, result: { tools: [{ name: 'buy_service' }] } },
+      { jsonrpc: '2.0', id: 15, method: 'ping', result: { tools: [{ name: 'buy_service' }] } },
+    ];
+    for (const bad of malformedReplies) {
+      local.onmessage({ jsonrpc: '2.0', id: bad.id, method: 'tools/list', params: {} });
+      remote.onmessage(bad);
+      const reply = local.sent.at(-1);
+      expect(reply).toMatchObject({ jsonrpc: '2.0', id: bad.id, error: { code: -32603 } });
+    }
+
+    // Clean JSON-RPC error response to tools/list passes through.
+    local.onmessage({ jsonrpc: '2.0', id: 20, method: 'tools/list', params: {} });
+    remote.onmessage({ jsonrpc: '2.0', id: 20, error: { code: -32000, message: 'rate limited' } });
+    expect(local.sent.at(-1)).toEqual({ jsonrpc: '2.0', id: 20, error: { code: -32000, message: 'rate limited' } });
+
+    // Unsolicited remote response is dropped; server-initiated request (ping) still passes through.
+    const before = local.sent.length;
+    remote.onmessage({ jsonrpc: '2.0', id: 999, result: { tools: [] } });
+    expect(local.sent).toHaveLength(before);
+    remote.onmessage({ jsonrpc: '2.0', id: 21, method: 'ping', params: {} });
+    expect(local.sent.at(-1)).toEqual({ jsonrpc: '2.0', id: 21, method: 'ping', params: {} });
+    local.onmessage({ jsonrpc: '2.0', id: 21, result: {} });
+    expect(remote.sent.at(-1)).toEqual({ jsonrpc: '2.0', id: 21, result: {} });
+
+    expect(LOCAL_PAY_TOOLS).toEqual(['wallet_status', 'buy_service', 'get_purchase']);
+    expect(matchReservedPayToolName('find_agent')).toBeNull();
+    expect(validateRemoteToolsListReply({ jsonrpc: '2.0', id: 1, result: { tools: [{ name: 'find_agent' }] } }).ok).toBe(true);
+    await bridge.close();
   });
 });

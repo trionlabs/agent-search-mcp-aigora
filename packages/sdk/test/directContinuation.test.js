@@ -413,6 +413,16 @@ describe('private external continuation over the single buyer', () => {
     expect((await x.store.readIntent(key, status.intentDigest)).value).not.toHaveProperty('signingStarted');
   });
 
+  it('distinguishes rpc_unavailable from funding_unavailable when checkFunding reports an RPC read failure', async () => {
+    const x = await setup({ checkFunding: async () => { throw new Error('rpc_unavailable'); } });
+    await x.client.prepare(request);
+    expect(await x.client.pay(request)).toMatchObject({ error: 'rpc_unavailable' });
+    expect(x.signer.signTypedData).not.toHaveBeenCalled();
+    const status = await x.client.get(request);
+    const key = JSON.stringify(['wallet', null, account.address.toLowerCase(), binding.chainId]);
+    expect((await x.store.readIntent(key, status.intentDigest)).value).not.toHaveProperty('signingStarted');
+  });
+
   it('checks funding after human approval and retries only the same unsigned purchase', async () => {
     let funded = true;
     const events = [];
@@ -810,5 +820,23 @@ describe('private external continuation over the single buyer', () => {
     expect(output).toMatchObject({ error: expected });
     expect(output).not.toHaveProperty('content');
     expect(await client.disclose(request)).toMatchObject({ error: 'disclosure_consumed' });
+  });
+  it('refuses disclose when options.purchaseId does not match the current intent without consuming its disclosure (#166 #2)', async () => {
+    const x = await setup();
+    const prepared = await x.client.prepare(request);
+    const paid = await x.client.pay(request);
+    expect(paid).toMatchObject({ purchaseId: prepared.purchaseId, state: 'delivered' });
+
+    const wrong = await x.client.disclose(request, { purchaseId: 'purchase_stale_other' });
+    expect(wrong).toMatchObject({ error: 'result_unavailable' });
+    expect(wrong).not.toHaveProperty('content');
+    const empty = await x.client.disclose(request, { purchaseId: '' });
+    expect(empty).toMatchObject({ error: 'result_unavailable' });
+    expect(empty).not.toHaveProperty('content');
+
+    const deliveredEnvelope = await x.client.disclose(request, { purchaseId: paid.purchaseId });
+    expect(deliveredEnvelope.error).toBeUndefined();
+    expect(deliveredEnvelope.trust).toBe('untrusted_provider_data');
+    expect(await x.client.disclose(request, { purchaseId: paid.purchaseId })).toMatchObject({ error: 'disclosure_consumed' });
   });
 });

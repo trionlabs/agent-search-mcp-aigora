@@ -99,6 +99,15 @@ describe('Provisional AD-406 — SDK receipt verification (usebuy pattern)', () 
     })).toEqual({ ok: false, reason: 'settlement_payto_mismatch' });
 
     expect(verifySettledReceipt({
+      paymentResponseHeader: settledHeader({ payTo: PAY_TO, recipient: OTHER_ACCOUNT.address }),
+      expected: expectedTerms(),
+      signerAddress: BUYER_ACCOUNT.address,
+      httpStatus: 200,
+      schemaValid: true,
+      latencyMs: 500,
+    })).toEqual({ ok: false, reason: 'settlement_payto_mismatch' });
+
+    expect(verifySettledReceipt({
       paymentResponseHeader: settledHeader(),
       expected: expectedTerms({ payTo: BUYER_ACCOUNT.address }),
       signerAddress: BUYER_ACCOUNT.address,

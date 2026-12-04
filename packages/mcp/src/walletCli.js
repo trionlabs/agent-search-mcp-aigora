@@ -1,19 +1,27 @@
 // Lazy-loaded wallet CLI entry for `@aigora/mcp wallet ...` (`dist/wallet-cli.js`).
 // Wraps `packages/pay/src/cli.js` (human-presence gates, <= 5 USDC burner creation, zero-dep cross-OS keystores).
+import { MAINNET, ROW } from '../../pay/src/chain.js';
 import { caps, freeze, log, status, unfreeze, wallet } from '../../pay/src/cli.js';
 import { payDir, resolvePayHome } from '../../pay/src/ledger.js';
+import pkg from '../package.json' with { type: 'json' };
+
+export const PACKAGE_VERSION = pkg.version;
+export const PINNED_PACKAGE = `@aigora/mcp@${PACKAGE_VERSION}`;
 
 export const WALLET_HELP = `@aigora/mcp wallet — local petty-cash x402 burner wallet (<= 5 USDC)
 
+Supported paying MCP clients: claude-code, codex, openclaw
+Read/intent-only MCP clients (no local payment tools): cursor, claude-desktop, claude-ai
+
 Usage:
-  npx @aigora/mcp wallet init [--client claude-code|codex] [--network celo-mainnet|celo-sepolia-rc] [--keystore auto|file]
-                              (default network: celo-mainnet; pass --network celo-sepolia-rc for Celo Sepolia RC)
-  npx @aigora/mcp wallet status
-  npx @aigora/mcp wallet log
-  npx @aigora/mcp wallet freeze
-  npx @aigora/mcp wallet unfreeze
-  npx @aigora/mcp wallet caps [--per-call U] [--daily U] [--total U] [--days N] [--burst-count N] [--burst-window S] [--renew]
-  npx @aigora/mcp wallet help
+  npx ${PINNED_PACKAGE} wallet init [--client claude-code|codex|openclaw] [--network celo-mainnet|celo-sepolia-rc] [--keystore auto|file]
+                                    (default client: claude-code; default network: celo-mainnet; pass --network celo-sepolia-rc for Celo Sepolia RC)
+  npx ${PINNED_PACKAGE} wallet status
+  npx ${PINNED_PACKAGE} wallet log
+  npx ${PINNED_PACKAGE} wallet freeze
+  npx ${PINNED_PACKAGE} wallet unfreeze
+  npx ${PINNED_PACKAGE} wallet caps [--per-call U] [--daily U] [--total U] [--days N] [--burst-count N] [--burst-window S] [--renew]
+  npx ${PINNED_PACKAGE} wallet help
 `;
 
 function createArgvWithDefaults(rest) {
@@ -90,15 +98,26 @@ export async function runWalletCli(argv = [], opts = {}) {
         skipHostWiring: true,
       });
       if (code === 0) {
-        const network = selectedNetwork(createArgv, subcommand === 'init' ? 'celo-mainnet' : 'celo-sepolia-rc');
+        const network = selectedNetwork(createArgv);
         const chainLabel = network === 'celo-mainnet' ? 'Celo Mainnet (42220)' : 'Celo Sepolia RC (11142220)';
+        const client = selectedClient(createArgv);
         outStream.write(`Wallet network: ${network} (${chainLabel}).\n`);
-        if (selectedClient(createArgv) === 'codex') {
-          outStream.write('Next step: run `codex mcp add aigora -- npx @aigora/mcp@latest run` (or restart Codex) and add to ~/.codex/config.toml:\n');
-          outStream.write('[mcp_servers.aigora]\n');
-          outStream.write('tool_timeout_sec = 330\n');
+        if (network === 'celo-sepolia-rc') {
+          outStream.write(`Funding: send Celo Sepolia USDC (${ROW.usdc}) on Celo Sepolia (chain ${ROW.chainId}) to the address above (<= 5 USDC cap; 0 CELO gas needed for x402 payments).\n`);
         } else {
-          outStream.write('Next step: run `npx @aigora/mcp init --client=claude-code` (if not already configured) or restart your MCP client.\n');
+          outStream.write(`Funding: send native Celo USDC (${MAINNET.usdc}) on Celo Mainnet (chain ${MAINNET.chainId}) to the address above (<= 5 USDC recommended; 0 CELO gas needed for x402 payments).\n`);
+        }
+        outStream.write('Local payment tools are enabled for: claude-code, codex, openclaw (cursor, claude-desktop, and claude-ai stay read/intent-only).\n');
+        outStream.write('Petty-cash reminder: <= 5 USDC recommended. There is no wallet export or sweep command — fund only what you are willing to spend.\n');
+        if (client === 'codex') {
+          outStream.write(`Next step: run \`codex mcp add aigora -- npx ${PINNED_PACKAGE} run\` (if you previously configured an unpinned @aigora/mcp@latest entry, update it to \`${PINNED_PACKAGE}\` before restarting Codex).\n`);
+          outStream.write('Then open ~/.codex/config.toml, find the existing [mcp_servers.aigora] section created by that command (do not add a duplicate table header), and add under it:\n');
+          outStream.write('  tool_timeout_sec = 330\n');
+        } else if (client === 'openclaw') {
+          outStream.write(`Next step: add this server entry under mcp.servers in ~/.openclaw/openclaw.json (or update any unpinned @aigora/mcp@latest entry to \`${PINNED_PACKAGE}\`), then restart OpenClaw:\n`);
+          outStream.write(`${JSON.stringify({ aigora: { command: 'npx', args: [PINNED_PACKAGE, 'run'] } }, null, 2)}\n`);
+        } else {
+          outStream.write(`Next step: run \`claude mcp add --scope user aigora -- npx ${PINNED_PACKAGE} run\` (if you previously configured an unpinned @aigora/mcp@latest entry in ~/.claude.json, update it to \`${PINNED_PACKAGE}\` before restarting Claude Code).\n`);
         }
       }
       return code;

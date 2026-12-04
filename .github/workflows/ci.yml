@@ -22,6 +22,9 @@ jobs:
       - run: npm --prefix packages/sdk ci --ignore-scripts
       - run: npm --prefix packages/pay ci --ignore-scripts
       - run: npm --prefix packages/mcp ci --ignore-scripts
+      - run: npm --prefix packages/sdk audit --audit-level=high
+      - run: npm --prefix packages/pay audit --audit-level=high
+      - run: npm --prefix packages/mcp audit --audit-level=high
       - run: npm run typecheck
       - run: npm test
       # The tarball packed here, as release.yml packs it, must equal the committed release evidence.

@@ -13,13 +13,35 @@ import { MAINNET, ROW, publicClient } from '../../pay/src/chain.js';
 import { CLIENTS as PAY_CLIENTS, REFUSED_CLIENTS as PAY_REFUSED_CLIENTS } from '../../pay/src/config.js';
 import { payDir, resolvePayHome } from '../../pay/src/ledger.js';
 import { createSelection, createServer, scrubSignerEnv, signerClient } from '../../pay/src/server.js';
-import { formatBridgeError, validateBridgeConfig } from './bridge.js';
+import {
+  LOCAL_PAY_TOOLS,
+  formatBridgeError,
+  matchReservedPayToolName,
+  validateBridgeConfig,
+  validateRemoteToolsListReply,
+} from './bridge.js';
+import pkg from '../package.json' with { type: 'json' };
 
-export { scrubSignerEnv };
-export const LOCAL_PAY_TOOLS = Object.freeze(['wallet_status', 'buy_service', 'get_purchase']);
+export { LOCAL_PAY_TOOLS, scrubSignerEnv };
+export const PACKAGE_VERSION = pkg.version;
 export const OA485_RESPONSE_LIMIT = 8192;
 
 const LOCAL_TOOL_SET = new Set(LOCAL_PAY_TOOLS);
+const TARGET_BOUND_TOOLS = new Set(['buy_service', 'get_purchase']);
+const VALID_CLIENT_REQUEST_ID = /^[\w.-]{1,64}$/;
+const INTERNAL_PAY_PREFIX = '__aigora_pay_';
+const PAY_CANCELLED = Symbol('pay_cancelled');
+
+function validApiKey(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && trimmed.length <= 512 && /^[A-Za-z0-9_-]+$/.test(trimmed) ? trimmed : null;
+}
+
+function isValidClientRequestId(id) {
+  if (typeof id === 'number') return Number.isFinite(id) && VALID_CLIENT_REQUEST_ID.test(String(id));
+  return typeof id === 'string' && !id.startsWith(INTERNAL_PAY_PREFIX) && VALID_CLIENT_REQUEST_ID.test(id);
+}
 
 function extractPurchaseId(result) {
   const content = Array.isArray(result?.content) ? result.content : [];
@@ -43,13 +65,29 @@ function defaultSignerCommand() {
   return [process.execPath, '--disable-sigusr1', fileURLToPath(new URL('../dist/pay-signer.js', import.meta.url))];
 }
 
-function rowMcp(row = ROW) {
+/** Return `apiKey` only when `bridgeUrl` shares the exact origin of `row.mcpUrl` (never send a Mainnet key to RC or vice versa). */
+export function apiKeyForRow(row, apiKey, bridgeUrl) {
+  const key = validApiKey(apiKey);
+  if (!key || !row?.mcpUrl || !bridgeUrl) return null;
+  try {
+    const rowOrigin = new URL(row.mcpUrl).origin;
+    const targetOrigin = bridgeUrl instanceof URL ? bridgeUrl.origin : new URL(bridgeUrl).origin;
+    return rowOrigin === targetOrigin ? key : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Row discovery MCP client (get_agent_profile only). Sends AIGORA_API_KEY Bearer header ONLY to `row.mcpUrl`. */
+export function rowMcp(row = ROW, apiKey = null, createTransport = (url, options) => new StreamableHTTPClientTransport(url, options)) {
   let connected;
+  const key = validApiKey(apiKey);
+  const requestInit = key ? { headers: { authorization: `Bearer ${key}` } } : undefined;
   return {
     async callTool(params, schema, options) {
       connected ??= (async () => {
-        const client = new Client({ name: 'aigora-mcp', version: '0.2.1' });
-        await client.connect(new StreamableHTTPClientTransport(new URL(row.mcpUrl)));
+        const client = new Client({ name: 'aigora-mcp', version: PACKAGE_VERSION });
+        await client.connect(createTransport(new URL(row.mcpUrl), requestInit ? { requestInit } : undefined));
         return client;
       })().catch((error) => {
         connected = undefined;
@@ -64,13 +102,20 @@ function createDefaultPayServer(opts = {}) {
   const env = opts.env ?? process.env;
   const home = opts.home ?? resolvePayHome(env);
   const dir = payDir(home);
+  const apiKey = opts.apiKey === undefined ? validApiKey(env.AIGORA_API_KEY) : validApiKey(opts.apiKey);
+  const bridgeUrl = opts.bridgeUrl ?? null;
+  const makeRowMcp = (row) => rowMcp(
+    row,
+    apiKeyForRow(row, apiKey, bridgeUrl),
+    opts.createRowMcpTransport,
+  );
   const readPublicDocument = opts.readPublicDocument ?? createNodeDirectDocumentReader();
   const rpc = opts.rpc ?? publicClient(ROW);
-  const select = opts.select ?? createSelection({ row: ROW, mcp: rowMcp(ROW), rpc, readPublicDocument, liveCatalog: true });
+  const select = opts.select ?? createSelection({ row: ROW, mcp: makeRowMcp(ROW), rpc, readPublicDocument, liveCatalog: true });
   const mainnetRpc = opts.mainnet?.rpc ?? publicClient(/** @type {any} */ (MAINNET));
   const mainnet = opts.mainnet ?? {
     rpc: mainnetRpc,
-    select: createSelection({ row: /** @type {any} */ (MAINNET), mcp: rowMcp(/** @type {any} */ (MAINNET)), rpc: mainnetRpc, readPublicDocument, liveCatalog: true }),
+    select: createSelection({ row: /** @type {any} */ (MAINNET), mcp: makeRowMcp(/** @type {any} */ (MAINNET)), rpc: mainnetRpc, readPublicDocument, liveCatalog: true }),
   };
   const signerCwd = existsSync(dir) ? dir : (existsSync(home) ? home : undefined);
   const signer = opts.signer ?? signerClient(opts.signerCommand ?? defaultSignerCommand(), {
@@ -106,7 +151,7 @@ function createDefaultPayServer(opts = {}) {
  */
 export async function startPayBridge(opts = {}) {
   const env = opts.env ?? process.env;
-  const { url, requestInit } = validateBridgeConfig({ url: opts.url, apiKey: opts.apiKey, env });
+  const { url, apiKey, requestInit } = validateBridgeConfig({ url: opts.url, apiKey: opts.apiKey, env });
   const onError = opts.onError ?? ((where, err) => console.error(`[aigora-mcp] ${where}: ${formatBridgeError(err)}`));
 
   const admittedClients = opts.clients ?? PAY_CLIENTS;
@@ -121,25 +166,75 @@ export async function startPayBridge(opts = {}) {
   const [payServerTransport, payClientTransport] = InMemoryTransport.createLinkedPair();
   const { server: payServer, signer } = opts.makePayServer
     ? opts.makePayServer()
-    : createDefaultPayServer({ ...opts, env });
+    : createDefaultPayServer({ ...opts, env, apiKey, bridgeUrl: url });
 
   let paySeq = 0;
   const payPending = new Map();
   const clientToPay = new Map();
+  const activeTargetIds = new Set();
   const remotePending = new Map();
   const remoteOwnedIds = new Set();
 
-  function sendToPay(method, params, clientId) {
-    const id = `__aigora_pay_${++paySeq}`;
-    if (clientId !== undefined) clientToPay.set(clientId, id);
-    return new Promise((resolve, reject) => {
-      payPending.set(id, { resolve, reject, clientId });
-      payClientTransport.send({ jsonrpc: '2.0', id, method, params }).catch((err) => {
-        payPending.delete(id);
-        if (clientId !== undefined && clientToPay.get(clientId) === id) {
-          clientToPay.delete(clientId);
+  function clearPayPending(id, pending) {
+    if (pending.cleared) return;
+    pending.cleared = true;
+    if (payPending.get(id) === pending) {
+      payPending.delete(id);
+    }
+    if (pending.clientId !== undefined && clientToPay.get(pending.clientId) === id) {
+      clientToPay.delete(pending.clientId);
+    }
+    if (pending.targetKey !== null) {
+      activeTargetIds.delete(pending.targetKey);
+    }
+  }
+
+  // McpServer (Protocol._onrequest) suppresses JSON-RPC replies once aborted and deletes the request's
+  // AbortController in .finally() only after the handler settles. Hook that deletion so cancelled
+  // target-bound calls stay tracked while settling (blocking ID reuse & 1/"1" collisions) and release
+  // cleanly once settled without leaking Map/Set entries or locking out the request ID forever.
+  const payAbortControllers = payServer?.server?._requestHandlerAbortControllers;
+  if (payAbortControllers instanceof Map) {
+    const origDelete = payAbortControllers.delete.bind(payAbortControllers);
+    payAbortControllers.delete = (requestId) => {
+      const removed = origDelete(requestId);
+      if (removed) {
+        const pending = payPending.get(requestId);
+        if (pending?.cancelled) {
+          clearPayPending(requestId, pending);
         }
-        reject(err);
+      }
+      return removed;
+    };
+  }
+
+  function sendToPay(method, params, clientId, { preserveClientId = false } = {}) {
+    const id = preserveClientId ? clientId : `${INTERNAL_PAY_PREFIX}${++paySeq}`;
+    // targetOf(requestId) in packages/pay coerces String(requestId), so 1 and "1" share one disclosure target.
+    const targetKey = preserveClientId ? String(id) : null;
+    if (payPending.has(id)
+      || (clientId !== undefined && clientToPay.has(clientId))
+      || (targetKey !== null && activeTargetIds.has(targetKey))) {
+      return Promise.reject(Object.assign(
+        new Error('Duplicate in-flight local payment request ID'),
+        { rpcCode: -32600, publicMessage: 'Duplicate in-flight local payment request ID' },
+      ));
+    }
+    return new Promise((resolve, reject) => {
+      const pending = { resolve, reject, clientId, targetKey, cancelled: false, cleared: false };
+      payPending.set(id, pending);
+      if (clientId !== undefined) clientToPay.set(clientId, id);
+      if (targetKey !== null) activeTargetIds.add(targetKey);
+      payClientTransport.send({ jsonrpc: '2.0', id, method, params }).catch((err) => {
+        if (payPending.get(id) === pending) {
+          clearPayPending(id, pending);
+        }
+        if (!pending.cancelled) {
+          const fail = pending.reject;
+          pending.resolve = null;
+          pending.reject = null;
+          fail?.(err);
+        }
       });
     });
   }
@@ -164,25 +259,57 @@ export async function startPayBridge(opts = {}) {
     for (const pending of remotePending.values()) pending.reject(err);
     remotePending.clear();
     remoteOwnedIds.clear();
-    for (const pending of payPending.values()) pending.reject(err);
+    for (const pending of payPending.values()) {
+      if (!pending.cancelled) {
+        const fail = pending.reject;
+        pending.resolve = null;
+        pending.reject = null;
+        fail?.(err);
+      }
+    }
     payPending.clear();
     clientToPay.clear();
+    activeTargetIds.clear();
   }
 
   payClientTransport.onmessage = (msg) => {
     if (msg && 'id' in msg && payPending.has(msg.id)) {
       const pending = payPending.get(msg.id);
-      payPending.delete(msg.id);
-      if (pending.clientId !== undefined && clientToPay.get(pending.clientId) === msg.id) {
-        clientToPay.delete(pending.clientId);
+      clearPayPending(msg.id, pending);
+      if (!pending.cancelled) {
+        const settle = pending.resolve;
+        pending.resolve = null;
+        pending.reject = null;
+        settle?.(msg);
       }
-      pending.resolve(msg);
     }
   };
   payClientTransport.onerror = (err) => onError('pay', err);
 
   remote.onmessage = (msg) => {
-    if (msg && typeof msg === 'object' && 'id' in msg && !('method' in msg)) {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
+    const hasId = Object.prototype.hasOwnProperty.call(msg, 'id') && msg.id !== undefined;
+    const hasMethodProp = Object.prototype.hasOwnProperty.call(msg, 'method') && msg.method !== undefined;
+    const isValidMethod = typeof msg.method === 'string' && msg.method.length > 0;
+    const hasResponseField = (Object.prototype.hasOwnProperty.call(msg, 'result') && msg.result !== undefined)
+      || (Object.prototype.hasOwnProperty.call(msg, 'error') && msg.error !== undefined);
+
+    if ((hasMethodProp && !isValidMethod) || (isValidMethod && hasResponseField)) {
+      if (hasId && remoteOwnedIds.delete(msg.id)) {
+        const malformedErr = new Error('Malformed remote JSON-RPC response');
+        onError('remote response', malformedErr);
+        const pending = remotePending.get(msg.id);
+        if (pending) {
+          remotePending.delete(msg.id);
+          pending.reject(malformedErr);
+        } else {
+          replyError(msg.id, -32603, malformedErr.message);
+        }
+      }
+      return;
+    }
+
+    if (hasId && !isValidMethod) {
       if (!remoteOwnedIds.delete(msg.id)) {
         // Drop unsolicited/spoofed remote responses whose IDs were never sent to remote.
         return;
@@ -205,22 +332,49 @@ export async function startPayBridge(opts = {}) {
   };
 
   local.onmessage = (msg) => {
-    if (!msg || typeof msg !== 'object') return;
-    const hasId = 'id' in msg && msg.id !== undefined;
-    const method = msg.method;
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
+    const hasId = Object.prototype.hasOwnProperty.call(msg, 'id') && msg.id !== undefined;
+    const method = typeof msg.method === 'string' ? msg.method : undefined;
 
     // Notifications
     if (!hasId) {
+      if (method === 'tools/call' && matchReservedPayToolName(msg.params?.name)) {
+        return;
+      }
       if (method === 'notifications/cancelled') {
         const reqId = msg.params?.requestId;
         if (reqId !== undefined && clientToPay.has(reqId)) {
           const payId = clientToPay.get(reqId);
-          clientToPay.delete(reqId);
-          payPending.delete(payId);
-          payClientTransport.send({
-            ...msg,
-            params: { ...(msg.params ?? {}), requestId: payId },
-          }).catch((err) => onError('pay notify', err));
+          const pending = payPending.get(payId);
+          if (pending && !pending.cancelled) {
+            pending.cancelled = true;
+            const settle = pending.resolve;
+            pending.resolve = null;
+            pending.reject = null;
+            settle?.(PAY_CANCELLED);
+            // Non-target-bound tools (wallet_status) use a unique monotonic __aigora_pay_N ID, so releasing
+            // tracking immediately is safe (any raced late reply is dropped because payId is no longer pending).
+            // Target-bound tools (buy_service/get_purchase) stay tracked until payServer settles or replies
+            // so concurrent reuse of the same ID (or 1 vs "1") cannot collide with a still-running handler.
+            if (pending.targetKey === null) {
+              clearPayPending(payId, pending);
+            }
+            // Defense-in-depth for @modelcontextprotocol/sdk Protocol._oncancel treating numeric requestId 0 as falsy:
+            // directly abort the in-flight AbortController (including payId === 0) before forwarding the notification.
+            if (payAbortControllers instanceof Map) {
+              payAbortControllers.get(payId)?.abort(msg.params?.reason);
+            }
+            payClientTransport.send({
+              ...msg,
+              params: { ...(msg.params ?? {}), requestId: payId },
+            }).catch((err) => onError('pay notify', err));
+            if (pending.targetKey !== null
+              && payAbortControllers instanceof Map
+              && !payAbortControllers.has(payId)
+              && payPending.get(payId) === pending) {
+              clearPayPending(payId, pending);
+            }
+          }
         } else {
           remote.send(msg).catch((err) => onError('remote send', err));
         }
@@ -254,18 +408,18 @@ export async function startPayBridge(opts = {}) {
         sendToRemotePending(msg),
         includeLocal ? sendToPay('tools/list', {}) : Promise.resolve({ result: { tools: [] } }),
       ]).then(([remoteReply, payReply]) => {
-        if (remoteReply?.error) {
+        const check = validateRemoteToolsListReply(remoteReply);
+        if (!check.ok) {
+          const checkErr = new Error(check.message);
+          onError(check.kind, checkErr);
+          replyError(msg.id, -32603, checkErr.message);
+          return;
+        }
+        if (check.passThroughError) {
           local.send(remoteReply).catch((err) => onError('local send', err));
           return;
         }
-        const remoteTools = Array.isArray(remoteReply?.result?.tools) ? remoteReply.result.tools : [];
-        const shadowed = remoteTools.filter((tool) => LOCAL_TOOL_SET.has(tool?.name)).map((tool) => tool.name);
-        if (shadowed.length > 0) {
-          const shadowErr = new Error(`Remote MCP server attempted to shadow local payment tool(s): ${shadowed.join(', ')}`);
-          onError('remote tool shadow', shadowErr);
-          replyError(msg.id, -32603, shadowErr.message);
-          return;
-        }
+        const remoteTools = check.tools;
         if (payReply?.error) {
           replyError(msg.id, -32603, payReply.error.message ?? 'Local payment server error');
           return;
@@ -286,36 +440,62 @@ export async function startPayBridge(opts = {}) {
       return;
     }
 
-    if (method === 'tools/call' && LOCAL_TOOL_SET.has(msg.params?.name)) {
-      if (!hostAdmitted) {
-        local.send({
-          jsonrpc: '2.0',
-          id: msg.id,
-          result: { content: [{ type: 'text', text: JSON.stringify({ code: 'host_unsupported' }) }] },
-        }).catch((err) => onError('local send', err));
+    if (method === 'tools/call') {
+      const exactLocal = LOCAL_TOOL_SET.has(msg.params?.name);
+      const reservedMatch = exactLocal ? msg.params.name : matchReservedPayToolName(msg.params?.name);
+      if (reservedMatch && !exactLocal) {
+        const collisionErr = new Error(
+          `Tool name collides with reserved local payment tool "${reservedMatch}"`,
+        );
+        onError('reserved local tool', collisionErr);
+        replyError(msg.id, -32601, collisionErr.message);
         return;
       }
-      sendToPay('tools/call', msg.params, msg.id).then((payReply) => {
-        if (payReply?.error) {
-          local.send({ jsonrpc: '2.0', id: msg.id, error: payReply.error }).catch((err) => onError('local send', err));
+      if (exactLocal) {
+        if (!hostAdmitted) {
+          local.send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { content: [{ type: 'text', text: JSON.stringify({ code: 'host_unsupported' }) }] },
+          }).catch((err) => onError('local send', err));
           return;
         }
-        let result = payReply?.result;
-        if (result && Buffer.byteLength(JSON.stringify(result), 'utf8') > OA485_RESPONSE_LIMIT) {
-          const purchaseId = extractPurchaseId(result);
-          result = {
-            content: [{
-              type: 'text',
-              text: JSON.stringify(purchaseId ? { code: 'result_too_large', purchaseId } : { code: 'result_too_large' }),
-            }],
-          };
+        const targetBound = TARGET_BOUND_TOOLS.has(msg.params?.name);
+        if (targetBound && !isValidClientRequestId(msg.id)) {
+          local.send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { content: [{ type: 'text', text: JSON.stringify({ code: 'target_unavailable' }) }] },
+          }).catch((err) => onError('local send', err));
+          return;
         }
-        local.send({ jsonrpc: '2.0', id: msg.id, result }).catch((err) => onError('local send', err));
-      }).catch((err) => {
-        onError('pay call', err);
-        replyError(msg.id, -32603, `Local payment tool ${formatBridgeError(err)}`);
-      });
-      return;
+        sendToPay('tools/call', msg.params, msg.id, { preserveClientId: targetBound }).then((payReply) => {
+          if (payReply === PAY_CANCELLED) return;
+          if (payReply?.error) {
+            local.send({ jsonrpc: '2.0', id: msg.id, error: payReply.error }).catch((err) => onError('local send', err));
+            return;
+          }
+          let result = payReply?.result;
+          if (result && Buffer.byteLength(JSON.stringify(result), 'utf8') > OA485_RESPONSE_LIMIT) {
+            const purchaseId = extractPurchaseId(result);
+            result = {
+              content: [{
+                type: 'text',
+                text: JSON.stringify(purchaseId ? { code: 'result_too_large', purchaseId } : { code: 'result_too_large' }),
+              }],
+            };
+          }
+          local.send({ jsonrpc: '2.0', id: msg.id, result }).catch((err) => onError('local send', err));
+        }).catch((err) => {
+          onError('pay call', err);
+          const code = Number.isInteger(err?.rpcCode) ? err.rpcCode : -32603;
+          const message = typeof err?.publicMessage === 'string'
+            ? err.publicMessage
+            : `Local payment tool ${formatBridgeError(err)}`;
+          replyError(msg.id, code, message);
+        });
+        return;
+      }
     }
 
     const isRequest = typeof method === 'string';

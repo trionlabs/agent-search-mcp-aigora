@@ -7,7 +7,7 @@
   "engines": {
     "node": "24.x"
   },
-  "description": "Opt-in local payment wallet for Claude Code, Codex and OpenClaw (OA-453). Celo Sepolia trial only.",
+  "description": "Opt-in local petty-cash x402 payment wallet (<= 5 USDC) for Claude Code, Codex, and OpenClaw on Celo Mainnet and Celo Sepolia.",
   "bin": {
     "aigora-pay": "bin/aigora-pay.js"
   },
@@ -17,10 +17,10 @@
   "dependencies": {
     "@aigora/sdk": "file:../sdk",
     "@modelcontextprotocol/sdk": "1.32.2",
-    "viem": "2.55.1",
+    "viem": "2.58.10",
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "vitest": "4.1.11"
+    "vitest": "4.1.12"
   }
 }

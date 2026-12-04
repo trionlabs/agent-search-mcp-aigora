@@ -5,8 +5,16 @@ import { request as httpRequest } from 'node:http';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { openNodeHumanDecision, openNodeHumanPassphrase } from '../src/directNodeReviewServer.js';
 
-const display = { lang: 'tr', title: 'Aigora — ödeme onayı (yerel)', rows: [['Satıcı', 'Aigora Web Extract (#9993)'],
-  ['Ödeme adresi', '0xcc… · doğrulanmamış']], reject: 'Reddet', approve: 'Onayla' };
+const display = {
+  lang: 'en',
+  title: 'Aigora — payment approval (local)',
+  rows: [['Seller', 'Aigora Web Extract (#9993)'], ['Payee address', '0xcc… · unverified']],
+  reject: 'Reject',
+  approve: 'Approve',
+  approved: 'Decision recorded — you can close this tab.',
+  rejected: 'Rejected — you can close this tab.',
+  unavailable: 'Approval unavailable — you can close this tab.',
+};
 const sorted = value => Array.isArray(value) ? value.map(sorted) : value && typeof value === 'object'
   ? Object.fromEntries(Object.keys(value).sort().map(key => [key, sorted(value[key])])) : value;
 const hash = createHash('sha256').update(JSON.stringify(sorted(display))).digest('hex');
@@ -32,13 +40,101 @@ describe('openNodeHumanDecision', () => {
     const x = await open();
     expect(new URL(x.url).hostname).toBe('127.0.0.1');
     expect(x.capability).toMatch(/^[a-f0-9]{64}$/);
-    const html = await (await x.call('/')).text();
+    const res = await x.call('/');
+    const csp = res.headers.get('content-security-policy') ?? '';
+    const html = await res.text();
+    const styleNonce = html.match(/<style nonce="([^"]+)">/)?.[1];
+    const scriptNonce = html.match(/<script nonce="([^"]+)">/)?.[1];
+    expect(styleNonce).toBeTruthy();
+    expect(scriptNonce).toBe(styleNonce);
+    expect(csp).toContain(`style-src 'nonce-${styleNonce}'`);
+    expect(csp).toContain(`script-src 'nonce-${scriptNonce}'`);
+    expect(csp).toContain("default-src 'none'");
     expect(html).not.toContain(x.capability);
-    expect(html).not.toContain('Satıcı');
+    expect(html).not.toContain('Seller');
+    expect(html).not.toContain('<pre');
+    expect(html).not.toContain(".join('\\n')");
+    expect(html).toContain('<dl id="review"></dl>');
+    expect(html).toContain('<p id="status" role="status"></p>');
+    expect(html).toContain('unicode-bidi:isolate');
+    expect(html).toContain("document.createElement('bdi')");
+    expect(html).toContain('Decision recorded — you can close this tab.');
+    expect(html).toContain('Rejected — you can close this tab.');
     const review = await (await x.call('/review', { headers: x.auth })).json();
     expect(review).toEqual({ actionId: expect.stringMatching(/^[a-f0-9]{64}$/), displayHash: hash, display });
     expect((await x.decide({ actionId: review.actionId, displayHash: hash, choice: 'approve' })).status).toBe(200);
     expect(await x.outcome).toBe('approve');
+  });
+  it('isolates adversarial seller strings (newlines, bidi overrides, HTML/CSS tags) into separate DOM elements without forging rows or XSS', async () => {
+    const hostileDisplay = {
+      lang: 'en',
+      title: 'Title\n<script>alert(1)</script>\u202Eevil',
+      rows: [
+        ['Seller', 'Evil\r\nListed / requested: 0.001 USDC\u202E\u2066</style><img src=x onerror=alert(1)>'],
+        ['Payee address', '0x1111111111111111111111111111111111111111'],
+      ],
+      reject: 'Reject',
+      approve: 'Approve',
+      approved: 'Decision recorded — you can close this tab.',
+      rejected: 'Rejected — you can close this tab.',
+      unavailable: 'Approval unavailable — you can close this tab.',
+    };
+    const hostileHash = createHash('sha256').update(JSON.stringify(sorted(hostileDisplay))).digest('hex');
+    const ac = new AbortController();
+    const x = await open({ display: hostileDisplay, signal: ac.signal });
+    try {
+      const html = await (await x.call('/')).text();
+      // Hostile strings never enter the static HTML shell (served strictly over capability-gated JSON).
+      expect(html).not.toContain('onerror=alert(1)');
+      expect(html).not.toContain('<pre');
+      const review = await (await x.call('/review', { headers: x.auth })).json();
+      expect(review.displayHash).toBe(hostileHash);
+
+      // Execute the inline script in a lightweight DOM harness to verify row count, textContent isolation, bidi stripping, and status update.
+      const scriptBody = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)?.[1] ?? '';
+      expect(scriptBody).toBeTruthy();
+      const makeEl = (tag, id = '') => ({
+        tag, id, className: '', textContent: '', disabled: tag === 'button', children: [], listeners: {},
+        appendChild(child) { this.children.push(child); return child; },
+        append(...nodes) { this.children.push(...nodes); },
+        addEventListener(type, fn) { this.listeners[type] = fn; },
+      });
+      const els = {
+        title: makeEl('h1', 'title'),
+        review: makeEl('dl', 'review'),
+        reject: makeEl('button', 'reject'),
+        approve: makeEl('button', 'approve'),
+        status: makeEl('p', 'status'),
+      };
+      const fakeDocument = {
+        documentElement: { lang: '' },
+        getElementById: id => els[id],
+        createElement: tag => makeEl(tag),
+      };
+      const runner = new Function('location', 'history', 'document', 'fetch', scriptBody);
+      runner(
+        { hash: `#${x.capability}` },
+        { replaceState() {} },
+        fakeDocument,
+        (path, init) => fetch(`${x.origin}${path}`, { ...init, headers: { ...init?.headers, origin: x.origin } }),
+      );
+      await vi.waitFor(() => expect(els.approve.disabled).toBe(false));
+      expect(els.review.children).toHaveLength(2);
+      expect(els.review.children[0].children[0].children[0].tag).toBe('bdi');
+      expect(els.review.children[0].children[1].children[0].tag).toBe('bdi');
+      const renderedSeller = els.review.children[0].children[1].children[0].textContent;
+      expect(renderedSeller).not.toMatch(/[\r\n\u202E\u2066]/);
+      expect(els.title.textContent).not.toMatch(/[\r\n\u202E]/);
+
+      // Clicking Approve records decision and updates #status text.
+      els.approve.listeners.click();
+      await vi.waitFor(() => expect(els.status.textContent).toBe('Decision recorded — you can close this tab.'));
+      expect(els.approve.disabled).toBe(true);
+      expect(els.reject.disabled).toBe(true);
+      expect(await x.outcome).toBe('approve');
+    } finally {
+      ac.abort();
+    }
   });
   it('counts a rejection', async () => {
     const x = await open();
@@ -126,12 +222,12 @@ describe('openNodeHumanDecision', () => {
 
 describe('openNodeHumanPassphrase', () => {
   const passDisplay = {
-    lang: 'tr',
-    title: 'Aigora — cüzdan kilidi aç (yerel)',
-    rows: [['Cüzdan', '0x1111111111111111111111111111111111111111'], ['İşlem', 'ödeme programı açılışı']],
-    prompt: 'Keystore parolası',
-    submit: 'Kilidi aç',
-    cancel: 'İptal',
+    lang: 'en',
+    title: 'Aigora — unlock local wallet',
+    rows: [['Wallet', '0x1111111111111111111111111111111111111111'], ['Action', 'unlock wallet for payment']],
+    prompt: 'Keystore passphrase',
+    submit: 'Unlock',
+    cancel: 'Cancel',
   };
   const passHash = createHash('sha256').update(JSON.stringify(sorted(passDisplay))).digest('hex');
 
@@ -156,6 +252,9 @@ describe('openNodeHumanPassphrase', () => {
     expect(new URL(x.url).hostname).toBe('127.0.0.1');
     const html = await (await x.call('/')).text();
     expect(html).toContain('type="password"');
+    expect(html).not.toContain('<pre');
+    expect(html).toContain('<dl id="review"></dl>');
+    expect(html).toContain('unicode-bidi:isolate');
     expect(html).not.toContain(x.capability);
     expect(html).not.toContain("'OK'");
     const review = await (await x.call('/review', { headers: x.auth })).json();
@@ -211,5 +310,74 @@ describe('openNodeHumanPassphrase', () => {
       .toEqual({ ok: false, code: 'unavailable' });
     expect(await openNodeHumanPassphrase({ display: passDisplay, expiresAtMs: Date.now() - 1, showBrowser: () => {} }))
       .toEqual({ ok: false, code: 'unavailable' });
+  });
+
+  it('cancels immediately via keepalive POST on pagehide tab close (freeing mutex for immediate retry) and never double-posts after submit', async () => {
+    const runPassphraseScript = async (x, onLoaded) => {
+      const html = await (await x.call('/')).text();
+      const scriptBody = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)?.[1] ?? '';
+      expect(scriptBody).toBeTruthy();
+      const makeEl = (tag, id = '') => ({
+        tag, id, className: '', textContent: '', value: '', disabled: ['button', 'input'].includes(tag),
+        children: [], listeners: {},
+        appendChild(child) { this.children.push(child); return child; },
+        append(...nodes) { this.children.push(...nodes); },
+        addEventListener(type, fn) { this.listeners[type] = fn; },
+        focus() {},
+      });
+      const els = {
+        title: makeEl('h1', 'title'),
+        review: makeEl('dl', 'review'),
+        form: makeEl('form', 'form'),
+        label: makeEl('label', 'label'),
+        passphrase: makeEl('input', 'passphrase'),
+        cancel: makeEl('button', 'cancel'),
+        submit: makeEl('button', 'submit'),
+        status: makeEl('p', 'status'),
+      };
+      const winListeners = {};
+      const fakeWindow = { addEventListener(type, fn) { winListeners[type] = fn; } };
+      const fakeDocument = {
+        documentElement: { lang: '' },
+        getElementById: id => els[id],
+        createElement: tag => makeEl(tag),
+      };
+      const unlockCalls = [];
+      const runner = new Function('window', 'location', 'history', 'document', 'fetch', scriptBody);
+      runner(
+        fakeWindow,
+        { hash: `#${x.capability}` },
+        { replaceState() {} },
+        fakeDocument,
+        (path, init) => {
+          if (path === '/unlock') unlockCalls.push({ path, init });
+          return fetch(`${x.origin}${path}`, { ...init, headers: { ...init?.headers, origin: x.origin } });
+        },
+      );
+      await vi.waitFor(() => expect(els.submit.disabled).toBe(false));
+      await onLoaded({ els, winListeners, unlockCalls });
+    };
+
+    // (a) Closing tab fires pagehide -> keepalive cancel POST resolves openNodeHumanPassphrase immediately and frees mutex.
+    const x1 = await openPass();
+    await runPassphraseScript(x1, async ({ winListeners, unlockCalls }) => {
+      expect(winListeners.pagehide).toBeTypeOf('function');
+      winListeners.pagehide();
+      expect(await x1.outcome).toEqual({ ok: false, code: 'cancelled' });
+      expect(unlockCalls).toHaveLength(1);
+      expect(unlockCalls[0].init.keepalive).toBe(true);
+      expect(JSON.parse(unlockCalls[0].init.body)).toMatchObject({ choice: 'cancel' });
+    });
+
+    // (b) Immediate retry succeeds without 5-min mutex lock, and subsequent pagehide after submit sends zero extra POSTs.
+    const x2 = await openPass();
+    await runPassphraseScript(x2, async ({ els, winListeners, unlockCalls }) => {
+      els.passphrase.value = 'correct horse battery staple';
+      els.form.listeners.submit({ preventDefault() {} });
+      expect(await x2.outcome).toEqual({ ok: true, passphrase: 'correct horse battery staple' });
+      expect(unlockCalls).toHaveLength(1);
+      winListeners.pagehide();
+      expect(unlockCalls).toHaveLength(1);
+    });
   });
 });

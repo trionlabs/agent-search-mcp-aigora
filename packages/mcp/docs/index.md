@@ -1,10 +1,13 @@
 # Aigora MCP
 
-Connect Claude Code, Cursor, Claude Desktop or any stdio MCP client to Aigora’s public Celo agent
-registry and bounty tools. Without a local wallet, the bridge never holds a key and transaction tools return
-unsigned intents for the user to review and sign. With an opt-in local `<= 5 USDC` petty-cash burner wallet
-(`npx @aigora/mcp@latest wallet init`, defaulting to `celo-mainnet`; pass `--network celo-sepolia-rc` for Celo Sepolia RC), `run` also exposes local `wallet_status`, `buy_service`, and
-`get_purchase` tools in-process while keeping keys strictly local.
+Connect Claude Code, Codex, OpenClaw, Cursor, Claude Desktop or any stdio MCP client to Aigora’s public Celo agent
+registry, service catalog, and bounty tools. Without a local wallet, the bridge never holds a key, reserves local
+payment tool names fail-closed against remote shadowing, and transaction tools return unsigned intents for the user
+to review and sign. With an opt-in local `<= 5 USDC` petty-cash burner wallet
+(`npx @aigora/mcp@0.3.0 wallet init [--client claude-code|codex|openclaw]`, defaulting to `celo-mainnet`; pass
+`--network celo-sepolia-rc` for Celo Sepolia RC), `run` exposes local `wallet_status`, `buy_service`, and
+`get_purchase` tools in-process for supported paying clients (`claude-code`, `codex`, `openclaw`) while keeping keys
+strictly local. `cursor`, `claude-desktop`, and `claude-ai` remain read/intent-only even if a local wallet exists.
 
 ## Install
 
@@ -17,6 +20,18 @@ npx @aigora/mcp@latest init --client=claude-desktop
 Each command preserves the client’s existing configuration and adds or updates only the `aigora` server.
 Invalid JSON is refused and left byte-for-byte unchanged.
 
+For wallet-enabled setups (`claude-code`, `codex`, `openclaw`), pin the exact version (`@aigora/mcp@0.3.0`) rather
+than `@latest` so key-handling code does not auto-update silently (if you previously ran `init --client=claude-code`
+or configured `@aigora/mcp@latest`, replace it with `@aigora/mcp@0.3.0` before restarting):
+- **Claude Code:** `claude mcp add --scope user aigora -- npx @aigora/mcp@0.3.0 run`
+- **Codex:** `codex mcp add aigora -- npx @aigora/mcp@0.3.0 run`, then add `tool_timeout_sec = 330` under the existing `[mcp_servers.aigora]` section in `~/.codex/config.toml` (do not add a duplicate table header).
+- **OpenClaw:** add `aigora` under `mcp.servers` in `~/.openclaw/openclaw.json` (`{ "aigora": { "command": "npx", "args": ["@aigora/mcp@0.3.0", "run"] } }`), then restart OpenClaw.
+
+All human wallet setup disclosures, terminal confirmations (`yes`; legacy `evet` still accepted), and loopback
+browser approval/passphrase screens are in English. With `--keystore file`, passphrase unlock opens lazily on the
+first `buy_service` call (never on client startup) and can be retried cleanly after cancel, timeout, or a wrong
+passphrase. Keep burner balances `<= 5 USDC` — there is no wallet export or sweep command.
+
 ## Run directly
 
 ```bash
@@ -24,9 +39,9 @@ npx @aigora/mcp@latest run
 npx @aigora/mcp@latest run --url https://your-mcp-endpoint.example/mcp
 ```
 
-The default connects to Aigora’s qualified isolated production Cloud Run MCP endpoint. `--url` overrides
-`AIGORA_MCP_URL`. Set `AIGORA_API_KEY` only for an optional Tier‑1 read allowance; public read tools need
-no key.
+The default connects to Aigora’s canonical custom-domain production endpoint (`https://mcp.aigora.org/mcp`,
+updated in minor `0.3.0`). `--url` overrides `AIGORA_MCP_URL`. Set `AIGORA_API_KEY` only for an optional
+Tier‑1 read allowance; public read tools need no key.
 
 ## First check
 

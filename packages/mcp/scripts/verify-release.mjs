@@ -55,7 +55,7 @@ try {
   const paths = pack.files.map((file) => file.path).sort();
   equal(paths, EXPECTED_FILES, 'tarball allowlist');
   assert(pack.name === '@aigora/mcp', 'package name');
-  assert(pack.version === '0.2.1', 'release version 0.2.1');
+  assert(pack.version === '0.3.0', 'release version 0.3.0');
   assert(pack.unpackedSize < MAX_PACKAGE_BYTES, 'tarball unpacked size < 3 MB');
 
   const tarball = join(temp, pack.filename);
@@ -207,7 +207,7 @@ try {
     params: {
       protocolVersion: '2025-03-26',
       capabilities: {},
-      clientInfo: { name: 'packed-release-verifier', version: '0.2.1' },
+      clientInfo: { name: 'packed-release-verifier', version: pack.version },
     },
   });
   const initialized = await replyFor(bridge, 1);

@@ -93,7 +93,7 @@ async function serveOnce({ deadline, nonce, html, actionPath, lost, showBrowser,
       response.writeHead(status, { 'content-type': `${type}; charset=utf-8`,
         'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff',
         'x-frame-options': 'DENY', 'cross-origin-resource-policy': 'same-origin',
-        'content-security-policy': `default-src 'none'; script-src 'nonce-${nonce}'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
+        'content-security-policy': `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
         connection: 'close' });
       response.end(type === 'text/html' ? value : JSON.stringify(value));
     };
@@ -189,33 +189,69 @@ async function serveOnce({ deadline, nonce, html, actionPath, lost, showBrowser,
   } catch { await close(); throw unavailable(); }
 }
 
+const REVIEW_STYLES = `body{font-family:system-ui,-apple-system,sans-serif;max-width:42rem;margin:2rem auto;padding:0 1rem;line-height:1.45}
+h1{font-size:1.25rem;margin:0 0 1rem;unicode-bidi:isolate}
+dl{margin:0 0 1.25rem;border:1px solid #d4d4d8;border-radius:6px;padding:.5rem .75rem}
+.row{display:grid;grid-template-columns:11rem 1fr;gap:.5rem;padding:.35rem 0;border-bottom:1px solid #ececef}
+.row:last-child{border-bottom:none}
+dt{font-weight:600;unicode-bidi:isolate}
+dd{margin:0;unicode-bidi:isolate;white-space:normal;overflow-wrap:anywhere}
+bdi,p,label{unicode-bidi:isolate}
+#status{margin-top:1rem;font-weight:500}`;
+
 // The decision page renders only the caller's display: every visible string comes from the host.
+// Each row is isolated in its own DOM element with unicode-bidi: isolate and <bdi> so seller text cannot forge rows.
 function decisionPage(nonce) {
-  return `<!doctype html><html><meta charset="utf-8"><title>Aigora</title>
-<pre id="review"></pre><button id="reject" disabled></button> <button id="approve" disabled></button>
+  return `<!doctype html><html lang="en"><meta charset="utf-8"><title>Aigora</title>
+<style nonce="${nonce}">${REVIEW_STYLES}</style>
+<h1 id="title"></h1><dl id="review"></dl><button id="reject" disabled></button> <button id="approve" disabled></button><p id="status" role="status"></p>
 <script nonce="${nonce}">
 (() => {
   const capability = location.hash.slice(1);
   history.replaceState(null, '', '/');
+  const titleEl = document.getElementById('title'), reviewEl = document.getElementById('review'), status = document.getElementById('status');
   const buttons = ['reject', 'approve'].map(id => document.getElementById(id));
   const headers = {'${CAP_HEADER}': capability};
-  if (!/^[a-f0-9]{64}$/.test(capability)) return;
+  const clean = s => String(s ?? '').replace(/[\\p{Cc}\\p{Cf}\\u2028\\u2029]/gu, '');
+  if (!/^[a-f0-9]{64}$/.test(capability)) { status.textContent = 'Approval unavailable — you can close this tab.'; return; }
   fetch('/review', {headers, cache: 'no-store', credentials: 'omit'}).then(async response => {
-    if (!response.ok) return;
+    if (!response.ok) { status.textContent = 'Approval unavailable — you can close this tab.'; return; }
     const review = await response.json(), shown = review.display;
-    if (typeof shown.lang === 'string') document.documentElement.lang = shown.lang;
-    document.getElementById('review').textContent = [shown.title, ...shown.rows.map(([label, value]) => label + ': ' + value)].join('\\n');
+    if (typeof shown.lang === 'string' && /^[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*$/.test(shown.lang)) document.documentElement.lang = shown.lang;
+    titleEl.textContent = clean(shown.title);
+    if (Array.isArray(shown.rows)) {
+      for (const pair of shown.rows) {
+        if (!Array.isArray(pair)) continue;
+        const row = document.createElement('div');
+        row.className = 'row';
+        const dt = document.createElement('dt');
+        const lBdi = document.createElement('bdi');
+        lBdi.textContent = clean(pair[0]);
+        dt.appendChild(lBdi);
+        const dd = document.createElement('dd');
+        const vBdi = document.createElement('bdi');
+        vBdi.textContent = clean(pair[1]);
+        dd.appendChild(vBdi);
+        row.append(dt, dd);
+        reviewEl.appendChild(row);
+      }
+    }
+    const approvedText = typeof shown.approved === 'string' ? clean(shown.approved) : 'Decision recorded — you can close this tab.';
+    const rejectedText = typeof shown.rejected === 'string' ? clean(shown.rejected) : 'Rejected — you can close this tab.';
+    const unavailableText = typeof shown.unavailable === 'string' ? clean(shown.unavailable) : 'Approval unavailable — you can close this tab.';
     buttons.forEach((button, index) => {
       const choice = index === 0 ? 'reject' : 'approve';
-      button.textContent = shown[choice];
+      button.textContent = clean(shown[choice]);
       button.disabled = false;
       button.addEventListener('click', () => {
         buttons.forEach(other => { other.disabled = true; });
         fetch('/decide', {method: 'POST', credentials: 'omit', headers: {...headers, 'content-type': 'application/json'},
-          body: JSON.stringify({actionId: review.actionId, displayHash: review.displayHash, choice})}).catch(() => {});
+          body: JSON.stringify({actionId: review.actionId, displayHash: review.displayHash, choice})}).then(r => {
+            status.textContent = r.ok ? (choice === 'approve' ? approvedText : rejectedText) : unavailableText;
+          }).catch(() => { status.textContent = unavailableText; });
       }, {once: true});
     });
-  }).catch(() => {});
+  }).catch(() => { status.textContent = 'Approval unavailable — you can close this tab.'; });
 })();
 </script></html>`;
 }
@@ -254,39 +290,68 @@ const MAX_PASSPHRASE_CHARS = 256;
 const MAX_PASSPHRASE_BYTES = 512;
 
 function passphrasePage(nonce) {
-  return `<!doctype html><html><meta charset="utf-8"><title>Aigora</title>
-<pre id="review"></pre><form id="form" autocomplete="off"><label id="label" for="passphrase"></label><br>
+  return `<!doctype html><html lang="en"><meta charset="utf-8"><title>Aigora</title>
+<style nonce="${nonce}">${REVIEW_STYLES}</style>
+<h1 id="title"></h1><dl id="review"></dl><form id="form" autocomplete="off"><label id="label" for="passphrase"></label><br>
 <input id="passphrase" type="password" autocomplete="off" spellcheck="false" disabled>
-<button id="cancel" type="button" disabled></button> <button id="submit" type="submit" disabled></button></form><p id="status"></p>
+<button id="cancel" type="button" disabled></button> <button id="submit" type="submit" disabled></button></form><p id="status" role="status"></p>
 <script nonce="${nonce}">
 (() => {
   const capability = location.hash.slice(1);
   history.replaceState(null, '', '/');
+  const titleEl = document.getElementById('title'), reviewEl = document.getElementById('review');
   const form = document.getElementById('form'), input = document.getElementById('passphrase'), label = document.getElementById('label');
   const cancel = document.getElementById('cancel'), submit = document.getElementById('submit'), status = document.getElementById('status');
   const headers = {'${CAP_HEADER}': capability};
-  if (!/^[a-f0-9]{64}$/.test(capability)) return;
+  const clean = s => String(s ?? '').replace(/[\\p{Cc}\\p{Cf}\\u2028\\u2029]/gu, '');
+  if (!/^[a-f0-9]{64}$/.test(capability)) { status.textContent = 'Unlock unavailable — you can close this tab.'; return; }
   fetch('/review', {headers, cache: 'no-store', credentials: 'omit'}).then(async response => {
-    if (!response.ok) return;
+    if (!response.ok) { status.textContent = 'Unlock unavailable — you can close this tab.'; return; }
     const review = await response.json(), shown = review.display;
-    if (typeof shown.lang === 'string') document.documentElement.lang = shown.lang;
-    document.getElementById('review').textContent = [shown.title, ...shown.rows.map(([k, v]) => k + ': ' + v)].join('\\n');
-    label.textContent = shown.prompt;
-    cancel.textContent = shown.cancel;
-    submit.textContent = shown.submit;
+    if (typeof shown.lang === 'string' && /^[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*$/.test(shown.lang)) document.documentElement.lang = shown.lang;
+    titleEl.textContent = clean(shown.title);
+    if (Array.isArray(shown.rows)) {
+      for (const pair of shown.rows) {
+        if (!Array.isArray(pair)) continue;
+        const row = document.createElement('div');
+        row.className = 'row';
+        const dt = document.createElement('dt');
+        const lBdi = document.createElement('bdi');
+        lBdi.textContent = clean(pair[0]);
+        dt.appendChild(lBdi);
+        const dd = document.createElement('dd');
+        const vBdi = document.createElement('bdi');
+        vBdi.textContent = clean(pair[1]);
+        dd.appendChild(vBdi);
+        row.append(dt, dd);
+        reviewEl.appendChild(row);
+      }
+    }
+    label.textContent = clean(shown.prompt);
+    cancel.textContent = clean(shown.cancel);
+    submit.textContent = clean(shown.submit);
     input.disabled = false; cancel.disabled = false; submit.disabled = false;
     input.focus();
+    let sent = false;
     const send = body => {
+      if (sent) return;
+      sent = true;
       input.disabled = true; cancel.disabled = true; submit.disabled = true;
       input.value = '';
-      const submittedText = typeof shown.submitted === 'string' ? shown.submitted : 'Submitted';
-      const cancelledText = typeof shown.cancelled === 'string' ? shown.cancelled : 'Cancelled';
-      const unavailableText = typeof shown.unavailable === 'string' ? shown.unavailable : 'Unavailable';
+      const submittedText = typeof shown.submitted === 'string' ? clean(shown.submitted) : 'Passphrase submitted — you can close this tab.';
+      const cancelledText = typeof shown.cancelled === 'string' ? clean(shown.cancelled) : 'Cancelled — you can close this tab.';
+      const unavailableText = typeof shown.unavailable === 'string' ? clean(shown.unavailable) : 'Unlock unavailable — you can close this tab.';
       fetch('/unlock', {method: 'POST', credentials: 'omit', headers: {...headers, 'content-type': 'application/json'},
         body: JSON.stringify(body)}).then(r => {
           status.textContent = r.ok ? (body.choice === 'unlock' ? submittedText : cancelledText) : unavailableText;
         }).catch(() => { status.textContent = unavailableText; });
     };
+    window.addEventListener('pagehide', () => {
+      if (sent) return;
+      sent = true;
+      fetch('/unlock', {method: 'POST', keepalive: true, credentials: 'omit', headers: {...headers, 'content-type': 'application/json'},
+        body: JSON.stringify({actionId: review.actionId, displayHash: review.displayHash, choice: 'cancel'})}).catch(() => {});
+    }, {once: true});
     cancel.addEventListener('click', () => {
       send({actionId: review.actionId, displayHash: review.displayHash, choice: 'cancel'});
     }, {once: true});
@@ -296,7 +361,7 @@ function passphrasePage(nonce) {
       if (!passphrase) return;
       send({actionId: review.actionId, displayHash: review.displayHash, choice: 'unlock', passphrase});
     });
-  }).catch(() => {});
+  }).catch(() => { status.textContent = 'Unlock unavailable — you can close this tab.'; });
 })();
 </script></html>`;
 }

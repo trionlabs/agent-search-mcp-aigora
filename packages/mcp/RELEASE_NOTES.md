@@ -1,3 +1,82 @@
+# @aigora/mcp 0.3.0 — custom-domain default MCP endpoint (`https://mcp.aigora.org/mcp`)
+
+Minor release building on the unpublished `0.2.2` source-hardening checkpoint (`Provisional AD-408` P4 lifted)
+with zero runtime npm dependencies, zero `npm audit` vulnerabilities, single-copy third-party bundling, and
+`src/clientConfig.js`, `release/0.1.0.json`..`0.2.2.json`, and `apps/web` parity preserved untouched:
+
+- **Default MCP URL switched to `https://mcp.aigora.org/mcp` (`src/bridge.js`, `packages/pay/src/chain.js`):**
+  replaces the raw Cloud Run URL with the canonical custom-domain Streamable HTTP endpoint (`AD-372 §2` /
+  `OA-243` / `OA-385`) in both the bridge default (`DEFAULT_MCP_URL`) and the Celo Mainnet payment row
+  (`MAINNET.mcpUrl`), using a minor version bump per `PRD M6.12` semver policy (Celo Sepolia RC keeps its RC
+  URL);
+- **Version pin alignment & Mainnet `wallet create` default (`walletCli.js`, `packages/pay/src/cli.js`):**
+  updates wallet CLI next-step pins, docs, and skill guidance to `@aigora/mcp@0.3.0`, aligns `wallet create`
+  to default to `celo-mainnet` alongside `wallet init`, and prints the exact network USDC contract & `0 CELO`
+  gas reminder;
+- **Multiplexer request-ID, cancel-settlement & discovery auth hardening (`src/payServer.js`):**
+  enforces strict client JSON-RPC `msg.id` validation (`target_unavailable` fail-closed) on target-bound
+  `buy_service`/`get_purchase`, preserves the real client request ID for AD-8 targets, blocks concurrent
+  duplicate ID and number-vs-string (`1` vs `"1"`) collisions via `activeTargetIds`, tracks cancelled
+  target-bound calls until `payServer` settles (`PAY_CANCELLED` + `clearPayPending`) so stale replies are
+  dropped without Map/Set leaks (including numeric `requestId: 0` cancellation defense-in-depth), and forwards
+  validated `AIGORA_API_KEY` Bearer headers in `rowMcp` strictly when the bridge origin matches `row.mcpUrl`
+  (never sending a Mainnet key to Sepolia RC or vice versa);
+- **Payment server resilience & feedback parity (`packages/pay`):**
+  adds bounded `3s` RPC timeouts (`RPC_TIMEOUT_MS`) with distinct `rpc_unavailable` refusal code, makes
+  optional Layer A receipt attestation non-blocking in the background after settlement (preserving durable
+  cross-row `(chain_id, payment_tx_hash)` single-use `markAttested` and `priv.purchaseId === status.purchaseId`
+  guards), and adds Layer B `feedbackPrompt` parity on delivered `get_purchase` responses within OA-485
+  `8192` bytes;
+- **Carries forward all `0.2.2` security & `Provisional AD-408` UX hardenings:** walletless + wallet-mode
+  reserved payment tool anti-shadowing, English-only human screens (`yes` + legacy `evet`), `openclaw` client
+  support, lazy + retryable `--keystore file` unlock with `pagehide` cancel beacon, Linux absolute paths &
+  local-FS precheck before keygen, isolated HTML decision rows, signer `valid_before` + `inFlightRows` TOCTOU
+  union, single-copy `~2.03 MB` bundle, and 0 `npm audit` vulnerabilities.
+
+`release/0.3.0.json` qualifies this Node 24 tarball: its SHA-256, npm integrity, file allowlist, `< 3 MB`
+unpacked size, `dependencies: {}`, and the default MCP URL (`https://mcp.aigora.org/mcp`) the bundle connects
+to. `npm run verify:release` fails if any of them changes.
+
+---
+
+# @aigora/mcp 0.2.2 — security & UX hardening (`Provisional AD-408`)
+
+Patch release building on `0.2.1` with zero runtime npm dependencies, zero `npm audit` vulnerabilities,
+single-copy third-party bundling, and `DEFAULT_MCP_URL` (`AD-274`), `src/clientConfig.js`,
+`release/0.1.0.json`..`0.2.1.json`, and `apps/web` parity preserved untouched:
+
+- **Walletless & wallet-mode tool-name reservation (`bridge.js`, `payServer.js`):** reserves `wallet_status`,
+  `buy_service`, and `get_purchase` even when no local burner wallet exists — rejecting remote `tools/list`
+  shadowing (including paginated pages, case/whitespace/NFKC/control/bidi tricks, and malformed replies) and
+  refusing to forward `tools/call` for reserved names to remote;
+- **Single-copy bundle & license hygiene (`scripts/build.mjs`, `package.json`):** enforces single-copy
+  resolution from `packages/mcp/node_modules` across all chunks, verifies identical bundled package versions
+  across `sdk`/`pay`/`mcp` lockfiles, emits exact resolved package versions in `dist/THIRD_PARTY_LICENSES.txt`,
+  sets `repository.directory: "packages/mcp"`, uses dynamic package version in `payServer.js` and `walletCli.js`,
+  and resolves all `npm audit` findings (`0` vulnerabilities);
+- **Provisional AD-408 UX upgrades (P1–P4):**
+  - **P1 (English-only human screens):** local burner disclosures, terminal prompts (`yes`, also accepting
+    legacy `evet`), and loopback browser approval/passphrase screens render in English;
+  - **P2 (Client matrix alignment):** adds `openclaw` to `wallet init --client` (`claude-code`, `codex`,
+    `openclaw`) and clearly documents `cursor` and `claude-desktop` as read/intent-only;
+  - **P3 (Lazy + retryable `--keystore file` unlock):** stops popping open a browser passphrase tab on MCP
+    client startup (`initialize`); lazily opens on first `buy_service` after pre-unlock policy checks and
+    clears failed/cancelled unlock promises so subsequent calls retry cleanly without client restart;
+  - **P4 (Patch semver discipline):** preserves the `AD-274` default MCP URL;
+- **Wallet CLI ergonomics (`walletCli.js`):** pins exact `@aigora/mcp@0.2.2` in wallet next-step commands,
+  fixes the Codex TOML duplicate `[mcp_servers.aigora]` table header instruction (`tool_timeout_sec = 330`
+  under the existing table), and prints an honest `<= 5 USDC` petty-cash / no-export reminder;
+- **Underlying `@aigora/pay` & `@aigora/sdk` security fixes bundled in `dist/`:** absolute Linux binary paths
+  for `secret-tool` and `xdg-open`, seller string control/bidi sanitization + isolated HTML decision rows +
+  post-click confirmation feedback, signer `valid_before` binding + durable `payment_tx_hash`/`attested_at`
+  single-use attestation + concurrent `inFlightAtomic` race fix, and Linux local-FS precheck before keygen.
+
+`release/0.2.2.json` qualifies this Node 24 tarball: its SHA-256, npm integrity, file allowlist, `< 3 MB`
+unpacked size, `dependencies: {}`, and the default MCP URL the bundle connects to. `npm run verify:release`
+fails if any of them changes.
+
+---
+
 # @aigora/mcp 0.2.1 — security, UX & OSS hygiene hardening
 
 Builds on `0.2.0` (`Provisional AD-403`..`AD-406`, `#1308`) with zero runtime npm dependencies and preserves

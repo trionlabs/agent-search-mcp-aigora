@@ -38,13 +38,13 @@ describe('the Mainnet row (chain 42220, general <= 5 USDC burner)', () => {
       expect(MAINNET_ROW).toEqual({
         name: 'celo-mainnet', label: 'Celo Mainnet', chainId: deployment.chainId,
         identityRegistry: deployment.addresses.identityRegistry, usdc: deployment.addresses.usdc, rpcUrl: celo.rpcUrls.default.http[0],
-        mcpUrl: 'https://aigora-prd-mcp-vfl5n4ujkq-ey.a.run.app/mcp', selfRegistry: deployment.addresses.selfAgentRegistry,
+        mcpUrl: 'https://mcp.aigora.org/mcp', selfRegistry: deployment.addresses.selfAgentRegistry,
         facilitatorUrl: 'https://api.x402.celo.org',
       });
     } else {
       expect(MAINNET_ROW).toMatchObject({
         name: 'celo-mainnet', label: 'Celo Mainnet', chainId: 42220,
-        rpcUrl: celo.rpcUrls.default.http[0], mcpUrl: 'https://aigora-prd-mcp-vfl5n4ujkq-ey.a.run.app/mcp',
+        rpcUrl: celo.rpcUrls.default.http[0], mcpUrl: 'https://mcp.aigora.org/mcp',
         facilitatorUrl: 'https://api.x402.celo.org',
       });
     }
