@@ -25,9 +25,10 @@ Linux setup verifies durable local filesystem support before generating a key.
 **Process, protocol & trust boundaries:**
 - During setup (`wallet init`), the interactive CLI generates the key, writes it to the keystore, and verifies key derivation.
 - At runtime (`run`), private key bytes live only inside the isolated `pay-signer` child process (scrubbed env allowlist,
-  AD-15 runtime isolation refusing debugger/preload/config-file flags; the signer binds `valid_before` and checks the
-  union of `inFlightRows` against spend caps to prevent TOCTOU races; the signer makes no network calls, though no
-  OS-level network sandbox is applied). When using `--keystore file`, the parent server defers unlocking until the first
+  AD-15 runtime isolation refusing debugger/preload/config-file flags; the signer binds `valid_before` and commits local
+  spend-cap reservations in SQLite, while the parent `server.js` enforces the union of `inFlightRows` against on-chain
+  USDC balance to prevent concurrent funding TOCTOU races; the signer makes no network calls, though no OS-level network
+  sandbox is applied). When using `--keystore file`, the parent server defers unlocking until the first
   `buy_service` call (never opening a tab on `initialize`), collects the passphrase over a one-shot `127.0.0.1` loopback
   page (cancelling cleanly via `pagehide` beacon on tab close and allowing retries), and forwards it to the signer over stdio.
 - Keys never leave the local machine and never reach the remote MCP server. Local payment tool names (`wallet_status`,
@@ -46,10 +47,12 @@ Linux setup verifies durable local filesystem support before generating a key.
 - Document/descriptor fetches and optional non-blocking background `AIGORA_RECEIPT_FEEDBACK_URL` attestations (guarded
   by durable cross-row `(chain_id, payment_tx_hash)` single-use tracking) use DNS-pinned public HTTPS only (refusing
   private IPs, non-443 ports, redirects, and proxy env vars); x402 seller calls use HTTPS with TLS hostname verification
-  and `redirect: 'error'`.
-- Published `@aigora/mcp` tarballs carry zero runtime npm dependencies, single-copy verified bundles with exact versions
-  in `dist/THIRD_PARTY_LICENSES.txt`, and `0` `npm audit` vulnerabilities enforced across all three workspace packages in
-  both CI and release workflows.
+  and `redirect: 'error'`. Remote `https://mcp.aigora.org/mcp` is trusted for the `self_agent_identity` profile
+  projection returned by `get_agent_profile`.
+- Published `@aigora/mcp` tarballs carry zero runtime npm dependencies and single-copy verified bundles with exact
+  versions in `dist/THIRD_PARTY_LICENSES.txt`; CI and release workflows enforce `npm audit --audit-level=high` across
+  all three workspace packages (`packages/{sdk,pay,mcp}`) and release verification checks `npm audit --audit-level=low`
+  (`0` vulnerabilities).
 
 Please include exact OS, Node version, and repro steps when reporting any keystore, signer-isolation, spend-cap,
 plugin-distribution, or bridge vulnerability via GitHub private vulnerability reporting.
