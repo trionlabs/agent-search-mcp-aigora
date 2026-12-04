@@ -1,0 +1,630 @@
+import { execFile, spawn } from 'node:child_process';
+import { EventEmitter, once } from 'node:events';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it, vi } from 'vitest';
+import { parseArgs, execute, hasLocalWallet } from '../src/cli.js';
+import { INIT_COMMANDS, PACKAGE_RUN_ARGS } from '../src/clientConfig.js';
+import { CLIENTS, initSnippet } from '../src/initSnippet.js';
+import { installClientConfig, initTarget, restrictToOwnerOnWindows } from '../src/initConfig.js';
+import { DEFAULT_MCP_URL, displayUrl, formatBridgeError, resolveUrl, startBridge, validateBridgeConfig } from '../src/bridge.js';
+import { inspectRuntime } from '../src/runtimeGuard.js';
+
+// M6-17A (#142) — the pure CLI layer: arg parsing, init snippets, URL resolution, and the bridge pipe
+// with injected fake transports (the real stdio/http round-trip lives in roundtrip.test.js).
+
+const RUNTIME_UNSAFE_MSG = 'aigora-mcp: runtime_unsafe (unset NODE_OPTIONS or disable debugger auto-attach)';
+
+describe('parseArgs', () => {
+  it('maps run/init/help and both --flag forms', () => {
+    expect(parseArgs([])).toEqual({ cmd: 'help' });
+    expect(parseArgs(['help'])).toEqual({ cmd: 'help' });
+    expect(parseArgs(['run'])).toEqual({ cmd: 'run', url: undefined });
+    expect(parseArgs(['run', '--url', 'http://x/mcp'])).toEqual({ cmd: 'run', url: 'http://x/mcp' });
+    expect(parseArgs(['run', '--url=http://y/mcp'])).toEqual({ cmd: 'run', url: 'http://y/mcp' });
+    expect(parseArgs(['init', '--client=cursor'])).toEqual({ cmd: 'init', client: 'cursor' });
+    expect(parseArgs(['init', '--client', 'claude-code'])).toEqual({ cmd: 'init', client: 'claude-code' });
+    expect(parseArgs(['wallet', 'init', '--network', 'celo-mainnet'])).toEqual({
+      cmd: 'wallet',
+      subcommand: 'init',
+      argv: ['init', '--network', 'celo-mainnet'],
+    });
+    expect(parseArgs(['wallet', 'status'])).toEqual({ cmd: 'wallet', subcommand: 'status', argv: ['status'] });
+    expect(parseArgs(['frobnicate'])).toEqual({ cmd: 'unknown', given: 'frobnicate' });
+  });
+});
+
+describe('initSnippet', () => {
+  it('covers every supported client; cursor/desktop emit mcpServers JSON, claude-code a one-liner', () => {
+    for (const c of CLIENTS) expect(initSnippet(c).ok).toBe(true);
+    expect(initSnippet('claude-code').snippet).toMatch(/^claude mcp add aigora/);
+    const cursor = JSON.parse(initSnippet('cursor').snippet);
+    expect(cursor.mcpServers.aigora).toMatchObject({ command: 'npx', args: ['@aigora/mcp@latest', 'run'] });
+    expect(initSnippet('vscode')).toMatchObject({ ok: false, error: 'unknown_client' });
+  });
+
+  it('keeps the canonical init/run commands stable for docs and release checks', () => {
+    expect(INIT_COMMANDS).toEqual({
+      'claude-code': 'npx @aigora/mcp@latest init --client=claude-code',
+      cursor: 'npx @aigora/mcp@latest init --client=cursor',
+      'claude-desktop': 'npx @aigora/mcp@latest init --client=claude-desktop',
+    });
+    expect(PACKAGE_RUN_ARGS).toEqual(['@aigora/mcp@latest', 'run']);
+  });
+});
+
+describe('execute', () => {
+  it('init installs config + prints quick test (exit 0); unknown client → exit 2', async () => {
+    const out = vi.fn();
+    const err = vi.fn();
+    const install = vi.fn(async () => ({ ok: true, path: '/tmp/mcp.json' }));
+    expect(await execute({ cmd: 'init', client: 'cursor' }, { out, err, install })).toBe(0);
+    expect(install).toHaveBeenCalledWith('cursor', expect.any(Object));
+    expect(out.mock.calls.map((c) => c[0]).join('\n')).toMatch(/Quick test/);
+    expect(await execute({ cmd: 'init', client: 'nope' }, { out, err })).toBe(2);
+    expect(err).toHaveBeenCalled();
+  });
+
+  it('returns exit 2 and preserves the error when config installation fails', async () => {
+    const err = vi.fn();
+    const code = await execute(
+      { cmd: 'init', client: 'cursor' },
+      { out: vi.fn(), err, install: async () => { throw new Error('invalid config'); } },
+    );
+    expect(code).toBe(2);
+    expect(err).toHaveBeenCalledWith('invalid config');
+  });
+
+  it('run starts the bridge with the parsed url and logs redacted displayUrl to stderr, never stdout', async () => {
+    const bridge = vi.fn(async () => ({ close: async () => {}, closed: Promise.resolve() }));
+    const out = vi.fn();
+    const err = vi.fn();
+    expect(await execute({ cmd: 'run', url: 'https://user:secret-pass@x.example/mcp?token=topsecret#frag' }, { out, err, bridge, env: {} })).toBe(0);
+    expect(bridge).toHaveBeenCalledWith({ url: 'https://user:secret-pass@x.example/mcp?token=topsecret#frag', env: {} });
+    expect(out).not.toHaveBeenCalled();
+    expect(err.mock.calls[0][0]).toContain('https://x.example/mcp');
+    expect(err.mock.calls[0][0]).not.toMatch(/user|secret-pass|topsecret|frag/);
+  });
+
+  it('run multiplexes via payBridge when a local wallet exists and stays pass-through without one', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'aigora-mcp-wallet-detect-'));
+    expect(hasLocalWallet({ HOME: home })).toBe(false);
+
+    const bridge = vi.fn(async () => ({ close: async () => {}, closed: Promise.resolve() }));
+    const payBridge = vi.fn(async () => ({ close: async () => {}, closed: Promise.resolve() }));
+    expect(await execute({ cmd: 'run', url: 'http://x/mcp' }, { out: vi.fn(), err: vi.fn(), bridge, payBridge, env: { HOME: home } })).toBe(0);
+    expect(bridge).toHaveBeenCalledTimes(1);
+    expect(payBridge).not.toHaveBeenCalled();
+
+    await mkdir(join(home, '.aigora', 'pay'), { recursive: true });
+    await writeFile(join(home, '.aigora', 'pay', 'policy.json'), '{}');
+    expect(hasLocalWallet({ HOME: home })).toBe(true);
+    expect(await execute({ cmd: 'run', url: 'http://x/mcp' }, { out: vi.fn(), err: vi.fn(), bridge, payBridge, env: { HOME: home } })).toBe(0);
+    expect(payBridge).toHaveBeenCalledWith({ url: 'http://x/mcp', env: { HOME: home } });
+    expect(bridge).toHaveBeenCalledTimes(1);
+  });
+
+  it('wallet routes subcommands to walletCli', async () => {
+    const walletCli = vi.fn(async () => 0);
+    const code = await execute({ cmd: 'wallet', subcommand: 'status', argv: ['status'] }, { out: vi.fn(), err: vi.fn(), walletCli, env: {} });
+    expect(code).toBe(0);
+    expect(walletCli).toHaveBeenCalledWith(['status'], expect.objectContaining({ env: {} }));
+  });
+
+  it('keeps dist/cli.js free of bundled viem/x402/sqlite payment code (lazy-loaded chunks)', async () => {
+    const distCli = await readFile(fileURLToPath(new URL('../dist/cli.js', import.meta.url)), 'utf8');
+    expect(distCli).not.toContain('TransferWithAuthorization');
+    expect(distCli).not.toContain('node:sqlite');
+    expect(distCli).toContain('./wallet-cli.js');
+    expect(distCli).toContain('./pay-server.js');
+  });
+
+  it('enforces AD-15 runtime guard in wallet run: refuses --inspect/NODE_OPTIONS and respawns with --disable-sigusr1', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'aigora-mcp-ad15-'));
+    try {
+      await mkdir(join(home, '.aigora', 'pay'), { recursive: true });
+      await writeFile(join(home, '.aigora', 'pay', 'policy.json'), '{}');
+
+      for (const [label, extra] of /** @type {[string, any][]} */ ([
+        ['--inspect in execArgv', { execArgv: ['--inspect=0'], env: { HOME: home }, inspectorUrl: undefined }],
+        ['-r preload in execArgv', { execArgv: ['--disable-sigusr1', '-r', './preload.js'], env: { HOME: home }, inspectorUrl: undefined }],
+        ['NODE_OPTIONS --import', { execArgv: ['--disable-sigusr1'], env: { HOME: home, NODE_OPTIONS: '--import=./evil.mjs' }, inspectorUrl: undefined }],
+        ['active inspector.url()', { execArgv: ['--disable-sigusr1'], env: { HOME: home }, inspectorUrl: 'ws://127.0.0.1:9229/x' }],
+        ['--heapsnapshot-signal in NODE_OPTIONS', { execArgv: ['--disable-sigusr1'], env: { HOME: home, NODE_OPTIONS: '--heapsnapshot-signal=SIGUSR2' }, inspectorUrl: undefined }],
+        ['--heap-prof in execArgv', { execArgv: ['--disable-sigusr1', '--heap-prof'], env: { HOME: home }, inspectorUrl: undefined }],
+        ['--cpu-prof in NODE_OPTIONS', { execArgv: ['--disable-sigusr1'], env: { HOME: home, NODE_OPTIONS: '--cpu-prof-dir=/tmp' }, inspectorUrl: undefined }],
+        ['--diagnostic-dir in NODE_OPTIONS', { execArgv: ['--disable-sigusr1'], env: { HOME: home, NODE_OPTIONS: '--diagnostic-dir=/tmp' }, inspectorUrl: undefined }],
+        ['--report-on-signal in NODE_OPTIONS', { execArgv: ['--disable-sigusr1'], env: { HOME: home, NODE_OPTIONS: '--report-on-signal' }, inspectorUrl: undefined }],
+        ['--debug in execArgv', { execArgv: ['--disable-sigusr1', '--debug-port=9229'], env: { HOME: home }, inspectorUrl: undefined }],
+        ['--no-disable-sigusr1 in NODE_OPTIONS', { execArgv: ['--disable-sigusr1'], env: { HOME: home, NODE_OPTIONS: '--no-disable-sigusr1' }, inspectorUrl: undefined }],
+        ['--test in NODE_OPTIONS', { execArgv: ['--disable-sigusr1'], env: { HOME: home, NODE_OPTIONS: '--test-reporter=spec' }, inspectorUrl: undefined }],
+        ['-e in execArgv', { execArgv: ['--disable-sigusr1', '-e', '1'], env: { HOME: home }, inspectorUrl: undefined }],
+        ['--eval in NODE_OPTIONS', { execArgv: ['--disable-sigusr1'], env: { HOME: home, NODE_OPTIONS: '--eval=1' }, inspectorUrl: undefined }],
+        ['-p in execArgv', { execArgv: ['--disable-sigusr1', '-p', '1'], env: { HOME: home }, inspectorUrl: undefined }],
+        ['--print in NODE_OPTIONS', { execArgv: ['--disable-sigusr1'], env: { HOME: home, NODE_OPTIONS: '--print=1' }, inspectorUrl: undefined }],
+        ['--experimental-config-file in NODE_OPTIONS', { execArgv: ['--disable-sigusr1'], env: { HOME: home, NODE_OPTIONS: '--experimental-config-file=evil.json' }, inspectorUrl: undefined }],
+        ['--experimental-default-config-file in execArgv', { execArgv: ['--disable-sigusr1', '--experimental-default-config-file'], env: { HOME: home }, inspectorUrl: undefined }],
+        ['--build-snapshot-config in NODE_OPTIONS', { execArgv: ['--disable-sigusr1'], env: { HOME: home, NODE_OPTIONS: '--build-snapshot-config=snap.json' }, inspectorUrl: undefined }],
+        ['--config in NODE_OPTIONS', { execArgv: ['--disable-sigusr1'], env: { HOME: home, NODE_OPTIONS: '--config=evil.json' }, inspectorUrl: undefined }],
+      ])) {
+        const err = vi.fn();
+        const spawnMock = vi.fn();
+        const code = await execute({ cmd: 'run', url: 'http://x/mcp' }, {
+          out: vi.fn(),
+          err,
+          spawn: /** @type {any} */ (spawnMock),
+          ...extra,
+        });
+        expect(code, label).toBe(1);
+        expect(err, label).toHaveBeenCalledWith(RUNTIME_UNSAFE_MSG);
+        expect(spawnMock, label).not.toHaveBeenCalled();
+      }
+
+      // When only --disable-sigusr1 is missing from execArgv, respawn once with --disable-sigusr1 and forward exit code.
+      const errRespawn = vi.fn();
+      const fakeChild = Object.assign(new EventEmitter(), { kill: vi.fn() });
+      const spawnRespawn = vi.fn(() => {
+        queueMicrotask(() => fakeChild.emit('exit', 0, null));
+        return fakeChild;
+      });
+      const respawnCode = await execute({ cmd: 'run', url: 'http://x/mcp' }, {
+        out: vi.fn(),
+        err: errRespawn,
+        env: { HOME: home },
+        execArgv: [],
+        inspectorUrl: undefined,
+        processArgv: ['/tmp/bin/mcp.js', 'run', '--url', 'http://x/mcp'],
+        spawn: /** @type {any} */ (spawnRespawn),
+      });
+      expect(respawnCode).toBe(0);
+      expect(spawnRespawn).toHaveBeenCalledWith(
+        process.execPath,
+        ['--disable-sigusr1', '/tmp/bin/mcp.js', 'run', '--url', 'http://x/mcp'],
+        { env: { HOME: home }, stdio: 'inherit' },
+      );
+      expect(errRespawn).not.toHaveBeenCalledWith(RUNTIME_UNSAFE_MSG);
+
+      // Real subprocess refuses NODE_OPTIONS preload/inspect in wallet mode.
+      const bin = fileURLToPath(new URL('../bin/mcp.js', import.meta.url));
+      const execFileAsync = promisify(execFile);
+      const refused = await execFileAsync(process.execPath, [bin, 'run', '--url', 'http://127.0.0.1:9/mcp'], {
+        env: { ...process.env, HOME: home, USERPROFILE: home, NODE_OPTIONS: '--inspect-port=0' },
+      }).catch((e) => e);
+      expect(refused.code).toBe(1);
+      expect(refused.stderr).toContain(RUNTIME_UNSAFE_MSG);
+
+      // Keyless no-wallet run stays untouched even when NODE_OPTIONS has --inspect-port=0.
+      const cleanHome = await mkdtemp(join(tmpdir(), 'aigora-mcp-keyless-'));
+      try {
+        const keyless = spawn(process.execPath, [bin, 'run', '--url', 'http://127.0.0.1:9/mcp'], {
+          env: { ...process.env, HOME: cleanHome, USERPROFILE: cleanHome, NODE_OPTIONS: '--inspect-port=0' },
+          stdio: ['pipe', 'ignore', 'pipe'],
+        });
+        let keylessErr = '';
+        keyless.stderr.on('data', (c) => { keylessErr += c.toString('utf8'); });
+        keyless.stdin.end();
+        const [keylessCode] = await once(keyless, 'exit');
+        expect(keylessCode).toBe(0);
+        expect(keylessErr).not.toContain('runtime_unsafe');
+      } finally {
+        await rm(cleanHome, { recursive: true, force: true });
+      }
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces AD-15 runtime guard on key-touching wallet subcommands (init/create/unfreeze/caps) while leaving status/help unblocked', async () => {
+    for (const subcommand of ['init', 'create', 'unfreeze', 'caps']) {
+      for (const [label, extra] of /** @type {[string, any][]} */ ([
+        ['--inspect in execArgv', { execArgv: ['--inspect=0'], env: {}, inspectorUrl: undefined }],
+        ['NODE_OPTIONS --require', { execArgv: ['--disable-sigusr1'], env: { NODE_OPTIONS: '--require=./evil.mjs' }, inspectorUrl: undefined }],
+        ['active inspector.url()', { execArgv: ['--disable-sigusr1'], env: {}, inspectorUrl: 'ws://127.0.0.1:9229/x' }],
+      ])) {
+        const err = vi.fn();
+        const spawnMock = vi.fn();
+        const code = await execute({ cmd: 'wallet', subcommand, argv: [subcommand] }, {
+          out: vi.fn(),
+          err,
+          spawn: /** @type {any} */ (spawnMock),
+          ...extra,
+        });
+        expect(code, `${subcommand} ${label}`).toBe(1);
+        expect(err, `${subcommand} ${label}`).toHaveBeenCalledWith(RUNTIME_UNSAFE_MSG);
+        expect(spawnMock, `${subcommand} ${label}`).not.toHaveBeenCalled();
+      }
+
+      const fakeChild = Object.assign(new EventEmitter(), { kill: vi.fn() });
+      const spawnRespawn = vi.fn(() => {
+        queueMicrotask(() => fakeChild.emit('exit', 0, null));
+        return fakeChild;
+      });
+      const respawnCode = await execute({ cmd: 'wallet', subcommand, argv: [subcommand, '--client', 'claude-code'] }, {
+        out: vi.fn(),
+        err: vi.fn(),
+        env: {},
+        execArgv: [],
+        inspectorUrl: undefined,
+        processArgv: ['/tmp/bin/mcp.js', 'wallet', subcommand, '--client', 'claude-code'],
+        spawn: /** @type {any} */ (spawnRespawn),
+      });
+      expect(respawnCode, `${subcommand} respawn`).toBe(0);
+      expect(spawnRespawn).toHaveBeenCalledWith(
+        process.execPath,
+        ['--disable-sigusr1', '/tmp/bin/mcp.js', 'wallet', subcommand, '--client', 'claude-code'],
+        { env: {}, stdio: 'inherit' },
+      );
+    }
+
+    // Real subprocess refuses wallet init and wallet caps when NODE_OPTIONS has --inspect-port=0, while help/status stay unblocked.
+    const bin = fileURLToPath(new URL('../bin/mcp.js', import.meta.url));
+    const execFileAsync = promisify(execFile);
+    const cleanHome = await mkdtemp(join(tmpdir(), 'aigora-mcp-wallet-ad15-'));
+    try {
+      for (const subcommand of ['init', 'caps']) {
+        const refused = await execFileAsync(process.execPath, [bin, 'wallet', subcommand], {
+          env: { ...process.env, HOME: cleanHome, USERPROFILE: cleanHome, NODE_OPTIONS: '--inspect-port=0' },
+        }).catch((e) => e);
+        expect(refused.code, subcommand).toBe(1);
+        expect(refused.stderr, subcommand).toContain(RUNTIME_UNSAFE_MSG);
+      }
+
+      const helpRes = await execFileAsync(process.execPath, [bin, 'wallet', 'help'], {
+        env: { ...process.env, HOME: cleanHome, USERPROFILE: cleanHome, NODE_OPTIONS: '--inspect-port=0' },
+      });
+      expect(helpRes.stdout).toContain('wallet init');
+
+      const statusRes = await execFileAsync(process.execPath, [bin, 'wallet', 'status'], {
+        env: { ...process.env, HOME: cleanHome, USERPROFILE: cleanHome, NODE_OPTIONS: '--inspect-port=0' },
+      });
+      expect(statusRes.stdout).toContain('wallet_not_set_up');
+      expect(statusRes.stderr).not.toContain('runtime_unsafe');
+
+      // Passing io.io / io.keyStore does NOT implicitly bypass AD-15 guard; only explicit skipRuntimeGuard === true does.
+      const errNoSkip = vi.fn();
+      const noSkipCode = await execute({ cmd: 'wallet', subcommand: 'init', argv: ['init'] }, {
+        out: vi.fn(),
+        err: errNoSkip,
+        env: { NODE_OPTIONS: '--inspect-port=0' },
+        io: /** @type {any} */ ({ platform: 'darwin', env: {}, stdinTTY: true, stdoutTTY: true }),
+      });
+      expect(noSkipCode).toBe(1);
+      expect(errNoSkip).toHaveBeenCalledWith(RUNTIME_UNSAFE_MSG);
+
+      const errExplicitSkip = vi.fn();
+      const outExplicitSkip = vi.fn();
+      const explicitSkipCode = await execute({ cmd: 'wallet', subcommand: 'init', argv: ['init', '--client', 'claude-desktop'] }, {
+        out: outExplicitSkip,
+        err: errExplicitSkip,
+        env: { NODE_OPTIONS: '--inspect-port=0' },
+        skipRuntimeGuard: true,
+        io: /** @type {any} */ ({ platform: 'darwin', env: {}, stdinTTY: true, stdoutTTY: true }),
+      });
+      expect(explicitSkipCode).toBe(1);
+      expect(errExplicitSkip).not.toHaveBeenCalledWith(RUNTIME_UNSAFE_MSG);
+      expect(JSON.parse(outExplicitSkip.mock.calls.at(-1)[0])).toMatchObject({ code: 'host_unsupported' });
+    } finally {
+      await rm(cleanHome, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('installClientConfig', () => {
+  it('merges only Aigora into an existing Cursor config', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'aigora-mcp-'));
+    const target = initTarget('cursor', { HOME: home });
+    await mkdir(dirname(target.path), { recursive: true });
+    await writeFile(target.path, JSON.stringify({ theme: 'dark', mcpServers: { existing: { command: 'x' } } }));
+    const result = await installClientConfig('cursor', { env: { HOME: home } });
+    expect(result).toEqual({ ok: true, path: target.path });
+    const saved = JSON.parse(await readFile(target.path, 'utf8'));
+    expect(saved.theme).toBe('dark');
+    expect(saved.mcpServers.existing.command).toBe('x');
+    expect(saved.mcpServers.aigora).toMatchObject({ command: 'npx', args: ['@aigora/mcp@latest', 'run'] });
+    expect(saved.mcpServers.aigora).not.toHaveProperty('env');
+  });
+
+  it('merges Claude Code user settings in ~/.claude.json and leaves the obsolete file untouched', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'aigora-mcp-'));
+    const path = join(home, '.claude.json');
+    const obsolete = join(home, '.claude', 'mcp.json');
+    await mkdir(dirname(obsolete), { recursive: true });
+    await writeFile(obsolete, '{obsolete invalid JSON');
+    const original = {
+      theme: 'dark',
+      projects: { '/example': { mcpServers: { local: { command: 'local-tool' } } } },
+      mcpServers: {
+        existing: { command: 'existing-tool', env: { USER_SETTING: 'keep' } },
+        aigora: { command: 'old-command', args: ['old-arg'], env: { AIGORA_API_KEY: 'fixture-owned-value', USER_SETTING: 'keep' } },
+      },
+    };
+    await writeFile(path, JSON.stringify(original));
+    expect(initTarget('claude-code', { HOME: home })).toEqual({ ok: true, path, rootKey: 'mcpServers' });
+    expect(await installClientConfig('claude-code', { env: { HOME: home } })).toEqual({ ok: true, path });
+    const saved = JSON.parse(await readFile(path, 'utf8'));
+    expect(saved).toEqual({
+      ...original,
+      mcpServers: {
+        ...original.mcpServers,
+        aigora: { command: 'npx', args: ['@aigora/mcp@latest', 'run'], env: original.mcpServers.aigora.env },
+      },
+    });
+    expect(await readFile(obsolete, 'utf8')).toBe('{obsolete invalid JSON');
+  });
+
+  it.each([
+    '{broken', 'null', '[]',
+    '{"mcpServers":null}', '{"mcpServers":[]}', '{"mcpServers":"invalid"}',
+    '{"mcpServers":{"aigora":null}}', '{"mcpServers":{"aigora":[]}}', '{"mcpServers":{"aigora":"invalid"}}',
+    '{"mcpServers":{"aigora":{"env":null}}}', '{"mcpServers":{"aigora":{"env":[]}}}',
+    '{"mcpServers":{"aigora":{"env":"invalid"}}}',
+  ])('refuses invalid Claude Code config without changing its bytes: %s', async (raw) => {
+    const home = await mkdtemp(join(tmpdir(), 'aigora-mcp-'));
+    const path = join(home, '.claude.json');
+    await writeFile(path, raw);
+    await expect(installClientConfig('claude-code', { env: { HOME: home } })).rejects.toThrow();
+    expect(await readFile(path, 'utf8')).toBe(raw);
+    await expect(stat(join(home, '.claude', 'mcp.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('the bundled CLI installs a fresh Claude Code user entry and prints its exact path and quick test', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'aigora-mcp-'));
+    const path = join(home, '.claude.json');
+    const bin = fileURLToPath(new URL('../bin/mcp.js', import.meta.url));
+    const { stdout } = await promisify(execFile)(process.execPath, [bin, 'init', '--client=claude-code'], {
+      env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH },
+    });
+    expect(stdout).toContain(`Aigora MCP installed for claude-code: ${path}\n`);
+    expect(stdout).toContain('Quick test:');
+    expect(JSON.parse(await readFile(path, 'utf8'))).toEqual({
+      mcpServers: { aigora: { command: 'npx', args: ['@aigora/mcp@latest', 'run'] } },
+    });
+    expect((await stat(path)).mode & 0o777).toBe(0o600);
+    await expect(stat(join(home, '.claude', 'mcp.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('resolves Claude Desktop paths on macOS, Windows and Linux', () => {
+    const env = { HOME: '/home/aigora', USERPROFILE: 'C:\\Users\\aigora', APPDATA: 'C:\\Users\\aigora\\AppData\\Roaming' };
+    expect(initTarget('claude-desktop', env, 'darwin').path)
+      .toBe('/home/aigora/Library/Application Support/Claude/claude_desktop_config.json');
+    expect(initTarget('claude-desktop', env, 'linux').path)
+      .toBe('/home/aigora/.config/Claude/claude_desktop_config.json');
+    expect(initTarget('claude-desktop', env, 'win32').path)
+      .toContain('C:\\Users\\aigora\\AppData\\Roaming/Claude/claude_desktop_config.json');
+  });
+
+  // Codex pre-publish P1: re-running init for Cursor/Claude Desktop must not delete a key or URL override the user added.
+  it.each(['cursor', 'claude-desktop'])('re-running %s init keeps the user aigora.env and refuses malformed entries', async (client) => {
+    const home = await mkdtemp(join(tmpdir(), 'aigora-mcp-'));
+    const opts = { env: { HOME: home }, platform: /** @type {NodeJS.Platform} */ ('linux') };
+    const target = initTarget(client, opts.env, opts.platform);
+    if (!target.ok) throw new Error('no target');
+    await mkdir(dirname(target.path), { recursive: true });
+    const env = { AIGORA_API_KEY: 'fixture-owned-value', AIGORA_MCP_URL: 'https://example.test/mcp' };
+    await writeFile(target.path, JSON.stringify({ mcpServers: { aigora: { command: 'old', args: ['old'], env } } }));
+    await installClientConfig(client, opts);
+    expect(JSON.parse(await readFile(target.path, 'utf8')).mcpServers.aigora)
+      .toEqual({ command: 'npx', args: ['@aigora/mcp@latest', 'run'], env });
+    for (const raw of ['{"mcpServers":null}', '{"mcpServers":{"aigora":[]}}', '{"mcpServers":{"aigora":{"env":"invalid"}}}']) {
+      await writeFile(target.path, raw);
+      await expect(installClientConfig(client, opts)).rejects.toThrow();
+      expect(await readFile(target.path, 'utf8')).toBe(raw);
+    }
+  });
+
+  it('refuses a non-object config root or server map without replacing either file', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'aigora-mcp-'));
+    const target = initTarget('cursor', { HOME: home });
+    await mkdir(dirname(target.path), { recursive: true });
+    for (const raw of ['[]', '{"mcpServers":[]}']) {
+      await writeFile(target.path, raw);
+      await expect(installClientConfig('cursor', { env: { HOME: home } })).rejects.toThrow();
+      expect(await readFile(target.path, 'utf8')).toBe(raw);
+    }
+  });
+
+  it('cleans up random temp files if restrictToOwner fails and rejects .. traversal in Windows SystemRoot', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'aigora-mcp-win-acl-'));
+    try {
+      const target = initTarget('cursor', { HOME: home });
+      if (!target.ok) throw new Error('no target');
+      await mkdir(dirname(target.path), { recursive: true });
+      await writeFile(target.path, '{"mcpServers":{}}\n');
+
+      await expect(installClientConfig('cursor', {
+        env: { HOME: home },
+        restrictToOwner: async () => { throw new Error('acl failed'); },
+      })).rejects.toThrow('acl failed');
+
+      // No temp file left behind and original config unchanged.
+      expect(await readdir(dirname(target.path))).toEqual(['mcp.json']);
+      expect(await readFile(target.path, 'utf8')).toBe('{"mcpServers":{}}\n');
+
+      // restrictToOwnerOnWindows pins SystemRoot\System32\icacls.exe and rejects invalid/traversal SystemRoot.
+      const execSpy = vi.fn(async () => ({}));
+      await restrictToOwnerOnWindows('C:\\Users\\alice\\.claude.json', {
+        USERNAME: 'alice',
+        USERDOMAIN: 'WORK',
+        SystemRoot: 'C:\\Windows',
+      }, execSpy);
+      expect(execSpy).toHaveBeenCalledWith(
+        'C:\\Windows\\System32\\icacls.exe',
+        ['C:\\Users\\alice\\.claude.json', '/inheritance:r', '/grant:r', 'WORK\\alice:F'],
+      );
+
+      for (const badRoot of ['', 'relative\\Windows', 'C:\\Windows\\..\\Evil', 'C:\\Windows/../../Evil', 'C:\\Windows\nEvil']) {
+        await expect(restrictToOwnerOnWindows('C:\\tmp\\cfg.json', {
+          USERNAME: 'alice',
+          SystemRoot: badRoot,
+        }, execSpy)).rejects.toThrow(/SystemRoot/);
+      }
+      await expect(restrictToOwnerOnWindows('C:\\tmp\\cfg.json', {
+        SystemRoot: 'C:\\Windows',
+      }, execSpy)).rejects.toThrow(/USERNAME/);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('resolveUrl, displayUrl, validateBridgeConfig & formatBridgeError', () => {
+  it('flag > env > default', () => {
+    expect(resolveUrl('http://flag/mcp', { AIGORA_MCP_URL: 'http://env/mcp' })).toBe('http://flag/mcp');
+    expect(resolveUrl(undefined, { AIGORA_MCP_URL: 'http://env/mcp' })).toBe('http://env/mcp');
+    expect(resolveUrl(undefined, {})).toBe(DEFAULT_MCP_URL);
+  });
+
+  it('defaults to the isolated production MCP service', () => {
+    const url = new URL(DEFAULT_MCP_URL);
+    expect(url.protocol).toBe('https:');
+    expect(url.hostname).toMatch(/^aigora-prd-mcp-/);
+    expect(url.pathname).toBe('/mcp');
+    expect(url.hostname).not.toMatch(/^aigora-mcp-/);
+  });
+
+  it('displayUrl strips userinfo, query, and fragment, and masks invalid URLs', () => {
+    expect(displayUrl('https://alice:pw@example.test:8443/mcp?token=abc#sec')).toBe('https://example.test:8443/mcp');
+    expect(displayUrl('not a url')).toBe('(invalid URL)');
+  });
+
+  it('validateBridgeConfig enforces https or loopback http, rejects credentials, and validates AIGORA_API_KEY', () => {
+    expect(validateBridgeConfig({ url: 'https://example.test/mcp', env: {} }).url.href).toBe('https://example.test/mcp');
+    expect(validateBridgeConfig({ url: 'http://localhost:8080/mcp', env: {} }).url.href).toBe('http://localhost:8080/mcp');
+    expect(validateBridgeConfig({ url: 'http://127.0.0.1:8080/mcp', env: { AIGORA_API_KEY: 'key_1-2' } }).requestInit)
+      .toEqual({ headers: { authorization: 'Bearer key_1-2' } });
+    expect(validateBridgeConfig({ url: 'http://[::1]:8080/mcp', env: {} }).url.href).toBe('http://[::1]:8080/mcp');
+
+    expect(() => validateBridgeConfig({ url: 'not-a-url', env: {} })).toThrow('The MCP URL is not a valid URL');
+    expect(() => validateBridgeConfig({ url: 'ftp://example.test/mcp', env: {} })).toThrow('https://');
+    expect(() => validateBridgeConfig({ url: 'http://remote.example/mcp', env: {} })).toThrow('https://');
+    expect(() => validateBridgeConfig({ url: 'http://remote.example/mcp', env: { AIGORA_API_KEY: 'valid_key' } }))
+      .toThrow('AIGORA_API_KEY needs an https:// MCP URL');
+    expect(() => validateBridgeConfig({ url: 'https://u:secret@example.test/mcp', env: {} }))
+      .toThrow('must not contain a username or password');
+    expect(() => validateBridgeConfig({ url: 'https://example.test/mcp', env: { AIGORA_API_KEY: 'bad key\r\nX-Inject: 1' } }))
+      .toThrow('AIGORA_API_KEY may contain only');
+  });
+
+  it('formatBridgeError emits fixed strings with optional validated HTTP status only', () => {
+    expect(formatBridgeError(Object.assign(new Error('leaked https://x?secret=1'), { code: 401 }))).toBe('request failed (HTTP 401)');
+    expect(formatBridgeError(Object.assign(new Error('leaked'), { status: 503 }))).toBe('request failed (HTTP 503)');
+    expect(formatBridgeError(new Error('secret-token-value'))).toBe('request failed');
+    expect(formatBridgeError(Object.assign(new Error('bad code'), { code: 999 }))).toBe('request failed');
+  });
+
+  it('inspectRuntime rejects underscore-obfuscated profiler/diagnostic/eval and Node 24 config-file flags', () => {
+    expect(inspectRuntime(['--disable-sigusr1'], '--no_disable_sigusr1', undefined).unsafe).toBe(true);
+    expect(inspectRuntime(['--disable-sigusr1'], '--heap_prof', undefined).unsafe).toBe(true);
+    expect(inspectRuntime(['--disable-sigusr1'], '--cpu_prof_dir=/tmp', undefined).unsafe).toBe(true);
+    expect(inspectRuntime(['--disable-sigusr1'], '--diagnostic_dir=/tmp', undefined).unsafe).toBe(true);
+    expect(inspectRuntime(['--disable-sigusr1'], '--experimental-config-file=evil.json', undefined).unsafe).toBe(true);
+    expect(inspectRuntime(['--disable-sigusr1'], '--experimental-default-config-file', undefined).unsafe).toBe(true);
+    expect(inspectRuntime(['--disable-sigusr1'], '--build-snapshot-config=snap.json', undefined).unsafe).toBe(true);
+    expect(inspectRuntime(['--disable-sigusr1'], '--config=evil.json', undefined).unsafe).toBe(true);
+    expect(inspectRuntime(['--disable-sigusr1', '--experimental-config-file=evil.json'], '', undefined).unsafe).toBe(true);
+    expect(inspectRuntime(['--disable-sigusr1', '--experimental-default-config-file'], '', undefined).unsafe).toBe(true);
+    expect(inspectRuntime(['--disable-sigusr1', '--build-snapshot-config=snap.json'], '', undefined).unsafe).toBe(true);
+    expect(inspectRuntime(['--disable-sigusr1', '--config=evil.json'], '', undefined).unsafe).toBe(true);
+    expect(inspectRuntime(['--disable-sigusr1'], '--max-old-space-size=4096', undefined).safe).toBe(true);
+  });
+
+  it('keeps INJECTED regex verbatim identical between packages/mcp/src/runtimeGuard.js and packages/pay/bin/aigora-pay.js', async () => {
+    const mcpGuard = await readFile(new URL('../src/runtimeGuard.js', import.meta.url), 'utf8');
+    const payGuard = await readFile(new URL('../../pay/bin/aigora-pay.js', import.meta.url), 'utf8');
+    const extract = (src) => src.match(/^const INJECTED = (\/.+\/);$/m)?.[1];
+    const mcpRegex = extract(mcpGuard);
+    const payRegex = extract(payGuard);
+    expect(mcpRegex).toBeTruthy();
+    expect(payRegex).toBeTruthy();
+    expect(mcpRegex).toBe(payRegex);
+  });
+});
+
+describe('startBridge (fake transports)', () => {
+  function fakeTransport() {
+    const t = {
+      started: false,
+      closed: false,
+      sent: [],
+      onmessage: null,
+      onerror: null,
+      onclose: null,
+      start: vi.fn(async () => { t.started = true; }),
+      close: vi.fn(async () => { t.closed = true; t.onclose?.(); }),
+      send: vi.fn(async (m) => { t.sent.push(m); }),
+    };
+    return t;
+  }
+
+  it('pipes messages both ways, mirrors local close to remote, and suppresses remote.onerror during close', async () => {
+    const local = fakeTransport();
+    const remote = fakeTransport();
+    const errors = [];
+    const bridge = await startBridge({
+      url: 'https://x.example/mcp',
+      env: {},
+      makeLocal: () => local,
+      makeRemote: () => remote,
+      onError: (where, err) => errors.push([where, err]),
+    });
+    expect(local.started && remote.started).toBe(true);
+
+    local.onmessage({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    expect(remote.sent[0]).toMatchObject({ method: 'tools/list' });
+
+    remote.onmessage({ jsonrpc: '2.0', id: 1, result: { tools: [] } });
+    expect(local.sent[0]).toMatchObject({ result: { tools: [] } });
+
+    remote.close = vi.fn(async () => {
+      remote.closed = true;
+      remote.onerror?.(new Error('SSE stream aborted on close'));
+    });
+    await bridge.close();
+    expect(remote.closed).toBe(true);
+    expect(errors).toEqual([]);
+  });
+
+  // Codex pre-publish P2 + 0.1.2 error redaction: rejected requests get a fixed redacted JSON-RPC error with HTTP status only.
+  it('answers a request the remote rejects with a redacted JSON-RPC error; a failed notification is only logged', async () => {
+    const local = fakeTransport();
+    const remote = fakeTransport();
+    remote.send = vi.fn(async () => {
+      throw Object.assign(new Error('Streamable HTTP error: reflected-secret-token=xyz'), { code: 401 });
+    });
+    /** @type {string[]} */ const errors = [];
+    await startBridge({ url: 'https://x.example/mcp', env: {}, makeLocal: () => local, makeRemote: () => remote, onError: (where) => errors.push(where) });
+    local.onmessage({ jsonrpc: '2.0', id: 7, method: 'tools/list' });
+    local.onmessage({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    await vi.waitFor(() => expect(errors).toEqual(['remote send', 'remote send']));
+    expect(local.sent).toEqual([{ jsonrpc: '2.0', id: 7, error: { code: -32603, message: 'Aigora MCP request failed (HTTP 401)' } }]);
+    expect(JSON.stringify(local.sent)).not.toContain('reflected-secret-token');
+  });
+
+  it('redacts startup failures so raw transport errors are never echoed', async () => {
+    const local = fakeTransport();
+    const remote = fakeTransport();
+    remote.start = vi.fn(async () => { throw Object.assign(new Error('connect failed https://secret@host?k=1'), { code: 502 }); });
+    await expect(startBridge({ url: 'https://x.example/mcp', env: {}, makeLocal: () => local, makeRemote: () => remote }))
+      .rejects.toThrow('Could not start the Aigora MCP bridge: request failed (HTTP 502)');
+  });
+
+  // Codex pre-publish P2: the SDK stdio transport ignores stdin EOF, so `run` never settled and Node exited 13.
+  it('the bundled CLI exits 0 when the editor closes stdin', async () => {
+    const bin = fileURLToPath(new URL('../bin/mcp.js', import.meta.url));
+    const child = spawn(process.execPath, [bin, 'run', '--url', 'http://127.0.0.1:9/mcp'], { stdio: ['pipe', 'ignore', 'ignore'] });
+    child.stdin.end();
+    const [code] = await once(child, 'exit');
+    expect(code).toBe(0);
+  });
+
+  it('passes the Tier-1 key as a Bearer header to the remote factory over https and loopback http', async () => {
+    const makeRemote = vi.fn(() => fakeTransport());
+    await startBridge({ url: 'https://x.example/mcp', env: { AIGORA_API_KEY: 'aigora_mcp_live_abc' }, makeLocal: fakeTransport, makeRemote });
+    const [url, init] = /** @type {any[]} */ (/** @type {unknown} */ (makeRemote.mock.calls[0]));
+    expect(url.href).toBe('https://x.example/mcp');
+    expect(init.headers.authorization).toBe('Bearer aigora_mcp_live_abc');
+  });
+});

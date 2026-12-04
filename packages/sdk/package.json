@@ -1,0 +1,34 @@
+{
+  "name": "@aigora/sdk",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Aigora client SDK — unsigned bounty tx-builders, canonical money-math, and official x402 v2 buyer primitives. The wallet signs; the SDK never holds a key.",
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./direct": "./src/direct.js",
+    "./direct/node": "./src/directNode.js",
+    "./direct/node/review": "./src/directNodeReviewServer.js"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@x402/core": "~2.18.0",
+    "@x402/evm": "~2.18.0",
+    "viem": "^2.55.1"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "typescript": "^5.6.0",
+    "vitest": "^4.1.11"
+  },
+  "overrides": {
+    "nanoid": "3.3.18",
+    "postcss": "8.5.23"
+  }
+}
