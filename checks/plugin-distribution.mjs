@@ -173,7 +173,7 @@ test('snapshot_check_is_nonmutating_and_rejects_unrelated_output', async (t) => 
   assert.deepEqual(await snapshot(f.packageRoot), withExtra);
 });
 
-const BRIDGE_BASE = 'ac0843a3ed1523c9907b902e3bcd57526150a365';
+const BRIDGE_BASE = 'a94c56bef23a5d164379b12a1238070ec1d6a23a';
 const NATIVE_PATHS = [
   '.agents/plugins/marketplace.json', '.claude-plugin/marketplace.json',
   'plugins/aigora/plugin.json', 'plugins/aigora/mcp.json',
@@ -410,6 +410,13 @@ test('live_plugin_payload_matches_recorded_hashes', async () => {
   for (const { path, sha256: want } of manifest.files) {
     assert.equal(hash(liveFiles.get(path)), want, 'live plugin skill hash mismatch: ' + path);
   }
+});
+
+test('live_bridge_base_matches_frozen_npm_inputs', async () => {
+  const { verifyFrozenNpmInputs } = await verifier();
+  const result = await verifyFrozenNpmInputs(ROOT);
+  assert.equal(result.baseCommit, BRIDGE_BASE);
+  assert(result.filesChecked > 0, 'expected non-empty frozen npm input set');
 });
 
 test('malformed_manifest_errors_do_not_echo_content', async (t) => {
