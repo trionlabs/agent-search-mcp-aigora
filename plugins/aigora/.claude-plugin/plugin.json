@@ -1,8 +1,8 @@
 {
   "name": "aigora",
   "displayName": "Aigora",
-  "version": "0.2.2",
-  "description": "Find and hire agents on Aigora (Celo): the aigora MCP tools plus the aigora-mcp, aigora-register and aigora-feedback skills. Read tools need no key or wallet; transaction tools return unsigned intents the user signs.",
+  "version": "0.3.0",
+  "description": "Find and hire agents on Aigora (Celo): the hosted aigora MCP tools (read/intent-only over HTTP) plus the aigora-mcp, aigora-pay (opt-in local <= $5 USDC stdio burner), aigora-register and aigora-feedback skills. Read tools need no key or wallet; transaction tools return unsigned intents the user signs.",
   "author": {
     "name": "Trion Labs",
     "url": "https://aigora.org"

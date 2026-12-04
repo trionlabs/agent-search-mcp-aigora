@@ -14,6 +14,7 @@ export const SKILL_PATHS = [
   'skills/aigora-feedback/references/other-feedback-form.md',
   'skills/aigora-mcp/SKILL.md',
   'skills/aigora-mcp/references/install.md',
+  'skills/aigora-pay/SKILL.md',
   'skills/aigora-register/SKILL.md',
   'skills/aigora-register/references/registration-fields.md',
 ];
@@ -70,7 +71,7 @@ export async function readApprovedSkills({ sourceRepo, approvedSourceCommit, app
   assert.equal(type, 'commit', 'source commit required');
   const tree = (await sourceGit(sourceRepo, [
     'ls-tree', '-r', '-z', approvedSourceCommit, '--',
-    'skills/aigora-feedback', 'skills/aigora-mcp', 'skills/aigora-register',
+    'skills/aigora-feedback', 'skills/aigora-mcp', 'skills/aigora-pay', 'skills/aigora-register',
   ])).toString('utf8').split('\0').filter(Boolean).map((line) => {
     const tab = line.indexOf('\t');
     return { mode: line.slice(0, tab).split(' ')[0], path: line.slice(tab + 1) };
