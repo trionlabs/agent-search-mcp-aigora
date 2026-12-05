@@ -220,15 +220,18 @@ export function createDirectBuyer({ bindings, getOwner, storage, locks, fetchImp
         response = await request(expected.resourceUrl, { method: 'POST',
           headers: { 'content-type': 'application/json' }, body });
       } catch { fail('challenge_transport_failed'); }
-      if (!ctx.current()) return null;
-      if (response.status !== 402) fail('challenge_unavailable');
       let required;
       try {
-        const header = response.headers.get('payment-required');
-        if (!header || header.length > 32768) fail('challenge_invalid');
-        required = decodePaymentRequired(header);
-      } catch { fail('challenge_invalid'); }
-      void response.body?.cancel().catch(() => {});
+        if (!ctx.current()) return null;
+        if (response.status !== 402) fail('challenge_unavailable');
+        try {
+          const header = response.headers.get('payment-required');
+          if (!header || header.length > 32768) fail('challenge_invalid');
+          required = decodePaymentRequired(header);
+        } catch { fail('challenge_invalid'); }
+      } finally {
+        void response.body?.cancel?.().catch(() => {});
+      }
       const matched = matchDirectTerms(required, expected, Math.floor(now() / 1000));
       if (!matched.ok || matched.requirement.maxTimeoutSeconds > binding.maxTimeoutSeconds
         || !contentVersionMatches(binding, matched.requirement, requireContentVersion)
@@ -306,9 +309,15 @@ export function createDirectBuyer({ bindings, getOwner, storage, locks, fetchImp
       } catch { /* Ambiguous payment remains recoverable; do not expose server text. */ }
     }
     const responseId = response.headers.get('x-request-id');
-    if (responseId && responseId !== r.id) fail('invalid_response');
+    if (responseId && responseId !== r.id) {
+      void response.body?.cancel?.().catch(() => {});
+      fail('invalid_response');
+    }
     // A receipt cannot replace an earlier transaction, on any HTTP status.
-    if (receipt && r.receipt && r.receipt.transaction.toLowerCase() !== receipt.transaction.toLowerCase()) conflict('payment_conflict', receipt.transaction);
+    if (receipt && r.receipt && r.receipt.transaction.toLowerCase() !== receipt.transaction.toLowerCase()) {
+      void response.body?.cancel?.().catch(() => {});
+      conflict('payment_conflict', receipt.transaction);
+    }
     const serverFailure = response.status >= 500 && response.status <= 599;
     const body = await json(response).catch(error => {
       if (serverFailure) return {}; // Treat gateway HTML or no body as an untyped problem.

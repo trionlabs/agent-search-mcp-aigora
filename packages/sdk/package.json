@@ -4,6 +4,9 @@
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
+  "engines": {
+    "node": ">=24.0.0 <25.0.0"
+  },
   "description": "Aigora client SDK — unsigned bounty tx-builders, canonical money-math, and official x402 v2 buyer primitives. The wallet signs; the SDK never holds a key.",
   "main": "src/index.js",
   "exports": {

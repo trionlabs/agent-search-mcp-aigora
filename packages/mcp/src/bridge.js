@@ -22,15 +22,18 @@ const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
 /**
  * Return the canonical reserved local payment tool name if `name` matches or spoofs one
- * (exact, case-variant, whitespace, NFKC compatibility, or control/format/bidi-obfuscated),
- * or `null` otherwise.
+ * (exact, case-variant, whitespace, NFKD compatibility, combining marks, default-ignorable code points,
+ * or control/format/bidi-obfuscated), or `null` otherwise.
  * @param {unknown} name
  * @returns {string | null}
  */
 export function matchReservedPayToolName(name) {
   if (typeof name !== 'string') return null;
   if (LOCAL_PAY_TOOL_SET.has(name)) return name;
-  const normalized = name.normalize('NFKC').replace(/[\p{Cc}\p{Cf}\s]+/gu, '').toLowerCase();
+  const normalized = name
+    .normalize('NFKD')
+    .replace(/[\p{Cc}\p{Cf}\p{Mn}\p{Default_Ignorable_Code_Point}\s]+/gu, '')
+    .toLowerCase();
   return LOCAL_PAY_TOOL_SET.has(normalized) ? normalized : null;
 }
 
@@ -118,8 +121,8 @@ export function validateBridgeConfig({ url: flagUrl, apiKey: explicitApiKey, env
   const rawApiKey = explicitApiKey ?? env?.AIGORA_API_KEY ?? null;
   const apiKey = rawApiKey === '' ? null : rawApiKey;
   // The key goes into one header only, never in cleartext off this machine, and never into stderr or a reply.
-  if (apiKey !== null && (typeof apiKey !== 'string' || !/^[A-Za-z0-9_-]+$/.test(apiKey))) {
-    throw new Error('AIGORA_API_KEY may contain only letters, digits, "_" and "-"');
+  if (apiKey !== null && (typeof apiKey !== 'string' || apiKey.length > 512 || !/^[A-Za-z0-9_-]+$/.test(apiKey))) {
+    throw new Error('AIGORA_API_KEY may contain only letters, digits, "_" and "-" (max 512 chars)');
   }
   if (apiKey && url.protocol !== 'https:' && !LOOPBACK_HOSTS.has(url.hostname)) {
     throw new Error('AIGORA_API_KEY needs an https:// MCP URL (plain http only to localhost)');
@@ -160,6 +163,7 @@ export async function startBridge(opts = {}) {
 
   const remoteOwnedIds = new Set();
   const pendingToolsListIds = new Set();
+  const pendingInitializeIds = new Set();
 
   /** @param {unknown} id @param {number} code @param {string} message */
   function replyError(id, code, message) {
@@ -192,6 +196,11 @@ export async function startBridge(opts = {}) {
       } else {
         pendingToolsListIds.delete(msg.id);
       }
+      if (method === 'initialize') {
+        pendingInitializeIds.add(msg.id);
+      } else {
+        pendingInitializeIds.delete(msg.id);
+      }
     }
 
     remote.send(msg).catch((err) => {
@@ -200,6 +209,7 @@ export async function startBridge(opts = {}) {
       if (isRequest) {
         remoteOwnedIds.delete(msg.id);
         pendingToolsListIds.delete(msg.id);
+        pendingInitializeIds.delete(msg.id);
         replyError(msg.id, -32603, `Aigora MCP ${formatBridgeError(err)}`);
       }
     });
@@ -216,6 +226,7 @@ export async function startBridge(opts = {}) {
     if ((hasMethodProp && !isValidMethod) || (isValidMethod && hasResponseField)) {
       if (hasId && remoteOwnedIds.delete(msg.id)) {
         pendingToolsListIds.delete(msg.id);
+        pendingInitializeIds.delete(msg.id);
         const malformedErr = new Error('Malformed remote JSON-RPC response');
         onError('remote response', malformedErr);
         replyError(msg.id, -32603, malformedErr.message);
@@ -226,7 +237,14 @@ export async function startBridge(opts = {}) {
     if (hasId && !isValidMethod) {
       if (!remoteOwnedIds.delete(msg.id)) {
         pendingToolsListIds.delete(msg.id);
+        pendingInitializeIds.delete(msg.id);
         return;
+      }
+      if (pendingInitializeIds.delete(msg.id)) {
+        const version = msg.error === undefined ? msg.result?.protocolVersion : undefined;
+        if (typeof version === 'string' && version.length > 0) {
+          remote.setProtocolVersion?.(version);
+        }
       }
       if (pendingToolsListIds.delete(msg.id)) {
         const check = validateRemoteToolsListReply(msg);
@@ -249,19 +267,31 @@ export async function startBridge(opts = {}) {
   remote.onclose = () => {
     remoteOwnedIds.clear();
     pendingToolsListIds.clear();
+    pendingInitializeIds.clear();
   };
 
-  // `closed` resolves when the LOCAL client hangs up (stdio EOF) — the CLI awaits it so the npx
-  // process lives exactly as long as the editor-side MCP session does.
+  // `closed` resolves when the LOCAL client hangs up (stdio EOF) and async transport cleanup settles —
+  // the CLI awaits it so the npx process lives until cleanup finishes cleanly.
   let resolveClosed;
   const closed = new Promise((r) => { resolveClosed = r; });
-  local.onclose = () => {
+  /** @type {Promise<void> | null} */
+  let shutdownPromise = null;
+  const shutdown = (fromLocalOnclose = false) => {
+    if (shutdownPromise) return shutdownPromise;
     closing = true;
     remoteOwnedIds.clear();
     pendingToolsListIds.clear();
-    remote.close().catch(() => {});
-    resolveClosed();
+    pendingInitializeIds.clear();
+    shutdownPromise = (async () => {
+      await Promise.allSettled([
+        ...(fromLocalOnclose ? [] : [Promise.resolve().then(() => local.close())]),
+        Promise.resolve().then(() => remote.close()),
+      ]);
+      resolveClosed();
+    })();
+    return shutdownPromise;
   };
+  local.onclose = () => { void shutdown(true); };
 
   try {
     await remote.start();
@@ -270,6 +300,7 @@ export async function startBridge(opts = {}) {
     closing = true;
     remoteOwnedIds.clear();
     pendingToolsListIds.clear();
+    pendingInitializeIds.clear();
     await Promise.allSettled([local.close(), remote.close()]);
     throw new Error(`Could not start the Aigora MCP bridge: ${formatBridgeError(error)}`);
   }
@@ -277,12 +308,6 @@ export async function startBridge(opts = {}) {
   if (!opts.makeLocal) process.stdin.once('end', () => { local.close().catch(() => {}); });
   return {
     closed,
-    close: async () => {
-      closing = true;
-      remoteOwnedIds.clear();
-      pendingToolsListIds.clear();
-      await Promise.allSettled([local.close(), remote.close()]);
-      resolveClosed();
-    },
+    close: () => shutdown(false),
   };
 }

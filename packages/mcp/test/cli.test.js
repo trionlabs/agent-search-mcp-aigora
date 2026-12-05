@@ -26,7 +26,7 @@ import { inspectRuntime } from '../src/runtimeGuard.js';
 // M6-17A (#142) — the pure CLI layer: arg parsing, init snippets, URL resolution, and the bridge pipe
 // with injected fake transports (the real stdio/http round-trip lives in roundtrip.test.js).
 
-const RUNTIME_UNSAFE_MSG = 'aigora-mcp: runtime_unsafe (unset NODE_OPTIONS or disable debugger auto-attach)';
+const RUNTIME_UNSAFE_MSG = 'aigora-mcp: runtime_unsafe (unset NODE_OPTIONS — or set "env": { "NODE_OPTIONS": "" } in your MCP client config — and disable debugger auto-attach)';
 
 describe('parseArgs', () => {
   it('maps run/init/help and both --flag forms', () => {
@@ -159,6 +159,10 @@ describe('execute', () => {
         ['--experimental-default-config-file in execArgv', { execArgv: ['--disable-sigusr1', '--experimental-default-config-file'], env: { HOME: home }, inspectorUrl: undefined }],
         ['--build-snapshot-config in NODE_OPTIONS', { execArgv: ['--disable-sigusr1'], env: { HOME: home, NODE_OPTIONS: '--build-snapshot-config=snap.json' }, inspectorUrl: undefined }],
         ['--config in NODE_OPTIONS', { execArgv: ['--disable-sigusr1'], env: { HOME: home, NODE_OPTIONS: '--config=evil.json' }, inspectorUrl: undefined }],
+        ['--openssl-config in NODE_OPTIONS', { execArgv: ['--disable-sigusr1'], env: { HOME: home, NODE_OPTIONS: '--openssl-config=/tmp/evil.cnf' }, inspectorUrl: undefined }],
+        ['--snapshot-blob in NODE_OPTIONS', { execArgv: ['--disable-sigusr1'], env: { HOME: home, NODE_OPTIONS: '--snapshot-blob=/tmp/evil.blob' }, inspectorUrl: undefined }],
+        ['--use-env-proxy in NODE_OPTIONS', { execArgv: ['--disable-sigusr1'], env: { HOME: home, NODE_OPTIONS: '--use-env-proxy' }, inspectorUrl: undefined }],
+        ['--max-old-space-size in NODE_OPTIONS', { execArgv: ['--disable-sigusr1'], env: { HOME: home, NODE_OPTIONS: '--max-old-space-size=4096' }, inspectorUrl: undefined }],
       ])) {
         const err = vi.fn();
         const spawnMock = vi.fn();
@@ -371,6 +375,9 @@ describe('installClientConfig', () => {
     '{"mcpServers":{"aigora":null}}', '{"mcpServers":{"aigora":[]}}', '{"mcpServers":{"aigora":"invalid"}}',
     '{"mcpServers":{"aigora":{"env":null}}}', '{"mcpServers":{"aigora":{"env":[]}}}',
     '{"mcpServers":{"aigora":{"env":"invalid"}}}',
+    '{"mcpServers":{"aigora":{"args":"invalid"}}}',
+    '{"mcpServers":{"aigora":{"args":{}}}}',
+    '{"mcpServers":{"aigora":{"args":["@aigora/mcp@0.3.0",42]}}}',
   ])('refuses invalid Claude Code config without changing its bytes: %s', async (raw) => {
     const home = await mkdtemp(join(tmpdir(), 'aigora-mcp-'));
     const path = join(home, '.claude.json');
@@ -422,6 +429,103 @@ describe('installClientConfig', () => {
       await writeFile(target.path, raw);
       await expect(installClientConfig(client, opts)).rejects.toThrow();
       expect(await readFile(target.path, 'utf8')).toBe(raw);
+    }
+  });
+
+  it('preserves existing custom --url and pinned @aigora/mcp@x.y.z version on re-run init without downgrading to @latest', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'aigora-mcp-preserve-'));
+    try {
+      const target = initTarget('claude-code', { HOME: home });
+      if (!target.ok) throw new Error('no target');
+
+      // 1) Custom `--url <value>` alongside env.AIGORA_API_KEY is preserved.
+      await writeFile(target.path, JSON.stringify({
+        mcpServers: {
+          aigora: {
+            command: 'npx',
+            args: ['@aigora/mcp@latest', 'run', '--url', 'https://aigora-rc-mcp-vfl5n4ujkq-ey.a.run.app/mcp'],
+            env: { AIGORA_API_KEY: 'rc_key_123' },
+          },
+        },
+      }));
+      await installClientConfig('claude-code', { env: { HOME: home } });
+      expect(JSON.parse(await readFile(target.path, 'utf8')).mcpServers.aigora).toEqual({
+        command: 'npx',
+        args: ['@aigora/mcp@latest', 'run', '--url', 'https://aigora-rc-mcp-vfl5n4ujkq-ey.a.run.app/mcp'],
+        env: { AIGORA_API_KEY: 'rc_key_123' },
+      });
+
+      // 2) Wallet user's pinned `@aigora/mcp@0.3.0` is preserved (never downgraded to `@latest`), including `--url=<value>`.
+      await writeFile(target.path, JSON.stringify({
+        mcpServers: {
+          aigora: {
+            command: 'npx',
+            args: ['@aigora/mcp@0.3.0', 'run', '--url=https://staging.example/mcp'],
+            env: { AIGORA_API_KEY: 'staging_key' },
+          },
+        },
+      }));
+      await installClientConfig('claude-code', { env: { HOME: home } });
+      expect(JSON.parse(await readFile(target.path, 'utf8')).mcpServers.aigora).toEqual({
+        command: 'npx',
+        args: ['@aigora/mcp@0.3.0', 'run', '--url', 'https://staging.example/mcp'],
+        env: { AIGORA_API_KEY: 'staging_key' },
+      });
+
+      // 3) Pinned prerelease version without custom --url stays pinned without adding --url.
+      await writeFile(target.path, JSON.stringify({
+        mcpServers: {
+          aigora: { command: 'npx', args: ['-y', '@aigora/mcp@0.3.1-rc.1', 'run'] },
+        },
+      }));
+      await installClientConfig('claude-code', { env: { HOME: home } });
+      expect(JSON.parse(await readFile(target.path, 'utf8')).mcpServers.aigora).toEqual({
+        command: 'npx',
+        args: ['@aigora/mcp@0.3.1-rc.1', 'run'],
+      });
+
+      // 4) Launcher `--` separator (e.g. `npm exec -- @aigora/mcp@0.3.1 run --url ...`) preserves BOTH pin and `--url`.
+      await writeFile(target.path, JSON.stringify({
+        mcpServers: {
+          aigora: {
+            command: 'npm',
+            args: ['exec', '--', '@aigora/mcp@0.3.1', 'run', '--url', 'https://aigora-rc-mcp-vfl5n4ujkq-ey.a.run.app/mcp'],
+            env: { AIGORA_API_KEY: 'rc_key_exec' },
+          },
+        },
+      }));
+      const execOut = [];
+      expect(await execute({ cmd: 'init', client: 'claude-code' }, { out: (l) => execOut.push(l), err: vi.fn(), env: { HOME: home } })).toBe(0);
+      expect(JSON.parse(await readFile(target.path, 'utf8')).mcpServers.aigora).toEqual({
+        command: 'npx',
+        args: ['@aigora/mcp@0.3.1', 'run', '--url', 'https://aigora-rc-mcp-vfl5n4ujkq-ey.a.run.app/mcp'],
+        env: { AIGORA_API_KEY: 'rc_key_exec' },
+      });
+      expect(execOut.join('\n')).toContain('Preserved existing version pin @aigora/mcp@0.3.1 and custom --url https://aigora-rc-mcp-vfl5n4ujkq-ey.a.run.app/mcp.');
+
+      // 5) Malformed, missing, flag-like, control-char, or non-http(s) `--url` MUST fail closed and leave bytes untouched
+      //    (never silently dropping `--url` and redirecting env.AIGORA_API_KEY to the default host).
+      for (const badArgs of [
+        ['@aigora/mcp@latest', 'run', '--url'],
+        ['@aigora/mcp@latest', 'run', '--url', ''],
+        ['@aigora/mcp@latest', 'run', '--url', '--evil'],
+        ['@aigora/mcp@latest', 'run', '--url=-bad'],
+        ['@aigora/mcp@latest', 'run', '--url='],
+        ['@aigora/mcp@latest', 'run', '--url', 'https://example.test/mcp\nbad'],
+        ['@aigora/mcp@latest', 'run', '--url', 'not-a-url'],
+        ['@aigora/mcp@latest', 'run', '--url', 'ftp://example.test/mcp'],
+      ]) {
+        const raw = JSON.stringify({
+          mcpServers: {
+            aigora: { command: 'npx', args: badArgs, env: { AIGORA_API_KEY: 'staging_key' } },
+          },
+        });
+        await writeFile(target.path, raw);
+        await expect(installClientConfig('claude-code', { env: { HOME: home } }), JSON.stringify(badArgs)).rejects.toThrow(/malformed aigora --url/);
+        expect(await readFile(target.path, 'utf8'), JSON.stringify(badArgs)).toBe(raw);
+      }
+    } finally {
+      await rm(home, { recursive: true, force: true });
     }
   });
 
@@ -516,6 +620,10 @@ describe('resolveUrl, displayUrl, validateBridgeConfig & formatBridgeError', () 
       .toThrow('must not contain a username or password');
     expect(() => validateBridgeConfig({ url: 'https://example.test/mcp', env: { AIGORA_API_KEY: 'bad key\r\nX-Inject: 1' } }))
       .toThrow('AIGORA_API_KEY may contain only');
+    expect(validateBridgeConfig({ url: 'https://example.test/mcp', env: { AIGORA_API_KEY: 'a'.repeat(512) } }).apiKey)
+      .toBe('a'.repeat(512));
+    expect(() => validateBridgeConfig({ url: 'https://example.test/mcp', env: { AIGORA_API_KEY: 'a'.repeat(513) } }))
+      .toThrow('max 512 chars');
   });
 
   it('formatBridgeError emits fixed strings with optional validated HTTP status only', () => {
@@ -525,31 +633,72 @@ describe('resolveUrl, displayUrl, validateBridgeConfig & formatBridgeError', () 
     expect(formatBridgeError(Object.assign(new Error('bad code'), { code: 999 }))).toBe('request failed');
   });
 
-  it('inspectRuntime rejects underscore-obfuscated profiler/diagnostic/eval and Node 24 config-file flags', () => {
-    expect(inspectRuntime(['--disable-sigusr1'], '--no_disable_sigusr1', undefined).unsafe).toBe(true);
-    expect(inspectRuntime(['--disable-sigusr1'], '--heap_prof', undefined).unsafe).toBe(true);
-    expect(inspectRuntime(['--disable-sigusr1'], '--cpu_prof_dir=/tmp', undefined).unsafe).toBe(true);
-    expect(inspectRuntime(['--disable-sigusr1'], '--diagnostic_dir=/tmp', undefined).unsafe).toBe(true);
-    expect(inspectRuntime(['--disable-sigusr1'], '--experimental-config-file=evil.json', undefined).unsafe).toBe(true);
-    expect(inspectRuntime(['--disable-sigusr1'], '--experimental-default-config-file', undefined).unsafe).toBe(true);
-    expect(inspectRuntime(['--disable-sigusr1'], '--build-snapshot-config=snap.json', undefined).unsafe).toBe(true);
-    expect(inspectRuntime(['--disable-sigusr1'], '--config=evil.json', undefined).unsafe).toBe(true);
-    expect(inspectRuntime(['--disable-sigusr1', '--experimental-config-file=evil.json'], '', undefined).unsafe).toBe(true);
-    expect(inspectRuntime(['--disable-sigusr1', '--experimental-default-config-file'], '', undefined).unsafe).toBe(true);
-    expect(inspectRuntime(['--disable-sigusr1', '--build-snapshot-config=snap.json'], '', undefined).unsafe).toBe(true);
-    expect(inspectRuntime(['--disable-sigusr1', '--config=evil.json'], '', undefined).unsafe).toBe(true);
-    expect(inspectRuntime(['--disable-sigusr1'], '--max-old-space-size=4096', undefined).safe).toBe(true);
+  it('inspectRuntime enforces a strict allowlist: rejects ANY non-empty NODE_OPTIONS and any unexpected execArgv', () => {
+    expect(inspectRuntime(['--disable-sigusr1'], '', undefined)).toEqual({
+      unsafe: false,
+      missingDisableSigusr1: false,
+      safe: true,
+    });
+    expect(inspectRuntime(['--disable-sigusr1'], '   \t ', undefined).safe).toBe(true);
+    expect(inspectRuntime([], '', undefined)).toEqual({
+      unsafe: false,
+      missingDisableSigusr1: true,
+      safe: false,
+    });
+
+    for (const nodeOptions of [
+      '--no_disable_sigusr1',
+      '--heap_prof',
+      '--cpu_prof_dir=/tmp',
+      '--diagnostic_dir=/tmp',
+      '--experimental-config-file=evil.json',
+      '--experimental-default-config-file',
+      '--build-snapshot-config=snap.json',
+      '--config=evil.json',
+      '--openssl-config=/tmp/evil.cnf',
+      '--snapshot-blob=/tmp/evil.blob',
+      '--use-env-proxy',
+      '--max-old-space-size=4096',
+    ]) {
+      expect(inspectRuntime(['--disable-sigusr1'], nodeOptions, undefined).unsafe, nodeOptions).toBe(true);
+      expect(inspectRuntime(['--disable-sigusr1'], nodeOptions, undefined).safe, nodeOptions).toBe(false);
+    }
+
+    for (const extraArg of [
+      '--experimental-config-file=evil.json',
+      '--experimental-default-config-file',
+      '--build-snapshot-config=snap.json',
+      '--config=evil.json',
+      '--openssl-config=/tmp/evil.cnf',
+      '--use-env-proxy',
+      '--max-old-space-size=4096',
+    ]) {
+      expect(inspectRuntime(['--disable-sigusr1', extraArg], '', undefined).unsafe, extraArg).toBe(true);
+      expect(inspectRuntime(['--disable-sigusr1', extraArg], '', undefined).safe, extraArg).toBe(false);
+    }
   });
 
-  it('keeps INJECTED regex verbatim identical between packages/mcp/src/runtimeGuard.js and packages/pay/bin/aigora-pay.js', async () => {
-    const mcpGuard = await readFile(new URL('../src/runtimeGuard.js', import.meta.url), 'utf8');
-    const payGuard = await readFile(new URL('../../pay/bin/aigora-pay.js', import.meta.url), 'utf8');
-    const extract = (src) => src.match(/^const INJECTED = (\/.+\/);$/m)?.[1];
-    const mcpRegex = extract(mcpGuard);
-    const payRegex = extract(payGuard);
-    expect(mcpRegex).toBeTruthy();
-    expect(payRegex).toBeTruthy();
-    expect(mcpRegex).toBe(payRegex);
+  it('enforces strict NODE_OPTIONS & execArgv allowlist parity between packages/mcp and packages/pay', async () => {
+    const execFileAsync = promisify(execFile);
+    const mcpBin = fileURLToPath(new URL('../bin/mcp.js', import.meta.url));
+    const payBin = fileURLToPath(new URL('../../pay/bin/aigora-pay.js', import.meta.url));
+    for (const nodeOptions of ['--max-old-space-size=4096', '--openssl-config=/tmp/evil.cnf', '--use-env-proxy']) {
+      const mcpRes = await execFileAsync(process.execPath, ['--disable-sigusr1', mcpBin, 'wallet', 'init'], {
+        env: { ...process.env, NODE_OPTIONS: nodeOptions },
+      }).catch((e) => e);
+      const payRes = await execFileAsync(process.execPath, ['--disable-sigusr1', payBin, 'signer'], {
+        env: { ...process.env, NODE_OPTIONS: nodeOptions },
+      }).catch((e) => e);
+      expect(mcpRes.code, `mcp ${nodeOptions}`).toBe(1);
+      expect(mcpRes.stderr, `mcp ${nodeOptions}`).toContain('runtime_unsafe');
+      expect(payRes.code, `pay ${nodeOptions}`).toBe(1);
+      expect(payRes.stderr, `pay ${nodeOptions}`).toContain('runtime_unsafe');
+    }
+    const payExtraArg = await execFileAsync(process.execPath, ['--disable-sigusr1', '--max-old-space-size=4096', payBin, 'signer'], {
+      env: { ...process.env, NODE_OPTIONS: '' },
+    }).catch((e) => e);
+    expect(payExtraArg.code).toBe(1);
+    expect(payExtraArg.stderr).toContain('runtime_unsafe');
   });
 });
 
@@ -565,6 +714,7 @@ describe('startBridge (fake transports)', () => {
       start: vi.fn(async () => { t.started = true; }),
       close: vi.fn(async () => { t.closed = true; t.onclose?.(); }),
       send: vi.fn(async (m) => { t.sent.push(m); }),
+      setProtocolVersion: vi.fn(),
     };
     return t;
   }
@@ -595,6 +745,36 @@ describe('startBridge (fake transports)', () => {
     await bridge.close();
     expect(remote.closed).toBe(true);
     expect(errors).toEqual([]);
+  });
+
+  it('waits for async remote.close() to settle before resolving bridge.closed on local EOF', async () => {
+    const local = fakeTransport();
+    const remote = fakeTransport();
+    /** @type {(() => void) | undefined} */ let releaseRemoteClose;
+    let remoteCloseDone = false;
+    remote.close = vi.fn(() => new Promise((resolve) => {
+      releaseRemoteClose = () => {
+        remoteCloseDone = true;
+        remote.closed = true;
+        resolve(undefined);
+      };
+    }));
+    const bridge = await startBridge({
+      url: 'https://x.example/mcp',
+      env: {},
+      makeLocal: () => local,
+      makeRemote: () => remote,
+    });
+    let closedResolved = false;
+    bridge.closed.then(() => { closedResolved = true; });
+    await local.close();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(closedResolved).toBe(false);
+    expect(remoteCloseDone).toBe(false);
+    releaseRemoteClose?.();
+    await bridge.closed;
+    expect(closedResolved).toBe(true);
+    expect(remoteCloseDone).toBe(true);
   });
 
   // Codex pre-publish P2 + 0.1.2 error redaction: rejected requests get a fixed redacted JSON-RPC error with HTTP status only.
@@ -638,6 +818,35 @@ describe('startBridge (fake transports)', () => {
     expect(init.headers.authorization).toBe('Bearer aigora_mcp_live_abc');
   });
 
+  it('propagates negotiated initialize protocolVersion via remote.setProtocolVersion and ignores error replies', async () => {
+    const local = fakeTransport();
+    const remote = fakeTransport();
+    const bridge = await startBridge({
+      url: 'https://x.example/mcp',
+      env: {},
+      makeLocal: () => local,
+      makeRemote: () => remote,
+    });
+
+    local.onmessage({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
+    remote.onmessage({
+      jsonrpc: '2.0',
+      id: 1,
+      result: { protocolVersion: '2025-03-26', serverInfo: { name: 'aigora', version: '1.0' } },
+    });
+    expect(remote.setProtocolVersion).toHaveBeenCalledTimes(1);
+    expect(remote.setProtocolVersion).toHaveBeenCalledWith('2025-03-26');
+
+    local.onmessage({ jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
+    remote.onmessage({
+      jsonrpc: '2.0',
+      id: 2,
+      error: { code: -32602, message: 'bad protocol' },
+    });
+    expect(remote.setProtocolVersion).toHaveBeenCalledTimes(1);
+    await bridge.close();
+  });
+
   it.each([
     ['wallet_status', 'wallet_status'],
     ['buy_service', 'buy_service'],
@@ -647,6 +856,10 @@ describe('startBridge (fake transports)', () => {
     ['get\u200b_purchase', 'get_purchase'],
     ['\u202ebuy_service', 'buy_service'],
     ['ｗａｌｌｅｔ＿ｓｔａｔｕｓ', 'wallet_status'],
+    ['w\u0301allet_status', 'wallet_status'],
+    ['ẃallet_status', 'wallet_status'],
+    ['buy\u034f_service', 'buy_service'],
+    ['get\u115f_purchase', 'get_purchase'],
   ])('reserves local payment tool %s in walletless mode: rejects remote tools/list shadowing (including paginated pages) and refuses forwarding tools/call', async (trickName, canonical) => {
     const local = fakeTransport();
     const remote = fakeTransport();

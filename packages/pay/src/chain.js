@@ -38,17 +38,28 @@ export const LEGACY_ROWS = Object.freeze({
   'celo-mainnet-trial': Object.freeze({ ...MAINNET, name: 'celo-mainnet-trial' }),
 });
 
-/** Current ERC-8004 registration reads over a host-supplied read-only client (5 s per read). */
+/** @typedef {{ name: string, label: string, chainId: number, identityRegistry: string, usdc: string, rpcUrl: string, mcpUrl: string, selfRegistry?: string, facilitatorUrl?: string }} NetworkRow */
+
+/** Current ERC-8004 registration reads over a host-supplied read-only client (5 s per read).
+ * @param {any} client
+ * @param {() => number} [now]
+ * @param {NetworkRow} [row] */
 export const registrationReader = (client, now = Date.now, row = ROW) => createDirectRegistrationReader({ client, chain: row, now });
 
 /** Bounded RPC read timeout strictly below directContinuation's 4 s hostRead timeout so stalled RPCs report rpc_unavailable. */
 export const RPC_TIMEOUT_MS = 3_000;
 
-/** A read-only client for the row's public Forno RPC; no Aigora credential (AD-188 §4). */
+/** A read-only client for the row's public Forno RPC; no Aigora credential (AD-188 §4).
+ * @param {NetworkRow} [row]
+ * @param {{ timeout?: number }} [opts] */
 export const publicClient = (row = ROW, { timeout = RPC_TIMEOUT_MS } = {}) =>
   createPublicClient({ transport: http(row.rpcUrl, { timeout, retryCount: 0 }) });
 
-/** The wallet's USDC balance at latest as an atomic decimal string, or null when the RPC fails, times out, or is aborted. */
+/** The wallet's USDC balance at latest as an atomic decimal string, or null when the RPC fails, times out, or is aborted.
+ * @param {any} client
+ * @param {string} wallet
+ * @param {NetworkRow} [row]
+ * @param {{ signal?: AbortSignal, timeoutMs?: number }} [opts] */
 export async function usdcBalance(client, wallet, row = ROW, { signal = undefined, timeoutMs = RPC_TIMEOUT_MS } = {}) {
   if (!client || typeof client.readContract !== 'function' || signal?.aborted) return null;
   const boundedTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : RPC_TIMEOUT_MS;

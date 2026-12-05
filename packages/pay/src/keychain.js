@@ -56,6 +56,7 @@ const exec = (bin, args, input = '', timeoutMs = 60_000) => new Promise((resolve
   child.stdin.end(input);
 });
 
+/** @param {string} cmd @param {string} [platform] */
 function isSafeAbsoluteBin(cmd, platform = process.platform) {
   if (typeof cmd !== 'string' || !cmd || /[\0\r\n]/.test(cmd)) return false;
   return platform === 'win32' ? /^[A-Za-z]:\\/.test(cmd) : isAbsolute(cmd);
@@ -70,6 +71,7 @@ function defaultHasCommand(cmd, _env = {}, platform = process.platform) {
   } catch { return false; }
 }
 
+/** @param {{ secretToolBin?: string, env?: Record<string, string | undefined>, hasCommand?: Function, platform?: string, requireExecutable?: boolean }} [opts] */
 function resolveLinuxSecretToolBin({ secretToolBin = undefined, env = {}, hasCommand = defaultHasCommand, platform = process.platform, requireExecutable = true } = {}) {
   if (secretToolBin !== undefined) {
     if (!isSafeAbsoluteBin(secretToolBin, platform)) return null;
@@ -195,6 +197,7 @@ const DPAPI_UNPROTECT_PS = [
   '[Console]::Out.WriteLine($enc.GetString($raw))',
 ].join(' ');
 
+/** @param {{ platform?: string, env?: Record<string, string | undefined>, dir?: string, bin?: string, keychain?: string, backend?: string, secretToolBin?: string, powershellBin?: string, hasCommand?: Function }} opts */
 function resolveBackend({ platform = process.platform, env = {}, dir, bin, keychain, backend, secretToolBin = undefined,
   powershellBin = undefined, hasCommand = defaultHasCommand }) {
   if (backend) return backend;
@@ -312,7 +315,8 @@ export function createKeyStore(options = {}) {
       deleteCommand: () => `Remove-Item -LiteralPath ${psQuote(dpapiPath)}`,
     },
     file: {
-      async add(item, key, { passphrase, exclusive } = {}) {
+      /** @param {any} item @param {string} key @param {{ passphrase?: string, exclusive?: boolean }} [opts] */
+      async add(item, key, { passphrase = undefined, exclusive = undefined } = {}) {
         let secret = passphrase;
         try {
           if (secret === undefined) {
@@ -323,7 +327,8 @@ export function createKeyStore(options = {}) {
           writeAtomicPrivate(keystorePath, JSON.stringify(record), { exclusive: exclusive === true });
         } finally { secret = null; }
       },
-      async read(item, { passphrase } = {}) {
+      /** @param {any} item @param {{ passphrase?: string }} [opts] */
+      async read(item, { passphrase = undefined } = {}) {
         if (!assertSafeFile(keystorePath, 0o600)) fail('wallet_not_set_up');
         if (runWin32PathCheck) await assertWin32Paths([dirname(keystorePath), keystorePath], env);
         let record;

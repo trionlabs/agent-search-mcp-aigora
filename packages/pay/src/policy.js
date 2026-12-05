@@ -140,7 +140,7 @@ export function walletStop(policy, snapshot, row, payment) {
 
 /** The ordered decision table: the first matching stop, else every matching ask, else auto.
  * Inputs come only from the policy bytes, the ledger snapshot, `details`/`quote` and the per-call context. */
-export function decide({ policy, snapshot, row, kind, details, quote, context, profiles, now }) {
+export function decide({ policy, snapshot, row, kind, details = undefined, quote = undefined, context, profiles, now }) {
   const stop = (code, extra = {}) => ({ result: 'stop', code, ...extra });
   const s123 = walletStop(policy, snapshot, row, kind === 'payment');
   if (s123) return stop(s123);
@@ -151,7 +151,7 @@ export function decide({ policy, snapshot, row, kind, details, quote, context, p
   const amount = maybe(c.amount);
   if (amount === null) return stop('policy_invalid');
   if (now < p.validFromMs || now >= p.validUntilMs) {
-    if (ON_WINDOW_END !== 'ask') return stop('policy_expired');
+    if (String(ON_WINDOW_END) !== 'ask') return stop('policy_expired');
     asks.push('policy_expired');
   }
   if (row.chainId === 42220 && !(context.selfAgent?.idVerified === true && context.selfAgent?.registryListed === true)) {
@@ -162,7 +162,7 @@ export function decide({ policy, snapshot, row, kind, details, quote, context, p
   }
   const listed = maybe(context.listedPriceAtomic), terms = details?.terms ?? quote;
   if (!listed || listed !== amount || (terms && maybe(terms.amount) !== listed)) {
-    if (ON_PRICE_MISMATCH !== 'ask') return stop('price_mismatch');
+    if (String(ON_PRICE_MISMATCH) !== 'ask') return stop('price_mismatch');
     asks.push('price_mismatch');
   }
   if (money(snapshot.spentDayAtomic) + amount > money(p.caps.dailyAtomic)) return stop('daily_cap_reached');
@@ -213,9 +213,14 @@ export function withBalance(view, balanceAtomic) {
   return { ...view, balance: sixDecimals(balance), ...(balance > money(CAPS.totalAtomic) ? { warning: 'balance_above_5_usdc' } : {}) };
 }
 
-/** Ledger callback for markSigned: S1–S3 again at the last mile, on the policy's own row; a freeze always wins. */
-export const recheck = rows => ({ policyBytes, snapshot, now }) => {
+/** Ledger callback for markSigned / markAttested: S1–S3 again at the last mile on the policy's own row;
+ * a freeze always wins, and signing additionally requires the active policy validity window. */
+export const recheck = (rows, { requireActiveWindow = true } = {}) => ({ policyBytes, snapshot, now }) => {
   const policy = readPolicy(policyBytes);
   const code = walletStop(policy, snapshot(query(policy.value, undefined, now)), rows[policy.value?.network], true);
-  return code ? { result: 'stop', code } : { result: 'auto', wallet: policy.value.wallet, chainId: policy.value.chainId };
+  if (code) return { result: 'stop', code };
+  if (requireActiveWindow && (now < policy.value.validFromMs || now >= policy.value.validUntilMs)) {
+    return { result: 'stop', code: 'policy_expired' };
+  }
+  return { result: 'auto', wallet: policy.value.wallet, chainId: policy.value.chainId, policySha256: policy.sha256 };
 };

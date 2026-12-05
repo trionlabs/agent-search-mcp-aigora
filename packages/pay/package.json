@@ -12,7 +12,8 @@
     "aigora-pay": "bin/aigora-pay.js"
   },
   "scripts": {
-    "test": "vitest run"
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@aigora/sdk": "file:../sdk",
@@ -21,6 +22,8 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@types/node": "24.19.2",
+    "typescript": "5.9.3",
     "vitest": "4.1.12"
   }
 }

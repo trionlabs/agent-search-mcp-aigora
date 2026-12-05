@@ -12,7 +12,8 @@ import { readPolicy, recheck } from './policy.js';
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 // Only these codes leave the process; anything else becomes signer_error, so no key text can escape.
 const CODES = new Set(['wallet_not_set_up', 'wallet_locked', 'typed_data_refused', 'reservation_mismatch',
-  'wallet_frozen', 'policy_invalid', 'policy_untrusted', 'network_unsupported', 'op_unsupported', 'storage_path_unsafe']);
+  'wallet_frozen', 'policy_invalid', 'policy_untrusted', 'policy_changed', 'policy_expired',
+  'network_unsupported', 'op_unsupported', 'storage_path_unsafe']);
 const FIELDS = JSON.stringify([{ name: 'from', type: 'address' }, { name: 'to', type: 'address' }, { name: 'value', type: 'uint256' },
   { name: 'validAfter', type: 'uint256' }, { name: 'validBefore', type: 'uint256' }, { name: 'nonce', type: 'bytes32' }]);
 const RECEIPT_FEEDBACK_FIELDS = JSON.stringify([
@@ -171,25 +172,31 @@ export function createSigner({ dir = payDir(), keyStore = undefined, env = undef
         serviceDocId: attestation.message.serviceDocId,
         registryAgentId: String(attestation.message.agentId),
         paymentTxHash: attestation.message.paymentTxHash,
-      }, recheck(rows));
+      }, recheck(rows, { requireActiveWindow: false }));
       return { signature: await cached.account.signTypedData(attestation) };
     },
     close() { ledger?.close(); ledger = null; cached = null; },
   };
 }
 
-/** Serve line-JSON requests `{id, op, ...}` until stdin closes. Replies carry `ok` and a result or a code. */
-export function runSigner(signer = createSigner(), input = process.stdin, output = process.stdout) {
+/** Serve line-JSON requests `{id, op, ...}` sequentially until stdin closes; never close ledger mid-op on EOF. */
+export async function runSigner(signer = createSigner(), input = process.stdin, output = process.stdout) {
   const lines = createInterface({ input, crlfDelay: Infinity });
-  lines.on('line', async line => {
-    let id = null, reply;
-    try {
-      const request = JSON.parse(line);
-      id = Number.isSafeInteger(request?.id) ? request.id : null;
-      if (!['unlock', 'presence', 'sign', 'attestReceipt'].includes(request?.op)) fail('op_unsupported');
-      reply = { id, ok: true, ...await signer[request.op](request) };
-    } catch (error) { reply = { id, ok: false, code: CODES.has(error?.code) ? error.code : 'signer_error' }; }
-    output.write(`${JSON.stringify(reply)}\n`);
-  });
-  return new Promise(resolve => lines.once('close', () => { signer.close(); resolve(); }));
+  try {
+    for await (const line of lines) {
+      let id = null, reply;
+      try {
+        const request = JSON.parse(line);
+        id = Number.isSafeInteger(request?.id) ? request.id : null;
+        if (!['unlock', 'presence', 'sign', 'attestReceipt'].includes(request?.op)) fail('op_unsupported');
+        reply = { id, ok: true, ...await signer[request.op](request) };
+      } catch (error) {
+        reply = { id, ok: false, code: CODES.has(error?.code) ? error.code : 'signer_error' };
+      }
+      output.write(`${JSON.stringify(reply)}\n`);
+    }
+  } finally {
+    lines.close();
+    signer.close();
+  }
 }

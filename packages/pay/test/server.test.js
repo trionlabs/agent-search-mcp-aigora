@@ -11,7 +11,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { celoSepolia } from 'viem/chains';
-import { LINUX_XDG_OPEN_PATHS, apiKeyForRow, createSelection, createServer, openBrowserFor, revalidator, rowMcp, sanitizeDisplayText, scrubSignerEnv, signerClient } from '../src/server.js';
+import { PassThrough } from 'node:stream';
+import { LINUX_XDG_OPEN_PATHS, apiKeyForRow, createSelection, createServer, openBrowserFor, revalidator, rowMcp, sanitizeDisplayText, scrubSignerEnv, signerClient, validApiKey } from '../src/server.js';
 import { MAINNET, ROW } from '../src/chain.js';
 import { CLIENTS, REFUSED_CLIENTS } from '../src/config.js';
 import { decide, evaluate, fingerprint, readPolicy } from '../src/policy.js';
@@ -137,13 +138,18 @@ describe('Story 1.1: inert server', () => {
       [[bin, 'wallet', 'create'], {}],
       [['--disable-sigusr1', bin, 'unfreeze'], { NODE_OPTIONS: '--inspect-port=0' }],
       [['--disable-sigusr1', '--inspect-port=0', bin, 'caps'], {}],
-      // Expanded AD-15 profiler/diagnostic/report/no-disable-sigusr1 flags allowed in NODE_OPTIONS by Node 24.
+      // Strict AD-15 allowlist rejects ANY non-empty NODE_OPTIONS or extra execArgv (including Node 24 openssl/snapshot/proxy/heap flags).
       [['--disable-sigusr1', bin, 'serve'], { NODE_OPTIONS: '--heapsnapshot-signal=SIGUSR2' }],
       [['--disable-sigusr1', bin, 'serve'], { NODE_OPTIONS: '--heap-prof' }],
       [['--disable-sigusr1', bin, 'serve'], { NODE_OPTIONS: '--cpu-prof' }],
       [['--disable-sigusr1', bin, 'serve'], { NODE_OPTIONS: '--diagnostic-dir=/tmp' }],
       [['--disable-sigusr1', bin, 'serve'], { NODE_OPTIONS: '--report-on-signal' }],
       [['--disable-sigusr1', bin, 'serve'], { NODE_OPTIONS: '--no-disable-sigusr1' }],
+      [['--disable-sigusr1', bin, 'serve'], { NODE_OPTIONS: '--openssl-config=/tmp/nonexistent.cnf' }],
+      [['--disable-sigusr1', bin, 'serve'], { NODE_OPTIONS: '--use-env-proxy' }],
+      [['--disable-sigusr1', bin, 'serve'], { NODE_OPTIONS: '--dns-result-order=ipv4first' }],
+      [['--disable-sigusr1', bin, 'serve'], { NODE_OPTIONS: '--max-old-space-size=4096' }],
+      [['--disable-sigusr1', '--max-old-space-size=4096', bin, 'serve'], {}],
     ];
     for (const [args, env] of cases) {
       const runDir = home();
@@ -152,14 +158,11 @@ describe('Story 1.1: inert server', () => {
       expect(failure.stdout).toBe('');
       expect(failure.stderr).toContain('runtime_unsafe');
     }
-    // Verify aigora-pay.js INJECTED regex also explicitly covers debug/test/eval/print flags (in addition to Node refusing them in NODE_OPTIONS).
+    // Verify aigora-pay.js uses strict allowlist rather than a bypassable INJECTED denylist regex.
     const binSrc = readFileSync(bin, 'utf8');
-    const injectedMatch = binSrc.match(/const INJECTED = (\/.+\/);/);
-    expect(injectedMatch).toBeTruthy();
-    const injectedRe = new RegExp(injectedMatch[1].slice(1, -1));
-    for (const flag of ['--debug', '--debug-port=9229', '--test', '--test-reporter=spec', '-e', '--eval=1', '-p', '--print=1']) {
-      expect(injectedRe.test(flag), flag).toBe(true);
-    }
+    expect(binSrc).not.toContain('const INJECTED');
+    expect(binSrc).toContain('hasNodeOptions');
+    expect(binSrc).toContain('hasUnexpectedExecArgv');
     // Read-only standalone status stays unguarded even when NODE_OPTIONS carries an inspector flag.
     const statusOk = await run(process.execPath, [bin, 'status'], { env: cleanEnv({ HOME: home(), NODE_OPTIONS: '--inspect-port=0' }), timeout: 10_000 });
     expect(JSON.parse(statusOk.stdout)).toEqual({ code: 'wallet_not_set_up' });
@@ -192,7 +195,7 @@ describe('Story 1.1: inert server', () => {
     const manifest = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8'));
     expect(manifest).toMatchObject({ private: true, engines: { node: '24.x' }, bin: { 'aigora-pay': 'bin/aigora-pay.js' } });
     expect(manifest.dependencies).toEqual({ '@aigora/sdk': 'file:../sdk', '@modelcontextprotocol/sdk': '1.32.2', viem: '2.58.10', zod: '4.6.7' });
-    expect(manifest.devDependencies).toEqual({ vitest: '4.1.12' });
+    expect(manifest.devDependencies).toEqual({ '@types/node': '24.19.2', typescript: '5.9.3', vitest: '4.1.12' });
     const lock = JSON.parse(readFileSync(join(pkg, 'package-lock.json'), 'utf8'));
     expect(lock.packages[''].dependencies).toEqual(manifest.dependencies);
     for (const [name, version] of Object.entries({ ...manifest.dependencies, ...manifest.devDependencies })) {
@@ -878,5 +881,270 @@ describe('Provisional AD-405: live curated catalog, client admission, targetOf &
     expect(signer.presence).toHaveBeenCalledWith(pass);
     expect(signer.sign).toHaveBeenCalledTimes(1);
     await srv.close();
+  });
+
+  it('hardens signerClient IPC against stdin EPIPE and prevents stale child exits from clobbering a restarted child', async () => {
+    const procs = [];
+    const makeProc = () => {
+      const proc = new EventEmitter();
+      proc.stdin = new PassThrough();
+      proc.stdout = new PassThrough();
+      procs.push(proc);
+      return proc;
+    };
+    const client = signerClient(['fake-signer'], { spawnProc: makeProc });
+    // 1. EPIPE emitted on proc1.stdin fails the pending request cleanly without crashing the process.
+    const req1 = client.unlock();
+    expect(procs).toHaveLength(1);
+    const proc1 = procs[0];
+    proc1.stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+    await expect(req1).rejects.toMatchObject({ code: 'signer_unavailable' });
+
+    // 2. Starting a second request spawns proc2; a delayed 'exit' from stale proc1 MUST NOT clobber proc2!
+    const req2 = client.unlock();
+    expect(procs).toHaveLength(2);
+    const proc2 = procs[1];
+    proc1.emit('exit', 1, null);
+    proc2.stdout.write(`${JSON.stringify({ id: 2, ok: true })}\n`);
+    await expect(req2).resolves.toBeUndefined();
+
+    // 3. close() rejects in-flight requests cleanly, ends proc2.stdin, and rejects any subsequent requests without respawning (fable L4).
+    const req3 = client.presence();
+    client.close();
+    await expect(req3).rejects.toMatchObject({ code: 'signer_unavailable' });
+    await expect(client.unlock()).rejects.toMatchObject({ code: 'signer_unavailable' });
+    expect(procs).toHaveLength(2);
+  });
+
+  it('closes opened selection MCP clients and SDK store cleanly in server.close() and exports validApiKey', async () => {
+    expect(validApiKey('  ag_live_123-abc  ')).toBe('ag_live_123-abc');
+    expect(validApiKey('bad key with spaces')).toBeNull();
+
+    const dir = home();
+    seed(payDir(dir), policy(), { now: () => NOW }).close();
+    const sepoliaClose = vi.fn(async () => {});
+    const mainnetClose = vi.fn(async () => {});
+    const fixture = seller({ now: () => NOW });
+    const select = createSelection({
+      mcp: { ...fixture.mcp, close: sepoliaClose },
+      rpc: fixture.rpc,
+      readPublicDocument: fixture.readPublicDocument,
+      profiles: PROFILES,
+      now: () => NOW,
+    });
+    const mainnetSelect = createSelection({
+      row: MAINNET,
+      mcp: { ...fixture.mcp, close: mainnetClose },
+      rpc: fixture.rpc,
+      readPublicDocument: fixture.readPublicDocument,
+      profiles: PROFILES,
+      now: () => NOW,
+    });
+    const srv = createServer({
+      home: dir,
+      rpc: fixture.rpc,
+      select,
+      mainnet: { rpc: fixture.rpc, select: mainnetSelect },
+      signer: { unlock: vi.fn(async () => {}), sign: vi.fn(async () => `0x${'1'.repeat(130)}`), presence: vi.fn(async () => true) },
+      profiles: PROFILES,
+      now: () => NOW,
+    });
+    const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'claude-code', version: '0' });
+    await Promise.all([srv.connect(serverSide), client.connect(clientSide)]);
+    // Trigger store initialization via get_purchase (no payment needed).
+    await call(client, 'get_purchase', { ...fixture.reference, input: { url: result.url } });
+    await srv.close();
+    expect(sepoliaClose).toHaveBeenCalledTimes(1);
+    expect(mainnetClose).toHaveBeenCalledTimes(1);
+
+    // rowMcp().close() is idempotent and refuses post-close callTool (fable L3).
+    const rm = rowMcp(ROW, 'ag_test_123');
+    const c1 = rm.close();
+    const c2 = rm.close();
+    expect(c2).toBe(c1);
+    await expect(c1).resolves.toBeUndefined();
+    await expect(rm.callTool({ name: 'get_agent_profile', arguments: {} })).rejects.toThrow('mcp_closed');
+  });
+
+  it('Owner Q4 amendment: deduplicates concurrent OS keystore unlocks, recovers after signer restart, and triggers 0 unlocks on stopped calls', async () => {
+    const dir = home();
+    const ledger = seed(payDir(dir), policy(), { now: () => NOW });
+    const fixture = seller({ now: () => NOW });
+    const select = createSelection({ mcp: fixture.mcp, rpc: fixture.rpc, readPublicDocument: fixture.readPublicDocument, profiles: PROFILES, now: () => NOW });
+    const declared = fixture.card.seller_declaration.payment;
+    ledger.approve({ wallet: WALLET, seller: fixture.reference.agentDocId, alias: ALIAS, fingerprint: fingerprint(candidate()) });
+
+    let releaseUnlock = () => {};
+    let unlockCalls = 0;
+    const signer = {
+      unlock: vi.fn(async () => {
+        unlockCalls += 1;
+        if (unlockCalls === 1) throw Object.assign(new Error('denied at start'), { code: 'wallet_locked' });
+        if (unlockCalls === 2) await new Promise(r => { releaseUnlock = r; });
+      }),
+      presence: vi.fn(async () => true),
+      sign: vi.fn()
+        .mockResolvedValueOnce(`0x${'1'.repeat(130)}`)
+        .mockResolvedValueOnce(`0x${'1'.repeat(130)}`)
+        .mockRejectedValueOnce(Object.assign(new Error('signer restarted'), { code: 'signer_unavailable' }))
+        .mockResolvedValue(`0x${'1'.repeat(130)}`),
+    };
+    const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'claude-code', version: '0' });
+    const srv = createServer({
+      home: dir,
+      rpc: fixture.rpc,
+      select,
+      profiles: PROFILES,
+      signer,
+      fetchImpl: vi.fn(async (_url, init) => {
+        const body = JSON.parse(init.body);
+        if (init.headers?.['payment-signature']) {
+          return delivered(body.request_id, 'canonical_receipt', { ...result, url: body.url });
+        }
+        return paymentRequired(challenge({ ...candidate(), amount: declared.amount_atomic, payTo: declared.pay_to }));
+      }),
+      now: () => NOW,
+    });
+    await Promise.all([srv.connect(serverSide), client.connect(clientSide)]);
+    // 1. Startup unlock denied -> returns false.
+    expect(await srv.startUnlock()).toBe(false);
+    expect(unlockCalls).toBe(1);
+
+    // 2. Frozen wallet buy_service and wallet_status trigger 0 extra unlock attempts.
+    ledger.setFrozen(WALLET, true);
+    expect(await call(client, 'wallet_status')).toMatchObject({ frozen: true });
+    expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: `${result.url}?frozen=1` } })).toMatchObject({ code: 'wallet_frozen' });
+    expect(unlockCalls).toBe(1);
+    ledger.setFrozen(WALLET, false);
+
+    // 3. Two concurrent buy_service calls share ONE single OS keystore retry unlock (deduped) and both deliver.
+    const p1 = call(client, 'buy_service', { ...fixture.reference, input: { url: `${result.url}?os=1` } });
+    const p2 = call(client, 'buy_service', { ...fixture.reference, input: { url: `${result.url}?os=2` } });
+    await vi.waitFor(() => expect(unlockCalls).toBe(2));
+    releaseUnlock();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(unlockCalls).toBe(2);
+    expect(r1).toMatchObject({ state: 'delivered' });
+    expect(r2).toMatchObject({ state: 'delivered' });
+
+    // 4. Mid-sign signer_unavailable clears osUnlocked so the next buy_service cleanly re-unlocks and delivers!
+    const r3 = await call(client, 'buy_service', { ...fixture.reference, input: { url: `${result.url}?os=3` } });
+    expect(r3).toMatchObject({ code: 'reconciliation_required' });
+    const r4 = await call(client, 'buy_service', { ...fixture.reference, input: { url: `${result.url}?os=4` } });
+    expect(r4).toMatchObject({ state: 'delivered' });
+    expect(unlockCalls).toBe(3);
+
+    ledger.close();
+    await srv.close();
+  });
+
+  it('clears cached unlock on idle signerClient exit so retrying the same input succeeds without reconciliation_required (#258 3/3 HIGH)', async () => {
+    const dir = home();
+    const ledger = seed(payDir(dir), policy(), { now: () => NOW });
+    const fixture = seller({ now: () => NOW });
+    const select = createSelection({ mcp: fixture.mcp, rpc: fixture.rpc, readPublicDocument: fixture.readPublicDocument, profiles: PROFILES, now: () => NOW });
+    const declared = fixture.card.seller_declaration.payment;
+    ledger.approve({ wallet: WALLET, seller: fixture.reference.agentDocId, alias: ALIAS, fingerprint: fingerprint(candidate()) });
+
+    // Real signerClient backed by fake child processes so we can kill proc1 while idle!
+    const procs = [];
+    const unlocksPerProc = [];
+    let signCalls = 0;
+    const spawnFakeSigner = () => {
+      const proc = new EventEmitter();
+      const idx = procs.length;
+      unlocksPerProc.push(0);
+      let unlocked = false;
+      proc.stdout = new PassThrough();
+      proc.stdin = new PassThrough();
+      let buf = '';
+      proc.stdin.on('data', chunk => {
+        buf += String(chunk);
+        const lines = buf.split('\n');
+        buf = lines.pop() ?? '';
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const req = JSON.parse(line);
+          if (req.op === 'unlock') {
+            unlocked = true;
+            unlocksPerProc[idx] += 1;
+            proc.stdout.write(`${JSON.stringify({ id: req.id, ok: true })}\n`);
+          } else if (req.op === 'sign') {
+            if (!unlocked) {
+              proc.stdout.write(`${JSON.stringify({ id: req.id, ok: false, code: 'wallet_locked' })}\n`);
+            } else {
+              signCalls += 1;
+              proc.stdout.write(`${JSON.stringify({ id: req.id, ok: true, signature: `0x${'1'.repeat(130)}` })}\n`);
+            }
+          }
+        }
+      });
+      procs.push(proc);
+      return proc;
+    };
+    const signer = signerClient(['fake-signer'], { spawnProc: spawnFakeSigner });
+    const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'claude-code', version: '0' });
+    const srv = createServer({
+      home: dir,
+      rpc: fixture.rpc,
+      select,
+      profiles: PROFILES,
+      signer,
+      fetchImpl: vi.fn(async (_url, init) => {
+        const body = JSON.parse(init.body);
+        if (init.headers?.['payment-signature']) {
+          return delivered(body.request_id, 'canonical_receipt', { ...result, url: body.url });
+        }
+        return paymentRequired(challenge({ ...candidate(), amount: declared.amount_atomic, payTo: declared.pay_to }));
+      }),
+      now: () => NOW,
+    });
+    await Promise.all([srv.connect(serverSide), client.connect(clientSide)]);
+
+    // 1. Startup unlock spawns and unlocks proc1.
+    expect(await srv.startUnlock()).toBe(true);
+    expect(procs).toHaveLength(1);
+    expect(unlocksPerProc[0]).toBe(1);
+
+    // 2. proc1 dies while idle BEFORE any buy_service call.
+    procs[0].emit('exit', 1, null);
+
+    // 3. Next buy_service detects the disconnect BEFORE prepare/pay, respawns & unlocks proc2, and delivers cleanly with 1 signature!
+    const sameInput = { url: `${result.url}?idle-exit=1` };
+    const bought = await call(client, 'buy_service', { ...fixture.reference, input: sameInput });
+    expect(bought).toMatchObject({ state: 'delivered', payment: 'canonical' });
+    expect(procs).toHaveLength(2);
+    expect(unlocksPerProc[1]).toBe(1);
+    expect(signCalls).toBe(1);
+
+    signer.close();
+    ledger.close();
+    await srv.close();
+  });
+
+  it('does not prompt OS keychain on startUnlock when wallet is already frozen or outside its policy validity window (#258 astra #5)', async () => {
+    // 1. Pre-frozen wallet -> startUnlock returns null with 0 signer.unlock calls.
+    const frozenDir = home();
+    const frozenLedger = seed(payDir(frozenDir), policy(), { now: () => NOW });
+    frozenLedger.setFrozen(WALLET, true);
+    frozenLedger.close();
+    const frozenSigner = { unlock: vi.fn(async () => {}), sign: vi.fn(), presence: vi.fn() };
+    const frozenSrv = createServer({ home: frozenDir, signer: frozenSigner, now: () => NOW });
+    expect(frozenSrv.startUnlock()).toBeNull();
+    expect(frozenSigner.unlock).not.toHaveBeenCalled();
+    await frozenSrv.close();
+
+    // 2. Pre-expired wallet -> startUnlock returns null with 0 signer.unlock calls.
+    const expiredDir = home();
+    const p = policy();
+    seed(payDir(expiredDir), p, { now: () => NOW }).close();
+    const expiredSigner = { unlock: vi.fn(async () => {}), sign: vi.fn(), presence: vi.fn() };
+    const expiredSrv = createServer({ home: expiredDir, signer: expiredSigner, now: () => p.validUntilMs });
+    expect(expiredSrv.startUnlock()).toBeNull();
+    expect(expiredSigner.unlock).not.toHaveBeenCalled();
+    await expiredSrv.close();
   });
 });

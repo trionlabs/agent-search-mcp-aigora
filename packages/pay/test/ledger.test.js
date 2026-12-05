@@ -178,6 +178,24 @@ describe('markSigned()', () => {
     writeFileSync(join(dir, 'policy.json'), bytes(policy({ burst: { count: 1, windowSeconds: 60 } })));
     expect(() => ledger.markSigned(signing(rowId), recheck(ROWS))).toThrow('policy_untrusted');
   });
+  it('refuses markSigned with policy_changed when trusted policy changes mid-approval', () => {
+    const { dir, ledger } = open();
+    const { rowId } = ledger.reserve(evaluate(input()), record({ human: true }));
+    const tightened = policy({ caps: { perCallAtomic: '10000', dailyAtomic: '100000', totalAtomic: '1000000' } });
+    ledger.writePolicy({ wallet: WALLET, bytes: bytes(tightened) });
+    expect(() => ledger.markSigned(signing(rowId), recheck(ROWS))).toThrow('policy_changed');
+    expect(rows(dir)[0].status).toBe('approved');
+  });
+  it('refuses markSigned with policy_expired when policy validity window has passed or has not started', () => {
+    const { dir, ledger } = open();
+    const { rowId } = ledger.reserve(evaluate(input()), record({ human: true }));
+    const p = policy();
+    clock = p.validUntilMs;
+    expect(() => ledger.markSigned(signing(rowId), recheck(ROWS))).toThrow('policy_expired');
+    clock = p.validFromMs - 1;
+    expect(() => ledger.markSigned(signing(rowId), recheck(ROWS))).toThrow('policy_expired');
+    expect(rows(dir)[0].status).toBe('approved');
+  });
   it("records a human-decided payment's approval, and renews it in a new window", () => {
     const { dir, ledger } = open();
     expect(ledger.check(evaluate(input()))).toMatchObject({ result: 'ask', codes: ['new_seller_or_terms'] });
@@ -350,12 +368,30 @@ describe('open and reopen', () => {
     const beforeCols = db.prepare('PRAGMA table_info(payments)').all().map(c => c.name);
     expect(beforeCols).not.toContain('payment_tx_hash');
     expect(beforeCols).not.toContain('attested_at');
+    expect(beforeCols).not.toContain('policy_sha256');
     db.close();
 
     // Reopening via openLedger upgrades cleanly without corrupting or locking out existing wallet data.
     const upgraded = openLedger(dir, { now });
+    const afterDb = new DatabaseSync(join(dir, 'ledger.sqlite'));
+    const afterCols = afterDb.prepare('PRAGMA table_info(payments)').all().map(c => c.name);
+    expect(afterCols).toContain('policy_sha256');
+    // Pre-migration approved rows lacking policy_sha256 fail closed with policy_changed.
+    const legacyNonce = `0x${'9'.repeat(64)}`;
+    afterDb.prepare(`INSERT INTO payments (wallet, chain_id, purchase_id, intent_digest, nonce, valid_before, seller,
+      service_doc_id, input_sha256, service_key, pay_to, payee_association, amount_atomic, terms_hash, fingerprint,
+      binding_json, decided_by, reasons, status, created_at, updated_at)
+      VALUES (?, 11142220, 'legacy-p', 'd', ?, ?, 's', 'sd', 'i', 'k', ?, 'registered_agent_wallet', 50000, 't', 'f', '{}',
+      'policy', '[]', 'approved', ?, ?)`).run(WALLET, legacyNonce, details().validBefore, candidate().payTo.toLowerCase(), NOW, NOW);
+    const legacyRowId = Number(afterDb.prepare("SELECT id FROM payments WHERE purchase_id = 'legacy-p'").get().id);
+    afterDb.close();
+    expect(() => upgraded.markSigned({
+      rowId: legacyRowId, nonce: legacyNonce, payTo: candidate().payTo, amount: '50000',
+      chainId: 11142220, validAfter: '0', validBefore: details().validBefore,
+    }, recheck(ROWS))).toThrow('policy_changed');
+    upgraded.release([legacyRowId]);
     expect(upgraded.currentWallet()).toBe(WALLET);
-    expect(upgraded.payments()).toHaveLength(1);
+    expect(upgraded.payments()).toHaveLength(2);
     const txHash = `0x${'ab'.repeat(32)}`;
     upgraded.setOutcome('purchase-1', 'canonical', txHash);
     // Subsequent setOutcome with a different hash must NOT overwrite the recorded payment_tx_hash.

@@ -1,4 +1,19 @@
-> **Current release (`0.3.0`):** See [`packages/mcp/RELEASE_NOTES.md`](packages/mcp/RELEASE_NOTES.md) and [`packages/mcp/release/0.3.0.json`](packages/mcp/release/0.3.0.json). `@aigora/mcp@0.3.0` switches the default MCP endpoint to `https://mcp.aigora.org/mcp` (carrying forward the unpublished `0.2.2` security & UX hardening checkpoint), ships zero runtime dependencies and zero `npm audit` vulnerabilities, and was published from the owner's machine with npm 2FA (`owner-2fa-no-provenance`, like `0.1.0`, `0.1.2`, and `0.2.1`; OIDC `--provenance` via `.github/workflows/release.yml` targets `0.3.1+`).
+> **Current release (`0.3.1`):** See [`packages/mcp/RELEASE_NOTES.md`](packages/mcp/RELEASE_NOTES.md) and [`packages/mcp/release/0.3.1.json`](packages/mcp/release/0.3.1.json). `@aigora/mcp@0.3.1` is a comprehensive security, IPC, and UX hardening patch on top of `0.3.0` (keeping default `https://mcp.aigora.org/mcp`), with zero runtime dependencies, zero `npm audit` vulnerabilities, 100% `checkJs` typechecking across `packages/{sdk,pay,mcp}`, and targets `.github/workflows/release.yml` npm OIDC trusted publishing with SLSA `--provenance` (gated by the `npm-publish` environment approval).
+
+# @aigora/mcp 0.3.1 — comprehensive security & UX hardening
+
+Patch release building on `0.3.0` (`packages/mcp/release/0.3.1.json`, `sha256: b8dfc590b5d984ec50da1ef524e2f1e5a957dca7c459361e475019d74c734517`):
+
+- **`init` preservation of custom `--url` & `@aigora/mcp@x.y.z` pins:** re-running `init` keeps existing custom `--url` overrides and pinned `@aigora/mcp@x.y.z` package specs alongside `aigora.env` (never downgrading wallet pins back to `@latest` or stripping staging/Sepolia URLs), failing closed on malformed `aigora.args`;
+- **AD-15 strict allowlist runtime guard:** rejects ANY non-empty `NODE_OPTIONS` (closing Node 24 flag bypasses such as `--openssl-config` and `--snapshot-blob`) and any `execArgv` other than `--disable-sigusr1`, with a clear `"env": { "NODE_OPTIONS": "" }` recovery hint;
+- **Ledger, signer & Owner Q4 unlock resilience:** verifies active policy window + `policy_sha256` inside `markSigned`'s `BEGIN IMMEDIATE` transaction (with idempotent migration for pre-`0.3.1` SQLite DBs), fixes incomplete-reservation retry at cap boundaries, extends retryable unlock on subsequent `buy_service` to OS keystores after startup refusal or signer restart (Owner Q4), adds `decisionPage` `pagehide` cancel beacon + security headers, hardens `signerClient`/`runSigner` sequential line-JSON IPC and `server.close()` cleanup;
+- **Bridge, CLI & full `checkJs` parity:** propagates negotiated `protocolVersion` via `remote.setProtocolVersion`, strips combining marks (`\p{Mn}`) and `Default_Ignorable_Code_Point` in reserved-tool anti-shadowing, enforces `<= 512`-char `AIGORA_API_KEY`, includes Sepolia RC `--url` in `wallet init --network celo-sepolia-rc` instructions, and enables `tsc --noEmit` across 100% of `packages/{sdk,pay,mcp}/src/*.js`.
+
+`packages/mcp/release/0.3.1.json` qualifies this Node 24 tarball (`sha256: b8dfc590b5d984ec50da1ef524e2f1e5a957dca7c459361e475019d74c734517`); `npm run verify:release` fails if the packed artifact or default URL diverges.
+
+---
+
+> **Previous published release (`0.3.0`):** See [`packages/mcp/RELEASE_NOTES.md`](packages/mcp/RELEASE_NOTES.md) and [`packages/mcp/release/0.3.0.json`](packages/mcp/release/0.3.0.json). `@aigora/mcp@0.3.0` switches the default MCP endpoint to `https://mcp.aigora.org/mcp` (carrying forward the unpublished `0.2.2` security & UX hardening checkpoint), ships zero runtime dependencies and zero `npm audit` vulnerabilities, and was published from the owner's machine with npm 2FA (`owner-2fa-no-provenance`, like `0.1.0`, `0.1.2`, and `0.2.1`).
 
 # @aigora/mcp 0.3.0 — custom-domain default MCP endpoint (`https://mcp.aigora.org/mcp`)
 

@@ -218,6 +218,70 @@ describe('openNodeHumanDecision', () => {
     await first.decide({ actionId, displayHash: hash, choice: 'reject' });
     expect(await first.outcome).toBe('reject');
   });
+  it('rejects immediately via keepalive POST on pagehide tab close (freeing mutex for immediate retry) and never double-posts after approve', async () => {
+    const runDecisionScript = async (x, onLoaded) => {
+      const html = await (await x.call('/')).text();
+      const scriptBody = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)?.[1] ?? '';
+      expect(scriptBody).toBeTruthy();
+      const makeEl = (tag, id = '') => ({
+        tag, id, className: '', textContent: '', disabled: tag === 'button',
+        children: [], listeners: {},
+        appendChild(child) { this.children.push(child); return child; },
+        append(...nodes) { this.children.push(...nodes); },
+        addEventListener(type, fn) { this.listeners[type] = fn; },
+      });
+      const els = {
+        title: makeEl('h1', 'title'),
+        review: makeEl('dl', 'review'),
+        reject: makeEl('button', 'reject'),
+        approve: makeEl('button', 'approve'),
+        status: makeEl('p', 'status'),
+      };
+      const winListeners = {};
+      const fakeWindow = { addEventListener(type, fn) { winListeners[type] = fn; } };
+      const fakeDocument = {
+        documentElement: { lang: '' },
+        getElementById: id => els[id],
+        createElement: tag => makeEl(tag),
+      };
+      const decideCalls = [];
+      const runner = new Function('window', 'location', 'history', 'document', 'fetch', scriptBody);
+      runner(
+        fakeWindow,
+        { hash: `#${x.capability}` },
+        { replaceState() {} },
+        fakeDocument,
+        (path, init) => {
+          if (path === '/decide') decideCalls.push({ path, init });
+          return fetch(`${x.origin}${path}`, { ...init, headers: { ...init?.headers, origin: x.origin } });
+        },
+      );
+      await vi.waitFor(() => expect(els.approve.disabled).toBe(false));
+      await onLoaded({ els, winListeners, decideCalls });
+    };
+
+    // (a) Closing tab fires pagehide -> keepalive reject POST resolves openNodeHumanDecision immediately and frees mutex.
+    const x1 = await open();
+    await runDecisionScript(x1, async ({ winListeners, decideCalls }) => {
+      expect(winListeners.pagehide).toBeTypeOf('function');
+      winListeners.pagehide();
+      expect(await x1.outcome).toBe('reject');
+      expect(decideCalls).toHaveLength(1);
+      expect(decideCalls[0].init.keepalive).toBe(true);
+      expect(JSON.parse(decideCalls[0].init.body)).toMatchObject({ choice: 'reject' });
+    });
+
+    // (b) Immediate retry succeeds without 5-min mutex lock, click POST uses keepalive, and pagehide after Approve sends zero extra POSTs.
+    const x2 = await open();
+    await runDecisionScript(x2, async ({ els, winListeners, decideCalls }) => {
+      els.approve.listeners.click();
+      expect(await x2.outcome).toBe('approve');
+      expect(decideCalls).toHaveLength(1);
+      expect(decideCalls[0].init.keepalive).toBe(true);
+      winListeners.pagehide();
+      expect(decideCalls).toHaveLength(1);
+    });
+  });
 });
 
 describe('openNodeHumanPassphrase', () => {

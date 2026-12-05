@@ -29,13 +29,13 @@ const typed = (overrides = {}, message = {}) => ({
   primaryType: 'TransferWithAuthorization',
   message: { from: WALLET, to: PAY_TO, value: 50000n, validAfter: 0n, validBefore: BigInt(Math.floor(NOW / 1000) + 120), nonce: NONCE, ...message },
   ...overrides });
-function setup({ key = TEST_KEY, human = true } = {}) {
+function setup({ key = TEST_KEY, human = true, now = () => NOW } = {}) {
   const dir = join(realpathSync(mkdtempSync(join(tmpdir(), 'aigora-signer-'))), '.aigora', 'pay');
-  const ledger = seed(dir, policy(), { now: () => NOW });
+  const ledger = seed(dir, policy(), { now });
   const keyStore = { read: vi.fn(async () => key) };
   const reserve = (nonce = NONCE, purchaseId = 'purchase-1', validBefore = details().validBefore) => ledger.reserve(evaluate({ row: ROW, kind: 'payment', context: context(),
     profiles: PROFILES, details: details() }), record({ human, nonce, purchaseId, validBefore })).rowId;
-  return { dir, ledger, keyStore, reserve, signer: createSigner({ dir, keyStore, now: () => NOW }) };
+  return { dir, ledger, keyStore, reserve, signer: createSigner({ dir, keyStore, now }) };
 }
 
 describe('unlock and presence', () => {
@@ -210,6 +210,29 @@ describe('sign', () => {
     await expect(x.signer.sign({ typedData: typed(), rowId })).rejects.toThrow('wallet_frozen');
     expect(x.ledger.payments()[0].status).toBe('approved');
   });
+  it('propagates policy_changed and policy_expired across signer IPC when policy changes or expires before sign', async () => {
+    let clock = NOW;
+    const x = setup({ now: () => clock });
+    const rowId = x.reserve();
+    await x.signer.unlock();
+    // Policy validity window expiry refuses sign with policy_expired.
+    clock = policy().validUntilMs;
+    await expect(x.signer.sign({ typedData: typed(), rowId })).rejects.toThrow('policy_expired');
+    // Returning within window and changing policy refuses sign with policy_changed over runSigner IPC too.
+    clock = NOW;
+    x.ledger.writePolicy({
+      wallet: WALLET,
+      bytes: bytes(policy({ caps: { perCallAtomic: '10000', dailyAtomic: '100000', totalAtomic: '1000000' } })),
+    });
+    const input = new PassThrough(), output = new PassThrough(), replies = [];
+    output.on('data', chunk => replies.push(...String(chunk).split('\n').filter(Boolean).map(line => JSON.parse(line))));
+    const done = runSigner(x.signer, input, output);
+    input.write(`${JSON.stringify({ id: 1, op: 'sign', rowId, typedData: typed({}, { value: '50000', validAfter: '0', validBefore: String(Math.floor(NOW / 1000) + 120) }) })}\n`);
+    input.end();
+    await done;
+    expect(replies).toEqual([{ id: 1, ok: false, code: 'policy_changed' }]);
+    expect(x.ledger.payments()[0].status).toBe('approved');
+  });
   it('refuses to sign while locked', async () => {
     const x = setup(), rowId = x.reserve();
     await expect(x.signer.sign({ typedData: typed(), rowId })).rejects.toThrow('wallet_locked');
@@ -233,6 +256,25 @@ describe('the line-JSON process boundary', () => {
     expect(replies).toEqual([{ id: null, ok: false, code: 'signer_error' }, { id: 1, ok: false, code: 'wallet_locked' },
       { id: 2, ok: false, code: 'op_unsupported' }, { id: 3, ok: true, present: true }]);
     expect(JSON.stringify(replies)).not.toContain(TEST_KEY.slice(2));
+  });
+  it('drains in-flight async signer ops sequentially before closing when stdin reaches EOF immediately', async () => {
+    const x = setup();
+    let releaseKey = () => {};
+    x.keyStore.read.mockImplementationOnce(() => new Promise(resolve => { releaseKey = () => resolve(TEST_KEY); }));
+    const closeSpy = vi.spyOn(x.signer, 'close');
+    const input = new PassThrough(), output = new PassThrough(), replies = [];
+    output.on('data', chunk => replies.push(...String(chunk).split('\n').filter(Boolean).map(line => JSON.parse(line))));
+    const done = runSigner(x.signer, input, output);
+    input.write(`${JSON.stringify({ id: 1, op: 'unlock' })}\n`);
+    input.write(`${JSON.stringify({ id: 2, op: 'presence' })}\n`);
+    // Close stdin immediately before the first async unlock resolves.
+    input.end();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(closeSpy).not.toHaveBeenCalled();
+    releaseKey();
+    await done;
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(replies).toEqual([{ id: 1, ok: true }, { id: 2, ok: true, present: true }]);
   });
   it('signs through a real child process for the server-side client', async () => {
     const x = setup(), rowId = x.reserve();

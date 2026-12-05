@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
-import { NON_DARWIN_DISCLOSURE, R5, RISK, caps, freeze, gate, payEntry, payEntryArgv, riskFor, status, unfreeze, wallet } from '../src/cli.js';
+import { PassThrough } from 'node:stream';
+import { NON_DARWIN_DISCLOSURE, R5, RISK, askSecret, caps, freeze, gate, log, payEntry, payEntryArgv, riskFor, status, unfreeze, wallet } from '../src/cli.js';
 import { openLedger } from '../src/ledger.js';
 import { fakeSecurity } from './helpers/fakeSecurity.js';
 import { createKeyStore } from '../src/keychain.js';
@@ -611,5 +612,31 @@ describe('Story 2.1: wallet create from my own terminal (mainWallet: null, use-e
       expect(x.hosts).toEqual([]);
       expect(readdirSync(join(x.dir, '..', '..'))).toEqual([]);
     }
+  });
+});
+
+describe('CLI log error handling and askSecret EOF hardening', () => {
+  it('log() prints JSON error code and returns exit 1 on unsafe ledger instead of throwing', () => {
+    const dir = payDir();
+    seed(dir, policy(), { now: () => NOW }).close();
+    chmodSync(join(dir, 'ledger.sqlite'), 0o644);
+    const out = capture();
+    expect(log({ dir, out })).toBe(1);
+    expect(JSON.parse(out.out.join(''))).toEqual({ code: 'storage_path_unsafe' });
+  });
+
+  it('askSecret() rejects cleanly with not_acknowledged on immediate EOF/close and restores raw mode', async () => {
+    const fakeInput = Object.assign(new PassThrough(), {
+      isTTY: true,
+      isRaw: false,
+      setRawMode: vi.fn(function setRawMode(flag) { this.isRaw = flag; }),
+    });
+    const errOut = capture();
+    const pending = askSecret('Passphrase: ', fakeInput, errOut);
+    fakeInput.end();
+    await expect(pending).rejects.toMatchObject({ code: 'not_acknowledged' });
+    expect(fakeInput.setRawMode).toHaveBeenNthCalledWith(1, true);
+    expect(fakeInput.setRawMode).toHaveBeenNthCalledWith(2, false);
+    expect(errOut.text()).toBe('Passphrase: \n');
   });
 });

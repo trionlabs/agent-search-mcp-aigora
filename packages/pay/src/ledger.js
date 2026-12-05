@@ -40,6 +40,7 @@ CREATE TABLE payments (
   outcome TEXT,
   payment_tx_hash TEXT,
   attested_at INTEGER,
+  policy_sha256 TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   UNIQUE (purchase_id, nonce)
@@ -130,6 +131,7 @@ export function openLedger(dir, { create = false, now = Date.now, env = undefine
         const columns = new Set(db.prepare('PRAGMA table_info(payments)').all().map(col => col.name));
         if (!columns.has('payment_tx_hash')) db.exec('ALTER TABLE payments ADD COLUMN payment_tx_hash TEXT');
         if (!columns.has('attested_at')) db.exec('ALTER TABLE payments ADD COLUMN attested_at INTEGER');
+        if (!columns.has('policy_sha256')) db.exec('ALTER TABLE payments ADD COLUMN policy_sha256 TEXT');
       }
     });
   } catch (error) { db.close(); throw error; }
@@ -154,7 +156,7 @@ export function openLedger(dir, { create = false, now = Date.now, env = undefine
     const life = latest("'wallet_created', 'closed'"), trusted = latest("'wallet_created', 'policy_changed'");
     return {
       lifecycle: life?.kind ?? null,
-      policySha256: trusted ? JSON.parse(trusted.detail).policySha256 ?? null : null,
+      policySha256: trusted ? JSON.parse(String(trusted.detail)).policySha256 ?? null : null,
       frozen: frozenOf(q.wallet),
       spentDayAtomic: spend('>', q.wallet, q.daySinceMs, purchaseId).total,
       spentTotalAtomic: spend('>=', q.wallet, q.totalSinceMs, purchaseId).total,
@@ -164,8 +166,8 @@ export function openLedger(dir, { create = false, now = Date.now, env = undefine
     };
   }
   /** Run a decision callback for one purchase; a burst stop commits its freeze in this same transaction. */
-  function settle(evaluate, at, purchaseId) {
-    const decision = evaluate({ policyBytes: policyBytes(), snapshot: q => snapshot({ ...q, purchaseId }), now: at });
+  function settle(evaluate, at, purchaseId, rawPolicy = policyBytes()) {
+    const decision = evaluate({ policyBytes: rawPolicy, snapshot: q => snapshot({ ...q, purchaseId }), now: at });
     if (decision.freeze) insertEvent(decision.freeze.wallet, 'freeze', decision.freeze.actor, {}, at);
     return decision;
   }
@@ -175,12 +177,14 @@ export function openLedger(dir, { create = false, now = Date.now, env = undefine
     policyBytes,
     /** Dry run for `purchaseId`: decide without reserving. */
     check(evaluate, purchaseId = '') { return tx(() => settle(evaluate, now(), purchaseId)); },
-    /** Re-decide on fresh state and insert one `approved` row. An ask passes only as `record.human`. */
+    /** Re-decide on fresh state and insert one `approved` row bound to the exact policy sha256. An ask passes only as `record.human`. */
     reserve(evaluate, record) {
       return tx(() => {
-        const at = now(), decision = settle(evaluate, at, record.purchaseId);
+        const at = now(), rawPolicy = policyBytes(), decision = settle(evaluate, at, record.purchaseId, rawPolicy);
         if (decision.result === 'stop') return { decision };
         if (decision.result === 'ask' && record.human !== true) return { decision: { result: 'stop', code: 'decision_changed' } };
+        const policySha256 = rawPolicy ? sha256(rawPolicy) : null;
+        if (!policySha256) fail('policy_untrusted');
         const binding = decision.binding;
         const validBeforeStr = String(record.validBefore ?? '');
         if (!UINT.test(validBeforeStr) || BigInt(validBeforeStr) <= 0n) fail('typed_data_refused');
@@ -188,17 +192,17 @@ export function openLedger(dir, { create = false, now = Date.now, env = undefine
         db.prepare("UPDATE payments SET status = 'released', updated_at = ? WHERE purchase_id = ? AND status = 'approved'").run(at, record.purchaseId);
         const { lastInsertRowid } = db.prepare(`INSERT INTO payments (wallet, chain_id, purchase_id, intent_digest, nonce, valid_before,
           seller, service_doc_id, input_sha256, service_key, pay_to, payee_association, amount_atomic, terms_hash, fingerprint,
-          binding_json, decided_by, reasons, status, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?)`).run(decision.wallet, binding.chainId,
+          binding_json, decided_by, reasons, status, policy_sha256, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?)`).run(decision.wallet, binding.chainId,
           record.purchaseId, record.intentDigest, record.nonce, canonicalValidBefore, binding.agentId, record.serviceDocId,
           record.inputSha256, decision.alias, String(binding.payTo).toLowerCase(), binding.payeeAssociation, BigInt(decision.amount),
           record.termsHash, decision.fingerprint, JSON.stringify(binding), decision.result === 'ask' ? 'human' : 'policy',
-          JSON.stringify(decision.codes), at, at);
-        return { decision, rowId: Number(lastInsertRowid) };
+          JSON.stringify(decision.codes), policySha256, at, at);
+        return { decision, rowId: Number(lastInsertRowid), policySha256 };
       });
     },
-    /** approved → signed, only for this exact row, after the S1/S3 recheck; a human-decided row also records its approval.
-     * The typed data's chain, validBefore, the trusted policy's chain and the reservation's chain must all match,
+    /** approved → signed, only for this exact row, after the S1/S3 + window + policy-hash recheck; a human-decided row also records its approval.
+     * The typed data's chain, validBefore, the trusted policy's chain/sha256 and the reservation's chain/sha256 must all match,
      * and validAfter < validBefore must hold strictly. */
     markSigned({ rowId, nonce, payTo, amount, chainId, validAfter, validBefore }, recheck) {
       const afterStr = String(validAfter ?? ''), beforeStr = String(validBefore ?? '');
@@ -206,19 +210,29 @@ export function openLedger(dir, { create = false, now = Date.now, env = undefine
         fail('typed_data_refused');
       }
       const canonicalValidBefore = String(BigInt(beforeStr));
+      const normalizedPayTo = String(payTo).toLowerCase();
+      const atomic = BigInt(amount);
       tx(() => {
-        const at = now(), verdict = recheck({ policyBytes: policyBytes(), snapshot, now: at });
+        const at = now(), rawPolicy = policyBytes(), verdict = recheck({ policyBytes: rawPolicy, snapshot, now: at });
         if (verdict.result === 'stop') fail(verdict.code);
         if (chainId !== verdict.chainId) fail('reservation_mismatch');
+        const currentPolicySha256 = verdict.policySha256 ?? (rawPolicy ? sha256(rawPolicy) : null);
+        if (!currentPolicySha256) fail('policy_untrusted');
+        const candidate = db.prepare(`SELECT wallet, seller, service_key, fingerprint, decided_by, policy_sha256 FROM payments
+          WHERE id = ? AND wallet = ? AND chain_id = ? AND status = 'approved' AND nonce = ? AND pay_to = ?
+          AND amount_atomic = ? AND valid_before = ?`)
+          .get(rowId, verdict.wallet, verdict.chainId, nonce, normalizedPayTo, atomic, canonicalValidBefore);
+        if (!candidate) fail('reservation_mismatch');
+        if (!candidate.policy_sha256 || candidate.policy_sha256 !== currentPolicySha256) fail('policy_changed');
         const { changes } = db.prepare(`UPDATE payments SET status = 'signed', updated_at = ? WHERE id = ? AND wallet = ?
-          AND chain_id = ? AND status = 'approved' AND nonce = ? AND pay_to = ? AND amount_atomic = ? AND valid_before = ?`)
-          .run(at, rowId, verdict.wallet, verdict.chainId, nonce, String(payTo).toLowerCase(), BigInt(amount), canonicalValidBefore);
+          AND chain_id = ? AND status = 'approved' AND nonce = ? AND pay_to = ? AND amount_atomic = ? AND valid_before = ?
+          AND policy_sha256 = ?`)
+          .run(at, rowId, verdict.wallet, verdict.chainId, nonce, normalizedPayTo, atomic, canonicalValidBefore, currentPolicySha256);
         if (Number(changes) !== 1) fail('reservation_mismatch');
-        const row = db.prepare('SELECT wallet, seller, service_key, fingerprint, decided_by FROM payments WHERE id = ?').get(rowId);
-        if (row.decided_by === 'human') {
+        if (candidate.decided_by === 'human') {
           db.prepare(`INSERT INTO approvals (wallet, seller, service_key, fingerprint, approved_at) VALUES (?, ?, ?, ?, ?)
             ON CONFLICT (wallet, seller, service_key, fingerprint) DO UPDATE SET approved_at = excluded.approved_at`)
-            .run(row.wallet, row.seller, row.service_key, row.fingerprint, at);
+            .run(candidate.wallet, candidate.seller, candidate.service_key, candidate.fingerprint, at);
         }
       });
     },
@@ -250,13 +264,13 @@ export function openLedger(dir, { create = false, now = Date.now, env = undefine
     /** The latest CLI-written policy, from the ledger's own copy (hash-checked), whatever policy.json now holds. */
     trustedPolicy() {
       const latest = db.prepare("SELECT detail FROM events WHERE kind IN ('wallet_created', 'policy_changed') ORDER BY id DESC LIMIT 1").get();
-      const detail = latest ? JSON.parse(latest.detail) : null;
+      const detail = latest ? JSON.parse(String(latest.detail)) : null;
       return typeof detail?.policy === 'string' && sha256(detail.policy) === detail.policySha256 ? Buffer.from(detail.policy) : null;
     },
     /** The wallet of the latest create, unless it was closed since. Independent of policy.json, so a brake always works. */
     currentWallet() {
       const latest = db.prepare("SELECT kind, wallet FROM events WHERE kind IN ('wallet_created', 'closed') ORDER BY id DESC LIMIT 1").get();
-      return latest?.kind === 'wallet_created' ? latest.wallet : null;
+      return latest?.kind === 'wallet_created' && typeof latest.wallet === 'string' ? latest.wallet : null;
     },
     /** A user freeze or unfreeze; false when the wallet is already in that state. */
     setFrozen(wallet, frozen) {
@@ -288,7 +302,7 @@ export function openLedger(dir, { create = false, now = Date.now, env = undefine
           OR (status = 'approved' AND (? IS NULL OR id != ?))
         )`).all(wallet, Math.floor(now() / 1000), exclude, exclude);
       let total = 0n;
-      for (const row of rows) total += BigInt(row.amount);
+      for (const row of rows) total += BigInt(String(row.amount));
       return String(total);
     },
     payments() {
@@ -308,7 +322,7 @@ export function openLedger(dir, { create = false, now = Date.now, env = undefine
       const seen = new Set(), found = [];
       for (const row of db.prepare(`SELECT service_key, binding_json FROM payments WHERE wallet = ? AND seller = ? AND service_doc_id = ?
         ORDER BY id DESC`).all(wallet, seller, serviceDocId)) {
-        const binding = JSON.parse(row.binding_json), key = `${row.service_key}\n${binding.version}`;
+        const binding = JSON.parse(String(row.binding_json)), key = `${row.service_key}\n${binding.version}`;
         if (!seen.has(key)) { seen.add(key); found.push({ alias: row.service_key, binding }); }
       }
       return found;
@@ -347,7 +361,7 @@ export function openLedger(dir, { create = false, now = Date.now, env = undefine
           .get(rowId, verdict.wallet, verdict.chainId, normalizedPayTo, atomic, serviceDocId, normalizedHash);
         if (!row) fail('reservation_mismatch');
         let binding;
-        try { binding = JSON.parse(row.binding_json); } catch { fail('reservation_mismatch'); }
+        try { binding = JSON.parse(String(row.binding_json)); } catch { fail('reservation_mismatch'); }
         if (String(binding?.registryAgentId ?? '') !== String(registryAgentId)) fail('reservation_mismatch');
         const { changes } = db.prepare(`UPDATE payments SET attested_at = ?, updated_at = ? WHERE id = ? AND wallet = ?
           AND chain_id = ? AND status = 'signed' AND outcome IN ('canonical', 'finalized') AND pay_to = ?
