@@ -13,12 +13,12 @@ describe('skill.md', () => {
   });
   it.each([
     ['Claude Code', [
-      `claude mcp add --transport stdio --scope user aigora -- npx -y @aigora/mcp@0.3.0 run --url ${MAINNET.mcpUrl}`,
-      `claude mcp add --transport stdio --scope user aigora-sepolia -- npx -y @aigora/mcp@0.3.0 run --url ${ROW.mcpUrl}`,
+      `claude mcp add --transport stdio --scope user aigora -- npx -y @aigora/mcp@0.3.1 run --url ${MAINNET.mcpUrl}`,
+      `claude mcp add --transport stdio --scope user aigora-sepolia -- npx -y @aigora/mcp@0.3.1 run --url ${ROW.mcpUrl}`,
     ]],
     ['Codex', [
-      `codex mcp add aigora -- npx -y @aigora/mcp@0.3.0 run --url ${MAINNET.mcpUrl}`,
-      `codex mcp add aigora-sepolia -- npx -y @aigora/mcp@0.3.0 run --url ${ROW.mcpUrl}`,
+      `codex mcp add aigora -- npx -y @aigora/mcp@0.3.1 run --url ${MAINNET.mcpUrl}`,
+      `codex mcp add aigora-sepolia -- npx -y @aigora/mcp@0.3.1 run --url ${ROW.mcpUrl}`,
     ]],
   ])('gives the assistant pinned %s discovery lines for Mainnet and Sepolia', (host, lines) => {
     expect(commands(section(host))).toEqual(lines);

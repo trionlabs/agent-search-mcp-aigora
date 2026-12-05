@@ -17,7 +17,7 @@ it('the release evidence binds the published default MCP URL and preserves histo
     const rec = await read(`../release/${historical}.json`);
     expect(rec.package).toBe(`@aigora/mcp@${historical}`);
   }
-  for (const publishedVer of ['0.2.1', '0.3.0']) {
+  for (const publishedVer of ['0.2.1', '0.3.0', '0.3.1']) {
     const rec = await read(`../release/${publishedVer}.json`);
     expect(rec.status).toBe('published');
     expect(rec.publish_method).toBe('owner-2fa-no-provenance');

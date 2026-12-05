@@ -19,7 +19,7 @@ npx @aigora/mcp@0.3.1 wallet status
 npx @aigora/mcp@0.3.1 wallet log
 npx @aigora/mcp@0.3.1 wallet freeze
 npx @aigora/mcp@0.3.1 wallet unfreeze
-npx @aigora/mcp@0.3.1 wallet caps [--per-call U] [--daily U] [--total U] [--days N]
+npx @aigora/mcp@0.3.1 wallet caps [--per-call U] [--daily U] [--total U] [--days N] [--renew]
 ```
 
 **Supported paying clients vs read/intent-only clients:**
@@ -100,7 +100,7 @@ openclaw mcp add aigora --command npx --arg @aigora/mcp@latest --arg run
 
 ## Development & reproducible release verification
 
-`@aigora/mcp@0.3.1` targets `.github/workflows/release.yml` npm OIDC trusted publishing with SLSA `--provenance` attestation (gated by the `npm-publish` environment approval); earlier releases (`0.1.0`, `0.1.2`, `0.2.1`, and `0.3.0`) were published from the maintainer's machine with npm 2FA without provenance. Reproducing the exact `0.3.1` tarball integrity (with 100% `checkJs` typechecking across `sdk`, `pay`, and `mcp`) requires installing all three workspace lockfiles under Node `24.21.0`:
+`@aigora/mcp@0.3.1` (like `0.1.0`, `0.1.2`, `0.2.1`, and `0.3.0`) was published from the maintainer's machine with npm 2FA (`owner-2fa-no-provenance`, without SLSA provenance attestation); `0.3.2+` targets `.github/workflows/release.yml` npm OIDC trusted publishing with SLSA `--provenance` (gated by the `npm-publish` environment approval). Automated CI and release workflows enforce `npm audit --audit-level=high`, while manual pre-release verification checks `npm audit --audit-level=low` (`0` vulnerabilities). Reproducing the exact `0.3.1` tarball integrity (with 100% `checkJs` typechecking across `sdk`, `pay`, and `mcp`) requires installing all three workspace lockfiles under Node `24.21.0`:
 
 ```bash
 npm --prefix packages/sdk ci --ignore-scripts

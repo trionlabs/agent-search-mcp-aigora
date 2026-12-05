@@ -1,6 +1,6 @@
 name: release
 # A v* tag on main publishes that version through npm trusted publishing (OIDC) with provenance, after the
-# npm-publish environment's approval. A tag for an already published version (v0.1.0, v0.1.2, v0.2.1, v0.3.0, published
+# npm-publish environment's approval. A tag for an already published version (v0.1.0, v0.1.2, v0.2.1, v0.3.0, v0.3.1, published
 # from the owner's machine with npm 2FA) only reads the registry back against the committed evidence.
 # Jobs run on Blacksmith, except publish: npm trusted publishing supports only GitHub-hosted runners. publish checks
 # the artifact against the committed evidence itself, so where verify built it does not matter.
@@ -159,6 +159,6 @@ jobs:
           [[ "$got" =~ ^sha512-[A-Za-z0-9+/]+=*$ ]] || { echo "invalid registry integrity"; exit 1; }
           test "$got" = "$want"
           case "$V" in
-            0.1.0|0.1.2|0.2.1|0.3.0) ;;
+            0.1.0|0.1.2|0.2.1|0.3.0|0.3.1) ;;
             *) npm view "@aigora/mcp@$V" dist.attestations.provenance.predicateType | grep -q 'slsa.dev/provenance' ;;
           esac
