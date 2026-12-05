@@ -12,7 +12,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { celoSepolia } from 'viem/chains';
 import { PassThrough } from 'node:stream';
-import { LINUX_XDG_OPEN_PATHS, apiKeyForRow, createSelection, createServer, openBrowserFor, revalidator, rowMcp, sanitizeDisplayText, scrubSignerEnv, signerClient, validApiKey } from '../src/server.js';
+import { FILE_UNLOCK_CODES, LINUX_XDG_OPEN_PATHS, apiKeyForRow, createSelection, createServer, openBrowserFor, passphraseDisplay, revalidator, rowMcp, sanitizeDisplayText, scrubSignerEnv, signerClient, validApiKey } from '../src/server.js';
 import { MAINNET, ROW } from '../src/chain.js';
 import { CLIENTS, REFUSED_CLIENTS } from '../src/config.js';
 import { decide, evaluate, fingerprint, readPolicy } from '../src/policy.js';
@@ -692,16 +692,27 @@ describe('Provisional AD-405: live curated catalog, client admission, targetOf &
     clock = NOW;
     expect(openPassphrase).not.toHaveBeenCalled();
 
-    // 3. Cancel / unavailable / wrong passphrase 2x all return wallet_locked AND clear unlock promise for retry!
+    // 3. Cancel / unavailable / wrong passphrase 2x return distinct actionable codes AND clear unlock promise for retry!
+    expect(passphraseDisplay({ wallet: WALLET, reason: 'unlock wallet for payment' }).submitted)
+      .toBe('Passphrase sent — check your assistant for status.');
     openPassphrase.mockResolvedValueOnce({ ok: false, code: 'cancelled' });
-    expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } })).toEqual({ code: 'wallet_locked' });
+    expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } })).toEqual({ code: FILE_UNLOCK_CODES.CANCELLED });
+    openPassphrase.mockResolvedValueOnce({ ok: false, code: 'unavailable' });
+    expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } })).toEqual({ code: FILE_UNLOCK_CODES.UNAVAILABLE });
     openPassphrase.mockResolvedValueOnce({ ok: true, passphrase: 'wrong-passphrase-one' });
-    expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } })).toEqual({ code: 'wallet_locked' });
+    expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } })).toEqual({ code: FILE_UNLOCK_CODES.INCORRECT });
     openPassphrase.mockResolvedValueOnce({ ok: true, passphrase: 'wrong-passphrase-two' });
-    expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } })).toEqual({ code: 'wallet_locked' });
-    expect(openPassphrase).toHaveBeenCalledTimes(3);
+    expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } })).toEqual({ code: FILE_UNLOCK_CODES.INCORRECT });
+    expect(openPassphrase).toHaveBeenCalledTimes(4);
     expect(signer.unlock).toHaveBeenCalledTimes(2);
     expect(signer.sign).not.toHaveBeenCalled();
+
+    // 3b. Infrastructure errors from signer.unlock (storage_path_unsafe / keychain_unavailable) are preserved verbatim, not collapsed to passphrase_incorrect.
+    for (const preservedCode of ['storage_path_unsafe', 'keychain_unavailable']) {
+      openPassphrase.mockResolvedValueOnce({ ok: true, passphrase: pass });
+      signer.unlock.mockRejectedValueOnce(Object.assign(new Error(preservedCode), { code: preservedCode }));
+      expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } })).toEqual({ code: preservedCode });
+    }
 
     // 4. Mid-prompt AbortSignal on single caller aborts passphrase page cleanly and allows next call to retry.
     let promptAborted = false;
@@ -727,7 +738,7 @@ describe('Provisional AD-405: live curated catalog, client admission, targetOf &
     ledger.approve({ wallet: WALLET, seller: fixture.reference.agentDocId, alias: `extract:${fixture.reference.agentDocId}`, fingerprint: fingerprint(candidate()) });
     const p1 = client.callTool({ name: 'buy_service', arguments: { ...fixture.reference, input: { url: result.url } } }, undefined, { signal: acConcurrent.signal }).catch(e => ({ aborted: true, e }));
     const p2 = call(client, 'buy_service', { ...fixture.reference, input: { url: `${result.url}?two=1` } });
-    await vi.waitFor(() => expect(openPassphrase).toHaveBeenCalledTimes(5));
+    await vi.waitFor(() => expect(openPassphrase).toHaveBeenCalledTimes(8));
     // Caller 1 aborts, but caller 2 is still waiting so shared prompt MUST NOT abort!
     acConcurrent.abort();
     expect(await p1).toMatchObject({ aborted: true });
@@ -735,11 +746,11 @@ describe('Provisional AD-405: live curated catalog, client admission, targetOf &
     // Submitting right passphrase unlocks wallet and lets caller 2 succeed cleanly.
     resolveSharedPrompt({ ok: true, passphrase: pass });
     expect(await p2).toMatchObject({ state: 'delivered' });
-    expect(openPassphrase).toHaveBeenCalledTimes(5); // Exactly ONE prompt for the concurrent pair!
+    expect(openPassphrase).toHaveBeenCalledTimes(8); // Exactly ONE prompt for the concurrent pair!
 
     // 6. Subsequent buy_service call reuses cached unlock (zero additional openPassphrase calls).
     expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: `${result.url}?three=1` } })).toMatchObject({ state: 'delivered' });
-    expect(openPassphrase).toHaveBeenCalledTimes(5);
+    expect(openPassphrase).toHaveBeenCalledTimes(8);
     ledger.close();
     await srv.close();
 
@@ -1146,5 +1157,147 @@ describe('Provisional AD-405: live curated catalog, client admission, targetOf &
     expect(expiredSrv.startUnlock()).toBeNull();
     expect(expiredSigner.unlock).not.toHaveBeenCalled();
     await expiredSrv.close();
+  });
+});
+
+describe('0.3.2 resilience: rowMcp reconnect, signerClient reader error guard, and public server lifecycle hooks', () => {
+  it('rowMcp resets cached session on client.onclose and HTTP 404 session loss and retries once on a fresh session', async () => {
+    const transports = [];
+    let sessionCount = 0;
+    let fail404Once = true;
+    let failValidationOnce = false;
+    const mcp = rowMcp(ROW, 'tok_reconnect', () => {
+      const id = ++sessionCount;
+      const transport = {
+        onmessage: null,
+        onerror: null,
+        onclose: null,
+        async start() {},
+        async close() { this.onclose?.(); },
+        async send(msg) {
+          if (msg.method === 'initialize') {
+            queueMicrotask(() => this.onmessage?.({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'stub', version: '1' } },
+            }));
+            return;
+          }
+          if (msg.method === 'notifications/initialized') return;
+          if (msg.method === 'tools/call') {
+            if (id === 1 && fail404Once) {
+              fail404Once = false;
+              throw Object.assign(new Error('HTTP 404 session expired'), { code: 404 });
+            }
+            if (failValidationOnce) {
+              failValidationOnce = false;
+              throw Object.assign(new Error('Invalid tool params'), { code: -32602 });
+            }
+            queueMicrotask(() => this.onmessage?.({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { content: [{ type: 'text', text: JSON.stringify({ session: id }) }] },
+            }));
+          }
+        },
+      };
+      transports.push(transport);
+      return transport;
+    }, { clientName: 'aigora-mcp', clientVersion: '0.3.2' });
+
+    // 1. Session 1 fails with HTTP 404 -> rowMcp automatically reconnects as session 2 and succeeds.
+    const r1 = await mcp.callTool({ name: 'get_agent_profile', arguments: { agent_doc_id: 'x' } });
+    expect(JSON.parse(r1.content[0].text)).toEqual({ session: 2 });
+    expect(sessionCount).toBe(2);
+
+    // 1b. Non-reconnectable error (JSON-RPC -32602) rejects WITHOUT tearing down healthy session 2!
+    failValidationOnce = true;
+    await expect(mcp.callTool({ name: 'get_agent_profile', arguments: { agent_doc_id: 'bad' } })).rejects.toThrow('Invalid tool params');
+    const r1b = await mcp.callTool({ name: 'get_agent_profile', arguments: { agent_doc_id: 'x' } });
+    expect(JSON.parse(r1b.content[0].text)).toEqual({ session: 2 });
+    expect(sessionCount).toBe(2);
+
+    // 2. When session 2's transport closes while idle, the next call transparently opens session 3.
+    transports[1].onclose?.();
+    const r2 = await mcp.callTool({ name: 'get_agent_profile', arguments: { agent_doc_id: 'x' } });
+    expect(JSON.parse(r2.content[0].text)).toEqual({ session: 3 });
+    expect(sessionCount).toBe(3);
+
+    // 3. close() is idempotent and prevents further calls.
+    await Promise.all([mcp.close(), mcp.close()]);
+    await expect(mcp.callTool({ name: 'get_agent_profile', arguments: { agent_doc_id: 'x' } })).rejects.toThrow('mcp_closed');
+  });
+
+  it('signerClient handles proc.stdout/readline stream errors without uncaught exception and propagates preSignRefused', async () => {
+    const procs = [];
+    const spawnProc = vi.fn(() => {
+      const proc = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+      });
+      procs.push(proc);
+      return proc;
+    });
+    const client = signerClient(['node', 'fake-signer'], { spawnProc });
+
+    // 1. Reply carrying preSignRefused: true preserves the flag on the rejected Error.
+    const signPromise = client.sign({ primaryType: 'TransferWithAuthorization' }, 1);
+    procs[0].stdout.write(`${JSON.stringify({ id: 1, ok: false, code: 'wallet_frozen', preSignRefused: true })}\n`);
+    await expect(signPromise).rejects.toMatchObject({ code: 'wallet_frozen', preSignRefused: true });
+
+    // 2. Error emitted on proc.stdout (forwarded to readline.Interface) rejects pending call cleanly with signer_unavailable.
+    const pendingUnlock = client.unlock();
+    procs[0].stdout.emit('error', new Error('EPIPE broken stdout'));
+    await expect(pendingUnlock).rejects.toMatchObject({ code: 'signer_unavailable' });
+    expect(client.generation()).toBe(1);
+    client.close();
+  });
+
+  it('exposes onRequestSettled and abortInFlightRequests lifecycle hooks without touching private SDK maps', async () => {
+    const dir = home();
+    seed(payDir(dir), policy(), { now: () => NOW }).close();
+    let releaseRpc;
+    let enteredRpc;
+    const rpcEntered = new Promise(r => { enteredRpc = r; });
+    const rpcGate = new Promise(r => { releaseRpc = r; });
+    const hangingRpc = {
+      readContract: vi.fn(async () => {
+        enteredRpc();
+        await rpcGate;
+        return 1_000_000n;
+      }),
+    };
+    const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'claude-code', version: '0' });
+    const srv = createServer({ home: dir, rpc: hangingRpc, now: () => NOW });
+    const settledIds = [];
+    const unsubscribe = srv.onRequestSettled(id => settledIds.push(id));
+    await Promise.all([srv.connect(serverSide), client.connect(clientSide)]);
+
+    const callPromise = client.callTool({ name: 'wallet_status', arguments: {} });
+    await rpcEntered;
+    srv.abortInFlightRequests('bridge closed');
+    releaseRpc();
+    await callPromise;
+
+    await vi.waitFor(() => expect(settledIds).toHaveLength(1));
+
+    // Cancelling a request that failed Zod validation before entering withInFlightAbort still triggers onRequestSettled(reqId).
+    const preRejectedId = 7;
+    await clientSide.send({
+      jsonrpc: '2.0',
+      id: preRejectedId,
+      method: 'tools/call',
+      params: { name: 'buy_service', arguments: { invalid: true } },
+    });
+    await clientSide.send({
+      jsonrpc: '2.0',
+      method: 'notifications/cancelled',
+      params: { requestId: preRejectedId, reason: 'cancelled during zod validation' },
+    });
+    await vi.waitFor(() => expect(settledIds).toContain(preRejectedId));
+
+    unsubscribe();
+    await srv.close();
   });
 });

@@ -52,7 +52,10 @@ export function win32SystemBin(relativePath, env = {}) {
 
 const exec = (bin, args, input = '', timeoutMs = 60_000) => new Promise((resolve, reject) => {
   const child = execFile(bin, args, { timeout: timeoutMs, maxBuffer: 64 * 1024, encoding: 'utf8', windowsHide: true },
-    (error, stdout) => error ? reject(error) : resolve(stdout));
+    (error, stdout, stderr) => {
+      if (error) reject(Object.assign(error, { stderr: typeof stderr === 'string' ? stderr : '' }));
+      else resolve(stdout);
+    });
   child.stdin.end(input);
 });
 
@@ -279,7 +282,10 @@ export function createKeyStore(options = {}) {
         if (!resolvedSecretToolBin) fail('wallet_locked');
         let output;
         try { output = await exec(resolvedSecretToolBin, ['lookup', 'service', service, 'account', account], '', timeoutMs); }
-        catch (error) { fail(error?.code === 1 ? 'wallet_not_set_up' : 'wallet_locked'); }
+        catch (error) {
+          const stderr = String(error?.stderr ?? '').trim();
+          fail(error?.code === 1 && stderr === '' ? 'wallet_not_set_up' : 'wallet_locked');
+        }
         if (!String(output ?? '').trim()) fail('wallet_not_set_up');
         return normalizeKey(output);
       },

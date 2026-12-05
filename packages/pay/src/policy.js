@@ -77,7 +77,7 @@ export function nextPolicy(base, changes, now) {
   }
   if (changes.renew === true) next.validFromMs = now;
   if (changes.days !== undefined) {
-    if (!int(changes.days, 1, 365)) refuse();
+    if (!int(changes.days, 1, 7)) refuse();
     next.validUntilMs = next.validFromMs + changes.days * 86_400_000;
   } else next.validUntilMs = next.validFromMs + (base.validUntilMs - base.validFromMs);
   const bytes = Buffer.from(JSON.stringify(next));

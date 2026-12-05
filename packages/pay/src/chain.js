@@ -2,7 +2,10 @@
 import { createDirectRegistrationReader } from '@aigora/sdk/direct';
 import { createPublicClient, http, parseAbi } from 'viem';
 
-const erc20 = parseAbi(['function balanceOf(address owner) view returns (uint256)']);
+const erc20 = parseAbi([
+  'function balanceOf(address owner) view returns (uint256)',
+  'function authorizationState(address authorizer, bytes32 nonce) view returns (bool)',
+]);
 
 export const ROW = Object.freeze({
   name: 'celo-sepolia-rc',
@@ -48,12 +51,15 @@ export const registrationReader = (client, now = Date.now, row = ROW) => createD
 
 /** Bounded RPC read timeout strictly below directContinuation's 4 s hostRead timeout so stalled RPCs report rpc_unavailable. */
 export const RPC_TIMEOUT_MS = 3_000;
+/** Allow 1 quick retry within the 3 s budget to survive single-packet Forno RPC hiccups. */
+export const RPC_RETRY_COUNT = 1;
+export const RPC_RETRY_DELAY_MS = 250;
 
 /** A read-only client for the row's public Forno RPC; no Aigora credential (AD-188 §4).
  * @param {NetworkRow} [row]
- * @param {{ timeout?: number }} [opts] */
-export const publicClient = (row = ROW, { timeout = RPC_TIMEOUT_MS } = {}) =>
-  createPublicClient({ transport: http(row.rpcUrl, { timeout, retryCount: 0 }) });
+ * @param {{ timeout?: number, retryCount?: number, retryDelay?: number }} [opts] */
+export const publicClient = (row = ROW, { timeout = RPC_TIMEOUT_MS, retryCount = RPC_RETRY_COUNT, retryDelay = RPC_RETRY_DELAY_MS } = {}) =>
+  createPublicClient({ transport: http(row.rpcUrl, { timeout, retryCount, retryDelay }) });
 
 /** The wallet's USDC balance at latest as an atomic decimal string, or null when the RPC fails, times out, or is aborted.
  * @param {any} client
@@ -78,6 +84,65 @@ export async function usdcBalance(client, wallet, row = ROW, { signal = undefine
   const readPromise = Promise.resolve()
     .then(() => client.readContract({ address: row.usdc, abi: erc20, functionName: 'balanceOf', args: [wallet] }))
     .then(value => String(value), () => null);
+  try {
+    return await Promise.race(abortPromise ? [readPromise, timeoutPromise, abortPromise] : [readPromise, timeoutPromise]);
+  } finally {
+    clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
+
+/** Read EIP-3009 `authorizationState(authorizer, nonce)` at the finalized checkpoint for SDK `readAuthorization`.
+ * Verifies chainId and finalized block hash stability before returning proof; throws on any unavailable/inconsistent RPC state.
+ * @param {any} client
+ * @param {{ chainId: number, asset: string, payer: string, nonce: string, signal?: AbortSignal, timeoutMs?: number }} params */
+export async function readAuthorizationState(client, { chainId, asset, payer, nonce, signal = undefined, timeoutMs = RPC_TIMEOUT_MS }) {
+  if (!client || typeof client.getChainId !== 'function' || typeof client.getBlock !== 'function'
+    || typeof client.readContract !== 'function' || signal?.aborted) {
+    throw new Error('rpc_unavailable');
+  }
+  const boundedTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : RPC_TIMEOUT_MS;
+  let timer;
+  const timeoutPromise = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('rpc_unavailable')), boundedTimeoutMs);
+    timer.unref?.();
+  });
+  let onAbort;
+  const abortPromise = signal
+    ? new Promise((_resolve, reject) => {
+        onAbort = () => reject(new Error('rpc_unavailable'));
+        signal.addEventListener('abort', onAbort, { once: true });
+      })
+    : null;
+  const readPromise = (async () => {
+    if (Number(await client.getChainId()) !== chainId) throw new Error('rpc_unavailable');
+    const block = await client.getBlock({ blockTag: 'finalized' });
+    if (!block || typeof block.number !== 'bigint' || block.number < 0n
+      || typeof block.hash !== 'string' || !/^0x[\da-f]{64}$/i.test(block.hash)
+      || typeof block.timestamp !== 'bigint' || block.timestamp <= 0n) {
+      throw new Error('rpc_unavailable');
+    }
+    const used = await client.readContract({
+      address: asset,
+      abi: erc20,
+      functionName: 'authorizationState',
+      args: [payer, nonce],
+      blockNumber: block.number,
+    });
+    if (typeof used !== 'boolean') throw new Error('rpc_unavailable');
+    const verifiedBlock = await client.getBlock({ blockNumber: block.number });
+    if (signal?.aborted || !verifiedBlock || verifiedBlock.hash !== block.hash) throw new Error('rpc_unavailable');
+    return {
+      used,
+      finality: 'finalized',
+      timestamp: String(block.timestamp),
+      blockHash: block.hash,
+      chainId,
+      asset,
+      payer,
+      nonce,
+    };
+  })();
   try {
     return await Promise.race(abortPromise ? [readPromise, timeoutPromise, abortPromise] : [readPromise, timeoutPromise]);
   } finally {

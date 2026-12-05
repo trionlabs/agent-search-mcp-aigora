@@ -179,4 +179,24 @@ describe('current registered selected operation, without a second catalogue', ()
     expect(await resolver({ agentDocId, serviceDocId })).toMatchObject({ status: 'candidate', binding: {
       service: fixture.operationId, version: fixture.serviceVersion, path: fixture.path, amount: declared.payment.amount_atomic } });
   });
+  it('propagates caller AbortSignal into resolveDirectSelection and aborts in-flight readers cleanly', async () => {
+    const controller = new AbortController();
+    /** @type {AbortSignal | undefined} */
+    let seenSignal;
+    const x = await setup({
+      readProfile: vi.fn(async (_id, { signal }) => {
+        seenSignal = signal;
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        });
+      }),
+    });
+    const pending = x.resolve(reference, { signal: controller.signal });
+    await vi.waitFor(() => expect(seenSignal).toBeDefined());
+    expect(seenSignal?.aborted).toBe(false);
+    controller.abort();
+    expect(await pending).toEqual({ status: 'unavailable' });
+    expect(seenSignal?.aborted).toBe(true);
+    expect(x.readRegistration).not.toHaveBeenCalled();
+  });
 });

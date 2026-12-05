@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { assertWin32LocalPrivatePathsSync } from '@aigora/sdk/direct/node';
+import { assertWin32LocalPrivatePaths, assertWin32LocalPrivatePathsSync } from '@aigora/sdk/direct/node';
 
 const APPLICATION_ID = 0x41475059;
 const SCHEMA_VERSION = 1;
@@ -80,6 +80,57 @@ function present(path, mode, directory, platform = process.platform) {
   if (info.isSymbolicLink() || (directory ? !info.isDirectory() : !info.isFile() || info.nlink !== 1)) fail('storage_path_unsafe');
   if (platform !== 'win32' && (info.uid !== process.getuid() || (info.mode & 0o777) !== mode)) fail('storage_path_unsafe');
   return true;
+}
+
+/** Async variant of `openLedger` that runs Windows PowerShell volume/ACL verification asynchronously
+ * (via `assertWin32LocalPrivatePaths`) before opening SQLite so MCP tool calls never block the event loop.
+ * Tracks already-verified paths in a Set so any newly created file or newly appeared SQLite sidecar is still verified. */
+export async function openLedgerAsync(dir, { create = false, now = Date.now, env = undefined, platform = process.platform,
+  assertWin32Paths = assertWin32LocalPrivatePaths, assertWin32PathsSync = assertWin32LocalPrivatePathsSync } = {}) {
+  if (platform === 'win32') {
+    const verified = new Set();
+    const file = join(dir, 'ledger.sqlite'), policyFile = join(dir, 'policy.json'), parent = dirname(dir);
+    if (!present(dir, 0o700, true, platform)) {
+      if (!create) fail('wallet_not_set_up');
+      let cur = parent;
+      while (cur && !existsSync(cur)) {
+        const up = dirname(cur);
+        if (up === cur) break;
+        cur = up;
+      }
+      if (cur) {
+        await assertWin32Paths([cur], env);
+        verified.add(cur);
+      }
+    } else {
+      present(parent, 0o700, true, platform);
+      const hasFile = present(file, 0o600, false, platform);
+      if (!hasFile && !create) fail('wallet_not_set_up');
+      const win32Paths = hasFile ? [parent, dir, file] : [parent, dir];
+      if (hasFile) {
+        for (const suffix of ['-journal', '-wal', '-shm']) {
+          if (present(file + suffix, 0o600, false, platform)) win32Paths.push(file + suffix);
+        }
+        if (present(policyFile, 0o600, false, platform)) win32Paths.push(policyFile);
+      }
+      await assertWin32Paths(win32Paths, env);
+      for (const p of win32Paths) verified.add(p);
+    }
+    return openLedger(dir, {
+      create,
+      now,
+      env,
+      platform,
+      assertWin32Paths: (paths, checkEnv) => {
+        const remaining = paths.filter(p => !verified.has(p));
+        if (remaining.length > 0) {
+          assertWin32PathsSync(remaining, checkEnv);
+          for (const p of remaining) verified.add(p);
+        }
+      },
+    });
+  }
+  return openLedger(dir, { create, now, env, platform });
 }
 
 /** Open the ledger in `dir`. Nothing is created unless `create` (the gated wallet create, and tests). */
@@ -307,7 +358,7 @@ export function openLedger(dir, { create = false, now = Date.now, env = undefine
     },
     payments() {
       return db.prepare(`SELECT id, created_at, seller, json_extract(binding_json, '$.service') AS service,
-        CAST(amount_atomic AS TEXT) AS amount, payee_association, decided_by, reasons, purchase_id, status, outcome
+        CAST(amount_atomic AS TEXT) AS amount, payee_association, decided_by, reasons, purchase_id, status, outcome, payment_tx_hash
         FROM payments ORDER BY id`).all();
     },
     events() { return db.prepare('SELECT id, at, wallet, kind, actor FROM events ORDER BY id').all(); },

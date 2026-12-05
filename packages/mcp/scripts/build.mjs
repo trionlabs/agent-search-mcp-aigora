@@ -74,18 +74,31 @@ const singleNodeModulesPlugin = {
       return null;
     });
 
+    const realpathCache = new Map();
+    const cachedRealpath = (target) => {
+      if (!target) return '';
+      if (realpathCache.has(target)) return realpathCache.get(target);
+      let resolved = '';
+      try {
+        resolved = realpathSync(target);
+      } catch {
+        resolved = '';
+      }
+      realpathCache.set(target, resolved);
+      return resolved;
+    };
+
     buildApi.onResolve({ filter: /.*/ }, async (args) => {
       if (isBuiltin(args.path) || args.pluginData?.fromSingleRoot) return null;
       const isBare = /^[^./]/.test(args.path);
-      let importerReal = '';
-      if (args.importer) {
-        try {
-          importerReal = realpathSync(args.importer);
-        } catch {
-          importerReal = '';
-        }
-      }
-      const reroot = isBare && !importerReal.startsWith(mcpNodeModulesPrefix);
+      const importerReal = cachedRealpath(args.importer);
+      const inMcpNodeModules = importerReal.startsWith(mcpNodeModulesPrefix);
+      const reroot = isBare && !inMcpNodeModules;
+      const maybePure = !inMcpNodeModules
+        || importerReal.startsWith(x402CorePrefix)
+        || importerReal.startsWith(x402EvmPrefix)
+        || args.path.startsWith('@x402/');
+      if (!reroot && !maybePure) return null;
       const resolveDir = reroot ? PACKAGE_ROOT : args.resolveDir;
       const result = await buildApi.resolve(args.path, {
         resolveDir,
@@ -94,12 +107,7 @@ const singleNodeModulesPlugin = {
       });
       if (result.errors.length > 0 || !result.path) return null;
 
-      let targetReal = result.path;
-      try {
-        targetReal = realpathSync(result.path);
-      } catch {
-        // Keep unresolved path as-is.
-      }
+      const targetReal = cachedRealpath(result.path) || result.path;
       const pureSideEffectFree = targetReal.startsWith(sdkSrcPrefix)
         || targetReal.startsWith(x402CorePrefix)
         || targetReal.startsWith(x402EvmPrefix);

@@ -550,14 +550,25 @@ describe('Node durable purchase store', () => {
       syncBuiltinESMExports();
       try {
         expect(() => directNode.assertLocalFilesystemSync(root, 'linux')).not.toThrow();
-        expect(() => directNode.assertLocalFilesystemSync(root, 'darwin')).toThrow('storage_path_unsafe');
       } finally { okLinux.mockRestore(); syncBuiltinESMExports(); }
-      const okDarwin = vi.spyOn(fs, 'statfsSync').mockImplementation((p, o) => Object.assign(actualStatfs(p, o), { type: 26 }));
-      syncBuiltinESMExports();
-      try {
-        expect(() => directNode.assertLocalFilesystemSync(root, 'darwin')).not.toThrow();
-        expect(() => directNode.assertLocalFilesystemSync(root, 'linux')).toThrow('storage_path_unsafe');
-      } finally { okDarwin.mockRestore(); syncBuiltinESMExports(); }
+      const darwinDfOk = 'Filesystem 512-blocks Used Available Capacity Mounted on\n/dev/disk3s1s1 965595304 20286368 424989472 5% /\n';
+      const darwinCalls = [];
+      const mockDf = vi.fn((bin, args, opts) => {
+        darwinCalls.push({ bin, args, env: opts?.env });
+        return darwinDfOk;
+      });
+      expect(() => directNode.assertLocalFilesystemSync(root, 'darwin', { execFileSync: /** @type {any} */ (mockDf) })).not.toThrow();
+      expect(darwinCalls).toEqual([{
+        bin: '/bin/df',
+        args: ['-T', 'apfs,hfs', '--', root],
+        env: { PATH: '/bin:/usr/bin', LC_ALL: 'C' },
+      }]);
+      expect(() => directNode.assertLocalFilesystemSync(root, 'darwin', {
+        execFileSync: /** @type {any} */ (() => 'Filesystem 512-blocks Used Available Capacity Mounted on\n'),
+      })).toThrow('storage_path_unsafe');
+      expect(() => directNode.assertLocalFilesystemSync(root, 'darwin', {
+        execFileSync: /** @type {any} */ (() => { throw new Error('df failed'); }),
+      })).toThrow('storage_path_unsafe');
       const badFs = vi.spyOn(fs, 'statfsSync').mockImplementation((p, o) => Object.assign(actualStatfs(p, o), { type: 0x794c7630 }));
       syncBuiltinESMExports();
       try {
@@ -748,17 +759,17 @@ describe('Node durable purchase store', () => {
     expect(await bounded(contender.exit)).toEqual({ code: 0, signal: null });
   }, 15000);
 
-  it('prechecks Linux local filesystems (ext4/xfs/btrfs) on deepest existing ancestor and rejects tmpfs/overlayfs/NFS/FUSE/symlinks', async () => {
+  it('prechecks Linux local filesystems (ext4/xfs/btrfs/zfs/f2fs/bcachefs) on deepest existing ancestor and rejects tmpfs/overlayfs/NFS/FUSE/symlinks', async () => {
     const directNode = await import('../src/directNode.js');
     expect(directNode.assertLinuxLocalPrivatePathSync).toBeTypeOf('function');
-    expect(directNode.LINUX_LOCAL_FS_TYPES).toEqual([0xef53, 0x58465342, 0x9123683e]);
+    expect(directNode.LINUX_LOCAL_FS_TYPES).toEqual([0xef53, 0x58465342, 0x9123683e, 0x2fc12fc1, 0xf2f52010, 0xca451a4e]);
 
     const root = await mkdtemp(join(await realpath(tmpdir()), 'aigora-node-store-test-linux-fs-'));
     roots.push(root);
     const nested = join(root, 'not-yet-created', '.aigora', 'pay');
 
-    // Accepts ext4, xfs, btrfs via statfs DI on deepest existing ancestor.
-    for (const fsType of [0xef53, 0x58465342, 0x9123683e]) {
+    // Accepts ext4, xfs, btrfs, zfs, f2fs, bcachefs via statfs DI on deepest existing ancestor.
+    for (const fsType of [0xef53, 0x58465342, 0x9123683e, 0x2fc12fc1, 0xf2f52010, 0xca451a4e]) {
       const ancestor = directNode.assertLinuxLocalPrivatePathSync(nested, {
         statfs: () => /** @type {any} */ ({ type: fsType }),
       });
@@ -798,5 +809,111 @@ describe('Node durable purchase store', () => {
     expect(() => directNode.assertLinuxLocalPrivatePathSync(nested, {
       statfs: () => { throw new Error('EACCES'); },
     })).toThrow('storage_path_unsafe');
+  });
+
+  it('allows Fedora Silverblue/Atomic symlinked home root (/home -> /var/home) while rejecting symlinks inside ~/.aigora/**', async () => {
+    const directNode = await import('../src/directNode.js');
+    const create = await factory();
+    const root = await mkdtemp(join(await realpath(tmpdir()), 'aigora-node-store-test-silverblue-'));
+    roots.push(root);
+    const varHome = join(root, 'var', 'home');
+    const realAlice = join(varHome, 'alice');
+    await mkdir(realAlice, { recursive: true, mode: 0o700 });
+    const symHome = join(root, 'home');
+    await symlink(varHome, symHome);
+    const homeDir = join(symHome, 'alice');
+
+    // 1. Precheck canonicalizes /home -> /var/home above homeDir and accepts ~/.aigora/pay.
+    const payPath = join(homeDir, '.aigora', 'pay');
+    expect(directNode.assertLinuxLocalPrivatePathSync(payPath, {
+      homeDir,
+      statfs: () => /** @type {any} */ ({ type: 0xef53 }),
+    })).toBe(realAlice);
+
+    // 2. createNodeDirectStore works cleanly under canonicalized homeDir.
+    await mkdir(join(realAlice, '.aigora', 'pay'), { recursive: true, mode: 0o700 });
+    const store = await create({ directory: join(payPath, 'store'), homeDir });
+    stores.push(store);
+    await store.compareAndSwap(ownerA, 'silverblue-1', null, record('silverblue-1'));
+    expect((await store.read(ownerA, 'silverblue-1')).value).toEqual(record('silverblue-1'));
+
+    // 3. A symlink INSIDE ~/.aigora/** is STILL strictly rejected.
+    const evilTarget = join(root, 'evil');
+    await mkdir(evilTarget, { mode: 0o700 });
+    await symlink(evilTarget, join(realAlice, '.aigora', 'evil-link'));
+    expect(() => directNode.assertLinuxLocalPrivatePathSync(join(homeDir, '.aigora', 'evil-link', 'pay'), {
+      homeDir,
+      statfs: () => /** @type {any} */ ({ type: 0xef53 }),
+    })).toThrow('storage_path_unsafe');
+  });
+
+  it('recovers from an interrupted first-time init leaving app===0, schema===0 with a hot rollback journal, while failing closed on cold/short journals and foreign or sqlitecache tables', async () => {
+    const create = await factory();
+    const root = await mkdtemp(join(await realpath(tmpdir()), 'aigora-node-store-test-hot-journal-'));
+    await chmod(root, 0o700);
+    roots.push(root);
+
+    const makeHotJournal = (initialDbPages = 0) => {
+      const buf = Buffer.alloc(512, 0);
+      Buffer.from([0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]).copy(buf, 0);
+      buf.writeUInt32BE(0, 8);              // pageCount = 0
+      buf.writeUInt32BE(initialDbPages, 16); // initialDbPages
+      buf.writeUInt32BE(512, 20);           // sectorSize
+      buf.writeUInt32BE(4096, 24);          // pageSize
+      return buf;
+    };
+
+    // 1. Non-zero SQLite header with app=0, schema=0 and NO journal fails closed.
+    const noJournalDir = join(root, 'no-journal');
+    await mkdir(noJournalDir, { mode: 0o700 });
+    const foreignDb = new DatabaseSync(join(noJournalDir, 'data.sqlite'));
+    foreignDb.exec('CREATE TABLE t(x INT); DROP TABLE t;');
+    foreignDb.close();
+    await chmod(join(noJournalDir, 'data.sqlite'), 0o600);
+    await expect(create({ directory: noJournalDir })).rejects.toMatchObject({ code: 'storage_path_unsafe' });
+
+    // 2. Cold (zeroed) 512-byte -journal and short (< 512 B) magic -journal both fail closed.
+    const coldDir = join(root, 'cold-journal');
+    await mkdir(coldDir, { mode: 0o700 });
+    const coldDb = new DatabaseSync(join(coldDir, 'data.sqlite'));
+    coldDb.exec('CREATE TABLE t(x INT); DROP TABLE t;');
+    coldDb.close();
+    await chmod(join(coldDir, 'data.sqlite'), 0o600);
+    await writeFile(join(coldDir, 'data.sqlite-journal'), Buffer.alloc(512, 0), { mode: 0o600 });
+    await expect(create({ directory: coldDir })).rejects.toMatchObject({ code: 'storage_path_unsafe' });
+
+    const shortDir = join(root, 'short-journal');
+    await mkdir(shortDir, { mode: 0o700 });
+    const shortDb = new DatabaseSync(join(shortDir, 'data.sqlite'));
+    shortDb.exec('CREATE TABLE t(x INT); DROP TABLE t;');
+    shortDb.close();
+    await chmod(join(shortDir, 'data.sqlite'), 0o600);
+    await writeFile(join(shortDir, 'data.sqlite-journal'), makeHotJournal().subarray(0, 64), { mode: 0o600 });
+    await expect(create({ directory: shortDir })).rejects.toMatchObject({ code: 'storage_path_unsafe' });
+
+    // 3. Same app=0, schema=0 empty SQLite file WITH a valid hot rollback journal (magic + >= 512 B) recovers cleanly.
+    const hotDir = join(root, 'hot-journal');
+    await mkdir(hotDir, { mode: 0o700 });
+    const emptyDb = new DatabaseSync(join(hotDir, 'data.sqlite'));
+    emptyDb.exec('CREATE TABLE t(x INT); DROP TABLE t;');
+    emptyDb.close();
+    await chmod(join(hotDir, 'data.sqlite'), 0o600);
+    await writeFile(join(hotDir, 'data.sqlite-journal'), makeHotJournal(), { mode: 0o600 });
+    const recovered = await create({ directory: hotDir });
+    stores.push(recovered);
+    await recovered.compareAndSwap(ownerA, 'recovered-1', null, record('recovered-1'));
+    expect((await recovered.read(ownerA, 'recovered-1')).value).toEqual(record('recovered-1'));
+
+    // 4. Even WITH a valid hot rollback journal, foreign tables (including `sqlitecache` testing ESCAPE '\') fail closed.
+    for (const [label, tableName] of [['other_app', 'other_app'], ['sqlitecache', 'sqlitecache']]) {
+      const foreignTableDir = join(root, `foreign-table-${label}`);
+      await mkdir(foreignTableDir, { mode: 0o700 });
+      const foreignTableDb = new DatabaseSync(join(foreignTableDir, 'data.sqlite'));
+      foreignTableDb.exec(`CREATE TABLE ${tableName}(x INT);`);
+      foreignTableDb.close();
+      await chmod(join(foreignTableDir, 'data.sqlite'), 0o600);
+      await writeFile(join(foreignTableDir, 'data.sqlite-journal'), makeHotJournal(2), { mode: 0o600 });
+      await expect(create({ directory: foreignTableDir }), label).rejects.toMatchObject({ code: 'storage_path_unsafe' });
+    }
   });
 });

@@ -347,7 +347,7 @@ function passphrasePage(nonce) {
       sent = true;
       input.disabled = true; cancel.disabled = true; submit.disabled = true;
       input.value = '';
-      const submittedText = typeof shown.submitted === 'string' ? clean(shown.submitted) : 'Passphrase submitted — you can close this tab.';
+      const submittedText = typeof shown.submitted === 'string' ? clean(shown.submitted) : 'Passphrase sent — check your assistant for status.';
       const cancelledText = typeof shown.cancelled === 'string' ? clean(shown.cancelled) : 'Cancelled — you can close this tab.';
       const unavailableText = typeof shown.unavailable === 'string' ? clean(shown.unavailable) : 'Unlock unavailable — you can close this tab.';
       fetch('/unlock', {method: 'POST', credentials: 'omit', headers: {...headers, 'content-type': 'application/json'},

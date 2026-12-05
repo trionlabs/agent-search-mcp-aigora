@@ -1,3 +1,52 @@
+# @aigora/mcp 0.3.2 — cross-OS filesystem, x402 recovery & bridge reliability hardening
+
+Patch release building on `0.3.1` (default `https://mcp.aigora.org/mcp` unchanged per `PRD M6.12`, zero runtime
+npm dependencies, zero `npm audit` vulnerabilities, 100% `checkJs` across `sdk`/`pay`/`mcp`, and
+`src/clientConfig.js`, `release/0.1.0.json`..`0.3.1.json`, and `apps/web` parity preserved):
+
+- **Bridge & CLI ergonomics & graceful degradation (`bin/mcp.js`, `src/cli.js`, `src/initConfig.js`,
+  `src/bridge.js`, `src/payServer.js`, `src/walletCli.js`):**
+  - Clean Node.js 24+ startup check in `bin/mcp.js` / `cli.js` for `wallet` and wallet-mode `run` (replacing raw
+    `ERR_UNKNOWN_BUILTIN_MODULE: node:sqlite` on Node `< 24`);
+  - On `runtime_unsafe` (`NODE_OPTIONS`) in wallet-mode `run`, logs the `"env": { "NODE_OPTIONS": "" }` recovery
+    hint and falls back cleanly to the read-only walletless bridge (never loading key/pay code, blocking reserved
+    payment tools locally with `-32601` + `runtime_unsafe` hint) so read-only editors never crash;
+  - Strict `--url` validation on `run` (exits `2` on missing/empty/flag-like values instead of silently falling
+    back to prod), `--version` / `-v`, and non-hanging `run --help`;
+  - `init` refuses to silently overwrite existing hosted HTTP/SSE `aigora` entries and automatically pins
+    `@aigora/mcp@0.3.2` when a local wallet exists;
+  - Reuses auto-reconnecting `rowMcp` and public `onRequestSettled`/`abortInFlightRequests` lifecycle hooks from
+    `packages/pay/src/server.js` (zero private SDK monkey-patching), registers idempotent `SIGTERM`/`SIGINT`/
+    `stdin close` shutdown handlers, fails orphaned `remoteOwnedIds` with `-32603` if the remote transport
+    closes unexpectedly, logs a concise stderr warning when a local wallet exists on a read/intent-only host,
+    degrades gracefully to local `payServer` for admitted hosts on `initialize`/`tools/list` during
+    `mcp.aigora.org` outages (preserving full remote anti-shadowing whenever remote replies), adds `"run
+    'wallet init' in your own terminal, then restart the MCP client"` hint on walletless reserved-tool `-32601`,
+    and includes `-y` consistently in `walletCli.js` `npx` snippets;
+- **Cross-OS storage & x402 purchase/recovery fixes bundled from `@aigora/sdk` & `@aigora/pay`:**
+  - macOS APFS/HFS+ verification via `/bin/df -T apfs,hfs` with a minimal environment (macOS 13–15+ compatible,
+    replacing dynamic XNU `statfs.f_type` constants), Linux ZFS/F2FS/bcachefs support, Fedora Silverblue
+    `/home -> /var/home` canonicalized home root support, hot `-journal` crash recovery (validating SQLite
+    rollback journal magic), and async Windows path verification;
+  - Unwedges x402 deadlocks: wires finalized on-chain `USDC.authorizationState` into `readAuthorization`
+    (unblocking expired `closed_unpaid` repeats), replays saved authorizations in `get_purchase` on `404`/`409`
+    without re-signing, clears `signingStarted` on definitive `preSignRefused` errors from `markSigned` instead of
+    stranding in `reconciliation_required`, and eliminates 5× redundant `select()` rounds (`15s` TTL + live
+    pre-sign `revalidate`);
+  - Structural JSON-safe `clampEnvelope` (always valid `JSON.parse`-able output within `8192` UTF-8 bytes),
+    distinct file-unlock error codes (`approval_unavailable`, `unlock_cancelled`, `passphrase_incorrect`),
+    honest passphrase submission text (`"Passphrase sent — check your assistant for status."`), Linux
+    `secret-tool` stderr-aware `wallet_not_set_up` vs `wallet_locked` distinction + `--keystore file` hint,
+    `reader.on('error')` signer IPC guard, single-use `https.Agent` for pinned receipt feedback, Forno RPC retry
+    within 3s, `--days` `1..7` cap validation, non-zero exit on `wallet status` errors, and `payment_tx_hash`
+    column in human-only `wallet log`.
+
+`release/0.3.2.json` qualifies this Node 24 tarball: its SHA-256, npm integrity, file allowlist, `< 3 MB`
+unpacked size, `dependencies: {}`, and the default MCP URL (`https://mcp.aigora.org/mcp`) the bundle connects
+to. `npm run verify:release` fails if any of them changes.
+
+---
+
 # @aigora/mcp 0.3.1 — comprehensive security & UX hardening
 
 Patch release building on `0.3.0` (custom-domain default `https://mcp.aigora.org/mcp` unchanged per `PRD M6.12`)

@@ -275,7 +275,7 @@ describe('0600 AES-256-GCM + scrypt (N=2^17) encrypted keystore fallback', () =>
     expect(() => decryptKeyRecord(rec, { ...item, account: `0x${'9'.repeat(40)}` }, PASS)).toThrow('wallet_locked');
     const badTag = { ...rec, tag: `${(parseInt(rec.tag.slice(0, 2), 16) ^ 0xff).toString(16).padStart(2, '0')}${rec.tag.slice(2)}` };
     expect(() => decryptKeyRecord(badTag, item, PASS)).toThrow('wallet_locked');
-  });
+  }, 15_000);
 
   it('refuses group/world readable keystore or symlink with storage_path_unsafe', async () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'aigora-aes-perm-')));
@@ -361,5 +361,19 @@ describe('deterministic backend encoding in item.service (env-drift immunity)', 
     expect(guiStore.backend).toBe('secret-tool');
     expect(await guiStore.read(fileItem)).toBe(TEST_KEY);
     expect(guiStore.deleteCommand(fileItem)).toBe(`rm -f '${customKs}'`);
+  });
+
+  it('distinguishes Linux secret-tool exit 1 with empty stderr (wallet_not_set_up) from non-empty stderr (wallet_locked)', async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'aigora-st-stderr-')));
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const item = { service: serviceName('secret-tool', 'fedcba9876543210'), account: WALLET };
+
+    const missingBin = fakeScript(`process.exit(1);`).bin;
+    const missingStore = createKeyStore({ platform: 'linux', dir, secretToolBin: missingBin, hasCommand: () => true });
+    await expect(missingStore.read(item)).rejects.toMatchObject({ code: 'wallet_not_set_up' });
+
+    const lockedBin = fakeScript(`process.stderr.write('Cannot autolaunch D-Bus without X11 $DISPLAY\\n'); process.exit(1);`).bin;
+    const lockedStore = createKeyStore({ platform: 'linux', dir, secretToolBin: lockedBin, hasCommand: () => true });
+    await expect(lockedStore.read(item)).rejects.toMatchObject({ code: 'wallet_locked' });
   });
 });

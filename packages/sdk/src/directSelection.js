@@ -78,7 +78,8 @@ async function bounded(work, timeout, outer) {
 export function createDirectSelectionResolver({ chain: rawChain, profiles = [], readProfile, readRegistration,
   readPublicDocument, now = Date.now, cryptoImpl }) {
   const chain = scope(rawChain), approvedProfiles = directData(profiles, 32768);
-  return async function resolveDirectSelection(raw) {
+  return async function resolveDirectSelection(raw, options = /** @type {{signal?: AbortSignal}} */ ({})) {
+    const outerSignal = options?.signal;
     try {
       const reference = directData(raw, 1024);
       if (!reference || canonicalDirectData(Object.keys(reference).sort()) !== '["agentDocId","serviceDocId"]'
@@ -169,7 +170,7 @@ export function createDirectSelectionResolver({ chain: rawChain, profiles = [], 
           'tokenURI', 'blockNumber', 'blockHash', 'observedAt'].map(key => [key, registration[key]]));
         return { status: 'candidate', serviceKey: approved.serviceKey, reference, binding, contractHash, inputSchema, outputSchema,
           payeeAssociation, sellerObservation: observation, registration: registrationEvidence, documents: [metadata.evidence, document.evidence] };
-      }, 30_000);
+      }, 30_000, outerSignal);
     } catch (error) { return { status: error?.selectionStatus ?? 'unavailable' }; }
   };
 }

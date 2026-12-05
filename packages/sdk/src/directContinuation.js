@@ -13,7 +13,16 @@ const known = new Set(['invalid_input', 'input_too_large', 'unknown_service', 'o
   'consent_rejected', 'signer_unavailable', 'storage_unavailable', 'locks_unavailable', 'lock_unavailable',
   'reconciliation_required', 'purchase_not_found', 'disclosure_consumed', 'result_unavailable', 'target_unavailable',
   'quote_expired', 'quote_still_valid', 'self_purchase']);
-const safeError = error => known.has(error?.message) ? error.message : 'continuation_unavailable';
+const preSignCodes = new Set(['wallet_frozen', 'wallet_locked', 'policy_changed', 'policy_expired',
+  'policy_invalid', 'policy_untrusted', 'reservation_mismatch', 'typed_data_refused', 'network_unsupported',
+  'wallet_not_set_up', 'storage_path_unsafe']);
+const safeError = error => {
+  if (error?.preSignRefused === true) {
+    const refusalCode = typeof error.code === 'string' ? error.code : error.message;
+    if (preSignCodes.has(refusalCode) || known.has(refusalCode)) return refusalCode;
+  }
+  return known.has(error?.message) ? error.message : 'continuation_unavailable';
+};
 
 function ownerSnapshot(raw) {
   const owner = directData(raw, 2048);
@@ -296,14 +305,17 @@ export function createDirectContinuation({ bindings, store, getOwner, cryptoImpl
       return publicStatus(recovered, intent);
     });
   }
-  async function retryOriginal(raw) {
+  /** @param {any} raw @param {{ signal?: AbortSignal }} [options] */
+  async function retryOriginal(raw, options = undefined) {
+    const signal = options?.signal;
     return withIntent(raw, false, async context => {
       const { view, intent } = await load(context);
       if (!view?.hasAuthorization) {
         if (intent.signingStarted || hasAuthority(view, intent)) fail('reconciliation_required');
         return publicStatus(view, intent);
       }
-      const recovered = await buyer.retry(intent.purchaseId);
+      if (signal?.aborted) return publicStatus(view, intent);
+      const recovered = await buyer.retry(intent.purchaseId, signal ? { signal } : undefined);
       checkOwner(context.ctx);
       return publicStatus(recovered, intent);
     });
@@ -371,7 +383,14 @@ export function createDirectContinuation({ bindings, store, getOwner, cryptoImpl
             if (valid !== true) fail('consent_rejected');
           }
           invoked = true;
-          return await signer.signTypedData(data);
+          try {
+            return await signer.signTypedData(data);
+          } catch (signError) {
+            // Trusted signer definitively refused BEFORE signing (e.g. ledger markSigned rejected);
+            // no signature was produced, so treat as known-unsent instead of reconciliation_required.
+            if (signError && signError.preSignRefused === true) invoked = false;
+            throw signError;
+          }
         } catch (error) { consentFailure = error; throw error; }
       } };
       try { view = await buyer.pay(intent.purchaseId, { signer: wrapped }); }
