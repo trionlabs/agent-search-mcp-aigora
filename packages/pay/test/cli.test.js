@@ -639,4 +639,75 @@ describe('CLI log error handling and askSecret EOF hardening', () => {
     expect(fakeInput.setRawMode).toHaveBeenNthCalledWith(2, false);
     expect(errOut.text()).toBe('Passphrase: \n');
   });
+
+  it('status() exits 1 on storage_path_unsafe/policy_untrusted (while keeping exit 0 on wallet_not_set_up) and includes keychain.service when healthy', async () => {
+    const healthyDir = payDir();
+    seed(healthyDir, policy(), { now: () => NOW }).close();
+    const okOut = capture();
+    expect(await status({ dir: healthyDir, rpc: { readContract: async () => 500_000n }, out: okOut, now: () => NOW })).toBe(0);
+    const parsedOk = JSON.parse(okOut.out.join(''));
+    expect(parsedOk.keychain).toEqual({ service: policy().keychain.service });
+
+    const unsafeOut = capture();
+    chmodSync(join(healthyDir, 'ledger.sqlite'), 0o644);
+    expect(await status({ dir: healthyDir, rpc: { readContract: async () => 500_000n }, out: unsafeOut, now: () => NOW })).toBe(1);
+    expect(JSON.parse(unsafeOut.out.join(''))).toEqual({ code: 'storage_path_unsafe' });
+
+    const untrustedDir = payDir();
+    seed(untrustedDir, policy(), { now: () => NOW }).close();
+    writeFileSync(join(untrustedDir, 'policy.json'), JSON.stringify({ ...policy(), mainWallet: `0x${'9'.repeat(40)}` }), { mode: 0o600 });
+    const untrustedOut = capture();
+    expect(await status({ dir: untrustedDir, rpc: { readContract: async () => 500_000n }, out: untrustedOut, now: () => NOW })).toBe(1);
+    expect(JSON.parse(untrustedOut.out.join(''))).toEqual({ code: 'policy_untrusted' });
+  });
+
+  it('log() prints a TSV header row and the 12th payment_tx_hash column for both unsettled and settled payments', () => {
+    const dir = payDir();
+    const ledger = seed(dir, policy(), { now: () => NOW });
+    const d1 = details();
+    const { rowId } = ledger.reserve(evaluate({ row: ROW, kind: 'payment', context: context(), profiles: PROFILES, details: d1 }), record({ human: true }));
+    ledger.markSigned({ rowId, nonce: d1.nonce, payTo: d1.terms.payTo, amount: '50000', chainId: ROW.chainId, validAfter: '0', validBefore: d1.validBefore }, recheck(ROWS));
+    const txHash = `0x${'de'.repeat(32)}`;
+    ledger.setOutcome('purchase-1', 'canonical', txHash);
+    const d2 = details(undefined, { purchaseId: 'purchase-2', nonce: `0x${'3'.repeat(64)}` });
+    ledger.reserve(evaluate({ row: ROW, kind: 'payment', context: context(), profiles: PROFILES, details: d2 }), record({ purchaseId: 'purchase-2', nonce: d2.nonce, human: true }));
+    ledger.close();
+
+    const out = capture();
+    expect(log({ dir, out })).toBe(0);
+    const lines = out.out.join('').trim().split('\n');
+    expect(lines[0].split('\t')).toEqual([
+      'kind', 'at', 'seller', 'service', 'amount_usdc', 'payee_association',
+      'decided_by', 'reasons', 'purchase_id', 'status', 'outcome', 'payment_tx_hash',
+    ]);
+    const p1 = lines[1].split('\t');
+    const p2 = lines[2].split('\t');
+    expect(p1[8]).toBe('purchase-1');
+    expect(p1[11]).toBe(txHash);
+    expect(p2[8]).toBe('purchase-2');
+    expect(p2[11]).toBe('-');
+  });
+
+  it('wallet create on Linux includes --keystore file recovery hint when keyring fails with keychain_unavailable', async () => {
+    const dir = payDir();
+    const out = capture();
+    const failingStore = {
+      backend: 'secret-tool',
+      add: async () => { throw Object.assign(new Error('keychain_unavailable'), { code: 'keychain_unavailable' }); },
+    };
+    const code = await wallet({
+      argv: ['create', '--client', 'claude-code'],
+      dir,
+      out,
+      now: () => NOW,
+      keyStore: failingStore,
+      runHost: async () => {},
+      io: human({ platform: 'linux', ask: async () => 'yes' }),
+      assertLinuxLocalFs: () => {},
+    });
+    expect(code).toBe(1);
+    const body = JSON.parse(out.out.at(-1));
+    expect(body).toMatchObject({ code: 'keychain_unavailable' });
+    expect(body.hint).toContain('--keystore file');
+  });
 });

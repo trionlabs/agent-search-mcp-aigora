@@ -49,19 +49,19 @@ const temp = await mkdtemp(join(tmpdir(), 'aigora-mcp-release-'));
 let server;
 let bridge;
 try {
+  const packageJson = JSON.parse(await readFile(join(PACKAGE_ROOT, 'package.json'), 'utf8'));
   const pack = JSON.parse((await run(NPM, ['pack', '--json', '--pack-destination', temp], {
     cwd: PACKAGE_ROOT,
   })).stdout)[0];
   const paths = pack.files.map((file) => file.path).sort();
   equal(paths, EXPECTED_FILES, 'tarball allowlist');
   assert(pack.name === '@aigora/mcp', 'package name');
-  assert(pack.version === '0.3.1', 'release version 0.3.1');
+  assert(pack.version === packageJson.version, `release version ${packageJson.version}`);
   assert(pack.unpackedSize < MAX_PACKAGE_BYTES, 'tarball unpacked size < 3 MB');
 
   const tarball = join(temp, pack.filename);
   const bytes = await readFile(tarball);
   const sha256 = createHash('sha256').update(bytes).digest('hex');
-  const packageJson = JSON.parse(await readFile(join(PACKAGE_ROOT, 'package.json'), 'utf8'));
   assert(packageJson.private === false, 'package is public');
   assert(packageJson.license === 'Apache-2.0', 'Apache-2.0 license');
   assert(packageJson.publishConfig?.access === 'public', 'public npm access');

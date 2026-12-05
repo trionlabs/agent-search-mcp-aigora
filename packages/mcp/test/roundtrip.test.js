@@ -74,7 +74,7 @@ describe('stdio ⇄ streamable-http round-trip against local fixture MCP server'
       jsonrpc: '2.0',
       id: 1,
       method: 'initialize',
-      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'roundtrip-test', version: '0.3.1' } },
+      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'roundtrip-test', version: '0.3.2' } },
     });
     const init = await replyFor(bridge, 1);
     expect(init.result?.serverInfo?.name).toBeTruthy();
@@ -144,7 +144,7 @@ describe('stdio ⇄ streamable-http round-trip against local fixture MCP server'
       jsonrpc: '2.0',
       id: 1,
       method: 'initialize',
-      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'claude-code', version: '0.3.1' } },
+      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'claude-code', version: '0.3.2' } },
     });
     const init = await replyFor(muxBridge, 1);
     expect(init.result?.serverInfo?.name).toBeTruthy();

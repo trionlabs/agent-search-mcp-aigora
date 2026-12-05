@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { MAINNET, ROW } from '../src/chain.js';
 
 const skill = readFileSync(new URL('../skill.md', import.meta.url), 'utf8');
+const mcpVersion = JSON.parse(readFileSync(new URL('../../mcp/package.json', import.meta.url), 'utf8')).version;
 const section = name => skill.split(/^## /m).find(part => part.startsWith(name)) ?? '';
 const commands = text => [...text.matchAll(/^\s*(claude|codex) mcp add .*$/gm)].map(match => match[0].trim());
 
@@ -13,12 +14,12 @@ describe('skill.md', () => {
   });
   it.each([
     ['Claude Code', [
-      `claude mcp add --transport stdio --scope user aigora -- npx -y @aigora/mcp@0.3.1 run --url ${MAINNET.mcpUrl}`,
-      `claude mcp add --transport stdio --scope user aigora-sepolia -- npx -y @aigora/mcp@0.3.1 run --url ${ROW.mcpUrl}`,
+      `claude mcp add --transport stdio --scope user aigora -- npx -y @aigora/mcp@${mcpVersion} run --url ${MAINNET.mcpUrl}`,
+      `claude mcp add --transport stdio --scope user aigora-sepolia -- npx -y @aigora/mcp@${mcpVersion} run --url ${ROW.mcpUrl}`,
     ]],
     ['Codex', [
-      `codex mcp add aigora -- npx -y @aigora/mcp@0.3.1 run --url ${MAINNET.mcpUrl}`,
-      `codex mcp add aigora-sepolia -- npx -y @aigora/mcp@0.3.1 run --url ${ROW.mcpUrl}`,
+      `codex mcp add aigora -- npx -y @aigora/mcp@${mcpVersion} run --url ${MAINNET.mcpUrl}`,
+      `codex mcp add aigora-sepolia -- npx -y @aigora/mcp@${mcpVersion} run --url ${ROW.mcpUrl}`,
     ]],
   ])('gives the assistant pinned %s discovery lines for Mainnet and Sepolia', (host, lines) => {
     expect(commands(section(host))).toEqual(lines);

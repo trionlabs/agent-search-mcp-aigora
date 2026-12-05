@@ -4,7 +4,6 @@
 // and hard-rejecting any remote tool attempting to shadow local payment tool names.
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -16,6 +15,7 @@ import {
   apiKeyForRow as payApiKeyForRow,
   createSelection,
   createServer,
+  rowMcp as payRowMcp,
   scrubSignerEnv,
   signerClient,
   validApiKey,
@@ -86,53 +86,14 @@ export function apiKeyForRow(row, apiKey, bridgeUrl) {
 }
 
 /**
- * Row discovery MCP client (`get_agent_profile` only). Sends `AIGORA_API_KEY` Bearer header ONLY to `row.mcpUrl`.
- * @param {{ mcpUrl: string }} [row]
+ * Row discovery MCP client (`get_agent_profile` only). Reuses `packages/pay`'s auto-reconnecting `rowMcp`
+ * with `@aigora/mcp` client metadata and Bearer header scoped strictly to `row.mcpUrl`.
+ * @param {any} [row]
  * @param {string | null} [apiKey]
  * @param {(url: URL, options?: { requestInit?: { headers: { authorization: string } } }) => any} [createTransport]
  */
-export function rowMcp(row = ROW, apiKey = null, createTransport = (url, options) => new StreamableHTTPClientTransport(url, options)) {
-  /** @type {Promise<Client> | undefined} */
-  let connected;
-  let closed = false;
-  /** @type {Promise<void> | undefined} */
-  let closePromise;
-  const key = validApiKey(apiKey);
-  const requestInit = key ? { headers: { authorization: `Bearer ${key}` } } : undefined;
-  return {
-    /**
-     * @param {any} params
-     * @param {any} [schema]
-     * @param {any} [options]
-     */
-    async callTool(params, schema, options) {
-      if (closed) throw new Error('row MCP client closed');
-      connected ??= (async () => {
-        const client = new Client({ name: 'aigora-mcp', version: PACKAGE_VERSION });
-        await client.connect(createTransport(new URL(row.mcpUrl), requestInit ? { requestInit } : undefined));
-        if (closed) {
-          await client.close().catch(() => {});
-          throw new Error('row MCP client closed');
-        }
-        return client;
-      })().catch((error) => {
-        connected = undefined;
-        throw error;
-      });
-      return (await connected).callTool(params, schema, options);
-    },
-    close() {
-      closed = true;
-      closePromise ??= (async () => {
-        const pending = connected;
-        connected = undefined;
-        if (!pending) return;
-        const client = await pending.catch(() => null);
-        if (client) await client.close().catch(() => {});
-      })();
-      return closePromise;
-    },
-  };
+export function rowMcp(row = ROW, apiKey = null, createTransport = undefined) {
+  return payRowMcp(row, apiKey, createTransport, { clientName: 'aigora-mcp', clientVersion: PACKAGE_VERSION });
 }
 
 /** @param {Record<string, any>} [opts] */
@@ -198,10 +159,17 @@ export async function startPayBridge(opts = {}) {
   const env = opts.env ?? process.env;
   const { url, apiKey, requestInit } = validateBridgeConfig({ url: opts.url, apiKey: opts.apiKey, env });
   const onError = opts.onError ?? ((where, err) => console.error(`[aigora-mcp] ${where}: ${formatBridgeError(err)}`));
+  const onWarn = opts.onWarn ?? ((message) => console.error(message));
 
   const admittedClients = opts.clients ?? PAY_CLIENTS;
   const refusedClients = opts.refusedClients ?? PAY_REFUSED_CLIENTS;
   let hostAdmitted = false;
+  let degradedRemoteWarned = false;
+  const warnDegradedRemote = () => {
+    if (degradedRemoteWarned) return;
+    degradedRemoteWarned = true;
+    onWarn('[aigora-mcp] remote MCP unavailable — running with local payment tools only; restart the MCP client to restore remote tools');
+  };
   const isAdmittedHost = (name) =>
     typeof name === 'string' && !refusedClients.includes(name) && admittedClients.includes(name);
 
@@ -238,24 +206,17 @@ export async function startPayBridge(opts = {}) {
     }
   }
 
-  // McpServer (Protocol._onrequest) suppresses JSON-RPC replies once aborted and deletes the request's
-  // AbortController in .finally() only after the handler settles. Hook that deletion so cancelled
-  // target-bound calls stay tracked while settling (blocking ID reuse & 1/"1" collisions) and release
-  // cleanly once settled without leaking Map/Set entries or locking out the request ID forever.
-  const payAbortControllers = payServer?.server?._requestHandlerAbortControllers;
-  if (payAbortControllers instanceof Map) {
-    const origDelete = payAbortControllers.delete.bind(payAbortControllers);
-    payAbortControllers.delete = (requestId) => {
-      const removed = origDelete(requestId);
-      if (removed) {
+  // Subscribe to payServer's public request-settlement hook so cancelled target-bound calls stay
+  // tracked while settling (blocking ID reuse & 1/"1" collisions) and release cleanly once settled
+  // without touching private SDK internals or locking out the request ID forever.
+  const unsubscribeSettled = typeof payServer?.onRequestSettled === 'function'
+    ? payServer.onRequestSettled((requestId) => {
         const pending = payPending.get(requestId);
         if (pending?.cancelled) {
           clearPayPending(requestId, pending);
         }
-      }
-      return removed;
-    };
-  }
+      })
+    : null;
 
   /** @param {string} method @param {any} params @param {any} [clientId] @param {{ preserveClientId?: boolean }} [callOpts] */
   function sendToPay(method, params, clientId = undefined, { preserveClientId = false } = {}) {
@@ -376,9 +337,16 @@ export async function startPayBridge(opts = {}) {
   let closing = false;
   remote.onerror = (err) => { if (!closing) onError('http', err); };
   remote.onclose = () => {
+    const pendingIds = new Set(remotePending.keys());
     for (const pending of remotePending.values()) pending.reject(new Error('remote closed'));
     remotePending.clear();
+    const orphaned = !closing
+      ? [...remoteOwnedIds].filter((id) => !pendingIds.has(id))
+      : [];
     remoteOwnedIds.clear();
+    for (const id of orphaned) {
+      replyError(id, -32603, 'Aigora MCP remote connection closed');
+    }
   };
 
   local.onmessage = (msg) => {
@@ -409,21 +377,10 @@ export async function startPayBridge(opts = {}) {
             if (pending.targetKey === null) {
               clearPayPending(payId, pending);
             }
-            // Defense-in-depth for @modelcontextprotocol/sdk Protocol._oncancel treating numeric requestId 0 as falsy:
-            // directly abort the in-flight AbortController (including payId === 0) before forwarding the notification.
-            if (payAbortControllers instanceof Map) {
-              payAbortControllers.get(payId)?.abort(msg.params?.reason);
-            }
             payClientTransport.send({
               ...msg,
               params: { ...(msg.params ?? {}), requestId: payId },
             }).catch((err) => onError('pay notify', err));
-            if (pending.targetKey !== null
-              && payAbortControllers instanceof Map
-              && !payAbortControllers.has(payId)
-              && payPending.get(payId) === pending) {
-              clearPayPending(payId, pending);
-            }
           }
         } else {
           remote.send(msg).catch((err) => onError('remote send', err));
@@ -438,30 +395,65 @@ export async function startPayBridge(opts = {}) {
     }
 
     if (method === 'initialize') {
-      hostAdmitted = isAdmittedHost(msg.params?.clientInfo?.name);
-      Promise.all([
+      const rawClientName = msg.params?.clientInfo?.name;
+      hostAdmitted = isAdmittedHost(rawClientName);
+      if (!hostAdmitted) {
+        const safeClientName = typeof rawClientName === 'string'
+          ? rawClientName.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 80)
+          : '';
+        onWarn(
+          `[aigora-mcp] local burner wallet detected, but client "${safeClientName || 'unknown'}" is not an admitted paying host (supported: ${admittedClients.join(', ')}); local payment tools disabled`,
+        );
+      }
+      Promise.allSettled([
         sendToRemotePending(msg),
         sendToPay('initialize', msg.params ?? {}),
-      ]).then(([remoteReply]) => {
-        const version = remoteReply?.error === undefined ? remoteReply?.result?.protocolVersion : undefined;
-        if (typeof version === 'string' && version.length > 0) {
-          remote.setProtocolVersion?.(version);
+      ]).then(([remoteOutcome, payOutcome]) => {
+        if (remoteOutcome.status === 'fulfilled') {
+          const remoteReply = remoteOutcome.value;
+          const version = remoteReply?.error === undefined ? remoteReply?.result?.protocolVersion : undefined;
+          if (typeof version === 'string' && version.length > 0) {
+            remote.setProtocolVersion?.(version);
+          }
+          local.send(remoteReply).catch((err) => onError('local send', err));
+          if (hostAdmitted && payOutcome.status === 'fulfilled') payServer.startUnlock?.();
+          return;
         }
-        if (hostAdmitted) payServer.startUnlock?.();
-        local.send(remoteReply).catch((err) => onError('local send', err));
-      }).catch((err) => {
-        onError('remote send', err);
-        replyError(msg.id, -32603, `Aigora MCP ${formatBridgeError(err)}`);
+        onError('remote send', remoteOutcome.reason);
+        if (hostAdmitted && payOutcome.status === 'fulfilled' && payOutcome.value?.error === undefined && payOutcome.value?.result) {
+          warnDegradedRemote();
+          local.send({ jsonrpc: '2.0', id: msg.id, result: payOutcome.value.result })
+            .catch((err) => onError('local send', err));
+          payServer.startUnlock?.();
+          return;
+        }
+        replyError(msg.id, -32603, `Aigora MCP ${formatBridgeError(remoteOutcome.reason)}`);
       });
       return;
     }
 
     if (method === 'tools/list') {
       const includeLocal = !msg.params?.cursor && hostAdmitted;
-      Promise.all([
+      Promise.allSettled([
         sendToRemotePending(msg),
         includeLocal ? sendToPay('tools/list', {}) : Promise.resolve({ result: { tools: [] } }),
-      ]).then(([remoteReply, payReply]) => {
+      ]).then(([remoteOutcome, payOutcome]) => {
+        if (remoteOutcome.status === 'rejected') {
+          onError('remote send', remoteOutcome.reason);
+          if (includeLocal && payOutcome.status === 'fulfilled' && !payOutcome.value?.error) {
+            warnDegradedRemote();
+            const localTools = Array.isArray(payOutcome.value?.result?.tools) ? payOutcome.value.result.tools : [];
+            local.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { tools: localTools },
+            }).catch((err) => onError('local send', err));
+            return;
+          }
+          replyError(msg.id, -32603, `Aigora MCP ${formatBridgeError(remoteOutcome.reason)}`);
+          return;
+        }
+        const remoteReply = remoteOutcome.value;
         const check = validateRemoteToolsListReply(remoteReply);
         if (!check.ok) {
           const checkErr = new Error(check.message);
@@ -474,6 +466,12 @@ export async function startPayBridge(opts = {}) {
           return;
         }
         const remoteTools = check.tools;
+        if (payOutcome.status === 'rejected') {
+          onError('pay', payOutcome.reason);
+          replyError(msg.id, -32603, 'Local payment server error');
+          return;
+        }
+        const payReply = payOutcome.value;
         if (payReply?.error) {
           replyError(msg.id, -32603, payReply.error.message ?? 'Local payment server error');
           return;
@@ -487,9 +485,6 @@ export async function startPayBridge(opts = {}) {
             tools: [...remoteTools, ...localTools],
           },
         }).catch((err) => onError('local send', err));
-      }).catch((err) => {
-        onError('remote send', err);
-        replyError(msg.id, -32603, `Aigora MCP ${formatBridgeError(err)}`);
       });
       return;
     }
@@ -567,17 +562,25 @@ export async function startPayBridge(opts = {}) {
   let resolveClosed;
   const closed = new Promise((r) => { resolveClosed = r; });
   const abortInFlightPay = () => {
-    if (payAbortControllers instanceof Map) {
-      for (const controller of payAbortControllers.values()) {
-        controller.abort('bridge closed');
-      }
-    }
+    payServer?.abortInFlightRequests?.('bridge closed');
   };
   /** @type {Promise<void> | null} */
   let shutdownPromise = null;
+  const onStdinClosed = () => { local.close().catch(() => {}); };
+  const onShutdownSignal = () => { void shutdown(false); };
+  const unregisterProcessHandlers = () => {
+    if (!opts.makeLocal) {
+      process.stdin.off('end', onStdinClosed);
+      process.stdin.off('close', onStdinClosed);
+      process.off('SIGTERM', onShutdownSignal);
+      process.off('SIGINT', onShutdownSignal);
+    }
+  };
   const shutdown = (fromLocalOnclose = false) => {
     if (shutdownPromise) return shutdownPromise;
     closing = true;
+    unregisterProcessHandlers();
+    unsubscribeSettled?.();
     abortInFlightPay();
     failPending(new Error('bridge closed'));
     signer?.close?.();
@@ -602,12 +605,19 @@ export async function startPayBridge(opts = {}) {
     await local.start();
   } catch (error) {
     closing = true;
+    unregisterProcessHandlers();
+    unsubscribeSettled?.();
     abortInFlightPay();
     signer?.close?.();
     await Promise.allSettled([local.close(), remote.close(), payClientTransport.close(), payServer.close(), ...closeRowMcps()]);
     throw new Error(`Could not start the Aigora MCP bridge: ${formatBridgeError(error)}`);
   }
-  if (!opts.makeLocal) process.stdin.once('end', () => { local.close().catch(() => {}); });
+  if (!opts.makeLocal) {
+    process.stdin.once('end', onStdinClosed);
+    process.stdin.once('close', onStdinClosed);
+    process.once('SIGTERM', onShutdownSignal);
+    process.once('SIGINT', onShutdownSignal);
+  }
 
   return {
     closed,

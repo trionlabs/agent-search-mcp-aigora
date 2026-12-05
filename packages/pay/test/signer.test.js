@@ -230,7 +230,7 @@ describe('sign', () => {
     input.write(`${JSON.stringify({ id: 1, op: 'sign', rowId, typedData: typed({}, { value: '50000', validAfter: '0', validBefore: String(Math.floor(NOW / 1000) + 120) }) })}\n`);
     input.end();
     await done;
-    expect(replies).toEqual([{ id: 1, ok: false, code: 'policy_changed' }]);
+    expect(replies).toEqual([{ id: 1, ok: false, code: 'policy_changed', preSignRefused: true }]);
     expect(x.ledger.payments()[0].status).toBe('approved');
   });
   it('refuses to sign while locked', async () => {

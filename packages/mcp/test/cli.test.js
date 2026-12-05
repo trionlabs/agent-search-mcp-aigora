@@ -29,12 +29,29 @@ import { inspectRuntime } from '../src/runtimeGuard.js';
 const RUNTIME_UNSAFE_MSG = 'aigora-mcp: runtime_unsafe (unset NODE_OPTIONS — or set "env": { "NODE_OPTIONS": "" } in your MCP client config — and disable debugger auto-attach)';
 
 describe('parseArgs', () => {
-  it('maps run/init/help and both --flag forms', () => {
+  it('maps run/init/help/version and rejects missing, empty, or flag-like --url values', () => {
     expect(parseArgs([])).toEqual({ cmd: 'help' });
     expect(parseArgs(['help'])).toEqual({ cmd: 'help' });
+    expect(parseArgs(['--version'])).toEqual({ cmd: 'version' });
+    expect(parseArgs(['-v'])).toEqual({ cmd: 'version' });
+    expect(parseArgs(['run', '--help'])).toEqual({ cmd: 'help' });
+    expect(parseArgs(['run', '-h'])).toEqual({ cmd: 'help' });
+    expect(parseArgs(['init', '--help'])).toEqual({ cmd: 'help' });
     expect(parseArgs(['run'])).toEqual({ cmd: 'run', url: undefined });
     expect(parseArgs(['run', '--url', 'http://x/mcp'])).toEqual({ cmd: 'run', url: 'http://x/mcp' });
     expect(parseArgs(['run', '--url=http://y/mcp'])).toEqual({ cmd: 'run', url: 'http://y/mcp' });
+    expect(parseArgs(['run', '--url', 'http://a/mcp', '--url=http://b/mcp'])).toEqual({ cmd: 'run', url: 'http://b/mcp' });
+    for (const badRun of [
+      ['run', '--url'],
+      ['run', '--url', ''],
+      ['run', '--url', '   '],
+      ['run', '--url', '--other'],
+      ['run', '--url='],
+      ['run', '--url=-bad'],
+      ['run', '--url', 'https://x/mcp\nbad'],
+    ]) {
+      expect(parseArgs(badRun), JSON.stringify(badRun)).toMatchObject({ cmd: 'invalid', error: expect.stringContaining('--url') });
+    }
     expect(parseArgs(['init', '--client=cursor'])).toEqual({ cmd: 'init', client: 'cursor' });
     expect(parseArgs(['init', '--client', 'claude-code'])).toEqual({ cmd: 'init', client: 'claude-code' });
     expect(parseArgs(['wallet', 'init', '--network', 'celo-mainnet'])).toEqual({
@@ -132,7 +149,51 @@ describe('execute', () => {
     expect(distCli).toContain('./pay-server.js');
   });
 
-  it('enforces AD-15 runtime guard in wallet run: refuses --inspect/NODE_OPTIONS and respawns with --disable-sigusr1', async () => {
+  it('supports --version/-v, run --help (without hanging), invalid --url exit 2, and clean Node < 24 check for wallet/wallet-run', async () => {
+    const outVer = vi.fn();
+    expect(await execute(parseArgs(['--version']), { out: outVer, err: vi.fn() })).toBe(0);
+    expect(outVer).toHaveBeenCalledWith('@aigora/mcp 0.3.2');
+
+    const errUrl = vi.fn();
+    const bridgeSpy = vi.fn();
+    expect(await execute(parseArgs(['run', '--url']), { out: vi.fn(), err: errUrl, bridge: bridgeSpy })).toBe(2);
+    expect(bridgeSpy).not.toHaveBeenCalled();
+    expect(errUrl.mock.calls[0][0]).toContain('--url');
+
+    // Node < 24 exits 1 cleanly for wallet commands and wallet-mode run (instead of raw ERR_UNKNOWN_BUILTIN_MODULE: node:sqlite).
+    const errNodeWallet = vi.fn();
+    expect(await execute(parseArgs(['wallet', 'status']), {
+      out: vi.fn(),
+      err: errNodeWallet,
+      nodeVersion: '22.14.0',
+      walletCli: vi.fn(),
+    })).toBe(1);
+    expect(errNodeWallet.mock.calls[0][0]).toContain('Node.js 24+');
+
+    const errNodeRun = vi.fn();
+    expect(await execute(parseArgs(['run']), {
+      out: vi.fn(),
+      err: errNodeRun,
+      nodeVersion: '22.14.0',
+      hasLocalWallet: () => true,
+      payBridge: vi.fn(),
+    })).toBe(1);
+    expect(errNodeRun.mock.calls[0][0]).toContain('Node.js 24+');
+    expect(errNodeRun.mock.calls[0][0]).not.toMatch(/remove\s+~\/\.aigora\/pay/i);
+
+    // Real bundled CLI: `--version`, `run --help`, and `run --url` (missing) exit immediately without hanging on stdin.
+    const bin = fileURLToPath(new URL('../bin/mcp.js', import.meta.url));
+    const execFileAsync = promisify(execFile);
+    const verRes = await execFileAsync(process.execPath, [bin, '--version']);
+    expect(verRes.stdout.trim()).toBe('@aigora/mcp 0.3.2');
+    const runHelpRes = await execFileAsync(process.execPath, [bin, 'run', '--help']);
+    expect(runHelpRes.stdout).toContain('Usage:');
+    const badUrlRes = await execFileAsync(process.execPath, [bin, 'run', '--url']).catch((e) => e);
+    expect(badUrlRes.code).toBe(2);
+    expect(badUrlRes.stderr).toContain('--url');
+  });
+
+  it('enforces AD-15 runtime guard in wallet run: falls back cleanly to read-only walletless bridge on --inspect/NODE_OPTIONS and respawns with --disable-sigusr1', async () => {
     const home = await mkdtemp(join(tmpdir(), 'aigora-mcp-ad15-'));
     try {
       await mkdir(join(home, '.aigora', 'pay'), { recursive: true });
@@ -166,15 +227,21 @@ describe('execute', () => {
       ])) {
         const err = vi.fn();
         const spawnMock = vi.fn();
-        const code = await execute({ cmd: 'run', url: 'http://x/mcp' }, {
+        const bridgeMock = vi.fn(async () => ({ close: async () => {}, closed: Promise.resolve() }));
+        const code = await execute({ cmd: 'run', url: 'http://127.0.0.1:9/mcp' }, {
           out: vi.fn(),
           err,
+          bridge: bridgeMock,
           spawn: /** @type {any} */ (spawnMock),
           ...extra,
         });
-        expect(code, label).toBe(1);
+        expect(code, label).toBe(0);
         expect(err, label).toHaveBeenCalledWith(RUNTIME_UNSAFE_MSG);
         expect(spawnMock, label).not.toHaveBeenCalled();
+        expect(bridgeMock, label).toHaveBeenCalledWith(expect.objectContaining({
+          url: 'http://127.0.0.1:9/mcp',
+          reservedToolHint: expect.stringContaining('runtime_unsafe'),
+        }));
       }
 
       // When only --disable-sigusr1 is missing from execArgv, respawn once with --disable-sigusr1 and forward exit code.
@@ -201,14 +268,30 @@ describe('execute', () => {
       );
       expect(errRespawn).not.toHaveBeenCalledWith(RUNTIME_UNSAFE_MSG);
 
-      // Real subprocess refuses NODE_OPTIONS preload/inspect in wallet mode.
+      // Real subprocess in wallet mode with NODE_OPTIONS logs runtime_unsafe, degrades to walletless bridge (never loading pay),
+      // blocks buy_service locally with -32601 + runtime_unsafe hint, and exits 0 cleanly on stdin EOF.
       const bin = fileURLToPath(new URL('../bin/mcp.js', import.meta.url));
-      const execFileAsync = promisify(execFile);
-      const refused = await execFileAsync(process.execPath, [bin, 'run', '--url', 'http://127.0.0.1:9/mcp'], {
+      const degraded = spawn(process.execPath, [bin, 'run', '--url', 'http://127.0.0.1:9/mcp'], {
         env: { ...process.env, HOME: home, USERPROFILE: home, NODE_OPTIONS: '--inspect-port=0' },
-      }).catch((e) => e);
-      expect(refused.code).toBe(1);
-      expect(refused.stderr).toContain(RUNTIME_UNSAFE_MSG);
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let degradedOut = '';
+      let degradedErr = '';
+      degraded.stdout.on('data', (c) => { degradedOut += c.toString('utf8'); });
+      degraded.stderr.on('data', (c) => { degradedErr += c.toString('utf8'); });
+      degraded.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'buy_service', arguments: {} } })}\n`);
+      await vi.waitFor(() => expect(degradedOut).toContain('\n'), { timeout: 10_000 });
+      const degradedReply = JSON.parse(degradedOut.trim().split('\n')[0]);
+      expect(degradedReply).toMatchObject({
+        jsonrpc: '2.0',
+        id: 1,
+        error: { code: -32601, message: expect.stringContaining('runtime_unsafe') },
+      });
+      degraded.stdin.end();
+      const [degradedCode] = await once(degraded, 'exit');
+      expect(degradedCode).toBe(0);
+      expect(degradedErr).toContain(RUNTIME_UNSAFE_MSG);
+      expect(degradedErr).toContain('falling back to read-only walletless bridge');
 
       // Keyless no-wallet run stays untouched even when NODE_OPTIONS has --inspect-port=0.
       const cleanHome = await mkdtemp(join(tmpdir(), 'aigora-mcp-keyless-'));
@@ -524,6 +607,54 @@ describe('installClientConfig', () => {
         await expect(installClientConfig('claude-code', { env: { HOME: home } }), JSON.stringify(badArgs)).rejects.toThrow(/malformed aigora --url/);
         expect(await readFile(target.path, 'utf8'), JSON.stringify(badArgs)).toBe(raw);
       }
+
+      // 6) Existing hosted HTTP/SSE aigora entry is refused (fail closed, bytes untouched).
+      for (const httpEntry of [
+        { type: 'http', url: 'https://mcp.aigora.org/mcp' },
+        { url: 'https://mcp.aigora.org/mcp' },
+        { type: 'sse', command: 'other' },
+        { type: 'streamable-http' },
+      ]) {
+        const raw = JSON.stringify({ mcpServers: { aigora: httpEntry } });
+        await writeFile(target.path, raw);
+        await expect(installClientConfig('claude-code', { env: { HOME: home } }), JSON.stringify(httpEntry)).rejects.toThrow(/hosted HTTP\/SSE/);
+        expect(await readFile(target.path, 'utf8'), JSON.stringify(httpEntry)).toBe(raw);
+      }
+
+      // 7) When a local burner wallet exists (either under outer HOME or aigora.env.HOME) and no pin is set yet,
+      //    init auto-pins `@aigora/mcp@0.3.2` instead of `@latest` and prints a 1-line notice.
+      const customWalletHome = await mkdtemp(join(tmpdir(), 'aigora-mcp-env-wallet-'));
+      try {
+        await mkdir(join(customWalletHome, '.aigora', 'pay'), { recursive: true });
+        await writeFile(join(customWalletHome, '.aigora', 'pay', 'policy.json'), '{}');
+        await writeFile(target.path, JSON.stringify({
+          mcpServers: { aigora: { command: 'npx', args: ['@aigora/mcp@latest', 'run'], env: { HOME: customWalletHome } } },
+        }));
+        const envPinOut = [];
+        expect(await execute({ cmd: 'init', client: 'claude-code' }, {
+          out: (l) => envPinOut.push(l),
+          err: vi.fn(),
+          env: { HOME: home },
+        })).toBe(0);
+        expect(JSON.parse(await readFile(target.path, 'utf8')).mcpServers.aigora).toEqual({
+          command: 'npx',
+          args: ['@aigora/mcp@0.3.2', 'run'],
+          env: { HOME: customWalletHome },
+        });
+        expect(envPinOut.join('\n')).toContain('Pinned @aigora/mcp@0.3.2 because a local burner wallet was detected.');
+      } finally {
+        await rm(customWalletHome, { recursive: true, force: true });
+      }
+
+      await mkdir(join(home, '.aigora', 'pay'), { recursive: true });
+      await writeFile(join(home, '.aigora', 'pay', 'policy.json'), '{}');
+      await writeFile(target.path, JSON.stringify({ mcpServers: { existing: { command: 'x' } } }));
+      const pinResult = await installClientConfig('claude-code', { env: { HOME: home } });
+      expect(pinResult).toMatchObject({ ok: true, path: target.path, autoPinned: '@aigora/mcp@0.3.2' });
+      expect(JSON.parse(await readFile(target.path, 'utf8')).mcpServers.aigora).toEqual({
+        command: 'npx',
+        args: ['@aigora/mcp@0.3.2', 'run'],
+      });
     } finally {
       await rm(home, { recursive: true, force: true });
     }
@@ -747,6 +878,27 @@ describe('startBridge (fake transports)', () => {
     expect(errors).toEqual([]);
   });
 
+  it('fails orphaned remoteOwnedIds with -32603 on unexpected remote.onclose (and stays silent during graceful close)', async () => {
+    const local = fakeTransport();
+    const remote = fakeTransport();
+    const bridge = await startBridge({
+      url: 'https://x.example/mcp',
+      env: {},
+      makeLocal: () => local,
+      makeRemote: () => remote,
+    });
+
+    local.onmessage({ jsonrpc: '2.0', id: 101, method: 'tools/call', params: { name: 'find_agent', arguments: { query: 'a' } } });
+    local.onmessage({ jsonrpc: '2.0', id: 102, method: 'tools/list', params: {} });
+    remote.onclose?.();
+    await vi.waitFor(() => expect(local.sent).toHaveLength(2));
+    expect(local.sent).toEqual([
+      { jsonrpc: '2.0', id: 101, error: { code: -32603, message: 'Aigora MCP remote connection closed' } },
+      { jsonrpc: '2.0', id: 102, error: { code: -32603, message: 'Aigora MCP remote connection closed' } },
+    ]);
+    await bridge.close();
+  });
+
   it('waits for async remote.close() to settle before resolving bridge.closed on local EOF', async () => {
     const local = fakeTransport();
     const remote = fakeTransport();
@@ -906,8 +1058,12 @@ describe('startBridge (fake transports)', () => {
     expect(local.sent[2]).toMatchObject({
       jsonrpc: '2.0',
       id: 3,
-      error: { code: -32601, message: expect.stringContaining(canonical) },
+      error: {
+        code: -32601,
+        message: expect.stringContaining(canonical),
+      },
     });
+    expect(local.sent[2].error.message).toContain("run 'wallet init' in your own terminal, then restart the MCP client");
     expect(errors).toContain('reserved local tool');
 
     // Spoofed remote reply reusing refused local tools/call id 3 must be dropped.

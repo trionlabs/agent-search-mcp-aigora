@@ -2,7 +2,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, constants, lstatSync, mkdirSync, openSync, readSync, readdirSync, realpathSync, statfsSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isDirectPurchaseResolved } from './directState.js';
@@ -158,37 +159,83 @@ export function assertWin32LocalPrivatePathsSync(paths, env = process.env) {
   if (String(stdout ?? '').trim() !== 'OK') fail('storage_path_unsafe');
 }
 
-const DARWIN_LOCAL_FS_TYPES = Object.freeze([26, 17]);
-export const LINUX_LOCAL_FS_TYPES = Object.freeze([0xef53, 0x58465342, 0x9123683e]);
+// ext2/3/4, XFS, Btrfs, ZFS, F2FS, bcachefs
+export const LINUX_LOCAL_FS_TYPES = Object.freeze([0xef53, 0x58465342, 0x9123683e, 0x2fc12fc1, 0xf2f52010, 0xca451a4e]);
 
-/** Verify a non-win32 path resides on an allowed local filesystem (APFS/HFS+ on macOS; ext2/3/4, XFS, Btrfs on Linux).
+/** Canonicalize an OS-level symlink strictly ABOVE the user's home root (e.g. Fedora Silverblue/Atomic `/home -> /var/home`).
+ * Never canonicalizes symlinks at or beneath `homeDir` (e.g. `~/.aigora/**`). */
+function canonicalizeHomePrefix(targetPath, { lstat = lstatSync, realpath = realpathSync, homeDir = homedir() } = {}) {
+  if (typeof homeDir !== 'string' || !homeDir || !isAbsolute(homeDir)) return targetPath;
+  const normalizedHome = resolve(homeDir);
+  if (targetPath !== normalizedHome && !targetPath.startsWith(`${normalizedHome}/`)) return targetPath;
+  try {
+    const homeInfo = lstat(normalizedHome);
+    if (homeInfo.isSymbolicLink() || !homeInfo.isDirectory()) return targetPath;
+    const realHome = realpath(normalizedHome);
+    if (realHome === normalizedHome) return targetPath;
+    const parentReal = realpath(dirname(normalizedHome));
+    if (realHome !== join(parentReal, basename(normalizedHome))) return targetPath;
+    return targetPath === normalizedHome ? realHome : `${realHome}${targetPath.slice(normalizedHome.length)}`;
+  } catch {
+    return targetPath;
+  }
+}
+
+/** Verify a non-win32 path resides on an allowed local filesystem:
+ * - macOS: `/bin/df -T apfs,hfs -- <path>` with sanitized minimal env (XNU `statfs.f_type` is dynamic `vfc_typenum`,
+ *   never hardcoded constants; `-T apfs,hfs` avoids macOS 13 `-l`/`-T` mutual exclusion and excludes exFAT/network mounts).
+ * - Linux: `statfsSync` magic in `LINUX_LOCAL_FS_TYPES` (ext2/3/4, XFS, Btrfs, ZFS, F2FS, bcachefs).
  * Fails closed (`storage_path_unsafe`) on unsupported/network/container filesystems or unreadable paths.
  * @param {string} path
  * @param {NodeJS.Platform} [platform]
+ * @param {{execFileSync?: typeof execFileSync, statfsSync?: typeof statfsSync}} [deps]
  */
-export function assertLocalFilesystemSync(path, platform = process.platform) {
+export function assertLocalFilesystemSync(path, platform = process.platform, deps = {}) {
   if (platform === 'win32') return;
   if (typeof path !== 'string' || !path || /[\0\r\n]/.test(path)) fail('storage_path_unsafe');
-  const localTypes = platform === 'darwin' ? DARWIN_LOCAL_FS_TYPES
-    : platform === 'linux' ? LINUX_LOCAL_FS_TYPES : null;
-  if (!localTypes) fail('storage_path_unsafe');
-  let fsType;
-  try { fsType = Number(statfsSync(path).type); } catch { fail('storage_path_unsafe'); }
-  if (!localTypes.includes(fsType)) fail('storage_path_unsafe');
+  if (platform === 'darwin') {
+    const runExecSync = deps?.execFileSync ?? execFileSync;
+    let stdout;
+    try {
+      stdout = runExecSync('/bin/df', ['-T', 'apfs,hfs', '--', path], {
+        timeout: 5_000,
+        maxBuffer: 8192,
+        encoding: 'utf8',
+        env: { PATH: '/bin:/usr/bin', LC_ALL: 'C' },
+      });
+    } catch {
+      fail('storage_path_unsafe');
+    }
+    const lines = String(stdout ?? '').trim().split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    if (lines.length < 2 || !/^Filesystem\b/i.test(lines[0]) || !/^\/\S+\s+\d+/.test(lines[1])) {
+      fail('storage_path_unsafe');
+    }
+    return;
+  }
+  if (platform === 'linux') {
+    const runStatfs = deps?.statfsSync ?? statfsSync;
+    let fsType;
+    try { fsType = Number(runStatfs(path).type); } catch { fail('storage_path_unsafe'); }
+    if (!LINUX_LOCAL_FS_TYPES.includes(fsType)) fail('storage_path_unsafe');
+    return;
+  }
+  fail('storage_path_unsafe');
 }
 
 /** Verify a Linux target path's deepest existing ancestor is a non-symlink directory on an allowed
- * local filesystem (ext4/xfs/btrfs), with no symlink components in any ancestor.
+ * local filesystem (ext4/xfs/btrfs/zfs/f2fs/bcachefs), with no symlink components at or below the home root
+ * (allowing OS-level canonicalized home roots such as Fedora Silverblue `/home -> /var/home`).
  * Fails closed (`storage_path_unsafe`) on tmpfs, overlayfs, NFS, FUSE, symlinks, or statfs errors.
  * @param {string} targetPath
- * @param {{statfs?: typeof statfsSync, lstat?: typeof lstatSync, realpath?: typeof realpathSync}} [deps]
+ * @param {{statfs?: typeof statfsSync, lstat?: typeof lstatSync, realpath?: typeof realpathSync, homeDir?: string}} [deps]
  */
-export function assertLinuxLocalPrivatePathSync(targetPath, { statfs = statfsSync, lstat = lstatSync, realpath = realpathSync } = {}) {
+export function assertLinuxLocalPrivatePathSync(targetPath, { statfs = statfsSync, lstat = lstatSync, realpath = realpathSync, homeDir = homedir() } = {}) {
   if (typeof targetPath !== 'string' || !targetPath || !isAbsolute(targetPath) || /[\0\r\n]/.test(targetPath)
     || resolve(targetPath) !== targetPath) {
     fail('storage_path_unsafe');
   }
-  let cur = targetPath;
+  const canonicalTarget = canonicalizeHomePrefix(targetPath, { lstat, realpath, homeDir });
+  let cur = canonicalTarget;
   let info = null;
   for (;;) {
     try {
@@ -285,6 +332,21 @@ async function sqlTransaction(connection, work, deadline, validate) {
     throw error;
   }
 }
+const SQLITE_JOURNAL_MAGIC = Buffer.from([0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]);
+function hasHotRollbackJournal(journalPath) {
+  const journal = existing(journalPath);
+  if (!journal || !journal.isFile() || Number(journal.size) < 512) return false;
+  let fd;
+  try {
+    fd = openSync(journalPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    const magic = Buffer.alloc(8);
+    return readSync(fd, magic, 0, 8, 0) === 8 && magic.equals(SQLITE_JOURNAL_MAGIC);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) try { closeSync(fd); } catch {}
+  }
+}
 function compatibleHeader(path, identity) {
   if (!identity.size) return;
   const file = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
@@ -292,9 +354,12 @@ function compatibleHeader(path, identity) {
     const header = Buffer.alloc(100);
     if (readSync(file, header, 0, 100, 0) !== 100 || header.subarray(0, 16).toString('binary') !== 'SQLite format 3\0') fail('storage_path_unsafe');
     const app = header.readUInt32BE(68), schema = header.readUInt32BE(60);
-    // Refuse an old protocol before SQLite can recover a journal or reconfigure
-    // its file. No migration, conversion, drop or historical row reset exists.
-    if (app !== APPLICATION_ID || schema !== SCHEMA_VERSION) fail('storage_path_unsafe');
+    if (app === APPLICATION_ID && schema === SCHEMA_VERSION) return;
+    // A hard crash during first-time schema init can leave a hot rollback journal (size >= 512, SQLite journal magic)
+    // with app===0 && schema===0. Permit SQLite journal rollback only in that exact case; post-open init still fails closed on any non-internal table.
+    if (app === 0 && schema === 0 && hasHotRollbackJournal(`${path}-journal`)) return;
+    // Refuse an old protocol or foreign SQLite file before SQLite can recover or reconfigure it.
+    fail('storage_path_unsafe');
   } finally { closeSync(file); }
 }
 function lockStripe(name) {
@@ -320,22 +385,26 @@ function sameRealPath(path) {
  * without mutation. All clients must share this canonical directory/protocol.
  * 64 stripes per namespace bound files to128. Collisions serialize; callers must
  * use canonical intent -> purchase nesting, never nested same-pool acquisition.
- * @param {{directory:string,lockTimeoutMs?:number}} options
+ * @param {{directory:string,lockTimeoutMs?:number,homeDir?:string}} options
  */
 export async function createNodeDirectStore(options) {
-  const { directory, lockTimeoutMs = 1000 } = options ?? {};
+  const { directory: rawDirectory, lockTimeoutMs = 1000, homeDir = homedir() } = options ?? {};
   let db;
   let rootIdentity, dataIdentity, locksIdentity;
-  const dataPath = typeof directory === 'string' ? join(directory, 'data.sqlite') : '';
-  const locksPath = typeof directory === 'string' ? join(directory, 'locks') : '';
+  let directory = typeof rawDirectory === 'string' ? rawDirectory : '';
+  let dataPath = '';
+  let locksPath = '';
   try {
-    if (!['darwin', 'linux', 'win32'].includes(process.platform) || typeof directory !== 'string'
-      || !isAbsolute(directory) || resolve(directory) !== directory) fail('storage_path_unsafe');
-    if (process.platform === 'win32' && (directory.startsWith('\\\\') || directory.startsWith('//') || /[\0\r\n]/.test(directory))) {
+    if (!['darwin', 'linux', 'win32'].includes(process.platform) || typeof rawDirectory !== 'string'
+      || !isAbsolute(rawDirectory) || resolve(rawDirectory) !== rawDirectory) fail('storage_path_unsafe');
+    if (process.platform === 'win32' && (rawDirectory.startsWith('\\\\') || rawDirectory.startsWith('//') || /[\0\r\n]/.test(rawDirectory))) {
       fail('storage_path_unsafe');
     }
     if (!Number.isFinite(lockTimeoutMs) || lockTimeoutMs < 1 || lockTimeoutMs > 30_000
       || Object.hasOwn(options, 'maxLockNames')) fail('storage_value_invalid');
+    directory = process.platform === 'win32' ? rawDirectory : canonicalizeHomePrefix(rawDirectory, { homeDir });
+    dataPath = join(directory, 'data.sqlite');
+    locksPath = join(directory, 'locks');
     const parent = dirname(directory);
     safePath(parent, true);
     if (!sameRealPath(parent)) fail('storage_path_unsafe');
@@ -379,7 +448,7 @@ export async function createNodeDirectStore(options) {
       const app = Number(db.prepare('PRAGMA application_id').get().application_id);
       const schema = Number(db.prepare('PRAGMA user_version').get().user_version);
       if (app === 0 && schema === 0) {
-        if (db.prepare("SELECT name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").all().length) fail('storage_path_unsafe');
+        if (db.prepare("SELECT name FROM sqlite_schema WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\'").all().length) fail('storage_path_unsafe');
         db.exec(`CREATE TABLE records(owner_key TEXT NOT NULL,id TEXT NOT NULL,version INTEGER NOT NULL,json TEXT,PRIMARY KEY(owner_key,id));
           CREATE TABLE intents(owner_key TEXT NOT NULL,digest TEXT NOT NULL,purchase_id TEXT NOT NULL,version INTEGER NOT NULL,json TEXT NOT NULL,PRIMARY KEY(owner_key,digest),UNIQUE(owner_key,purchase_id));
           PRAGMA application_id=${APPLICATION_ID}; PRAGMA user_version=${SCHEMA_VERSION};`);

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
-import { openLedger } from '../src/ledger.js';
+import { openLedger, openLedgerAsync } from '../src/ledger.js';
 import { evaluate, fingerprint, recheck } from '../src/policy.js';
 import { ROW, ROWS } from '../src/chain.js';
 import { log } from '../src/cli.js';
@@ -445,6 +445,57 @@ describe('open and reopen', () => {
       assertWin32Paths: failCheck,
     })).toThrow('storage_path_unsafe');
     expect(failCheck).toHaveBeenCalledTimes(1);
+  });
+
+  it('openLedgerAsync verifies win32 paths asynchronously and ledger.payments() projects payment_tx_hash', async () => {
+    const { dir, ledger } = open();
+    const d = details();
+    const { rowId } = ledger.reserve(evaluate(input()), record({ human: true }));
+    ledger.markSigned({ rowId, nonce: d.nonce, payTo: candidate().payTo, amount: '50000', chainId: ROW.chainId, validAfter: '0', validBefore: d.validBefore }, recheck(ROWS));
+    const txHash = `0x${'ef'.repeat(32)}`;
+    ledger.setOutcome('purchase-1', 'canonical', txHash);
+    ledger.close();
+
+    const seen = [];
+    const asyncOk = vi.fn(async (paths, env) => { seen.push({ paths, env }); });
+    const reopened = await openLedgerAsync(dir, {
+      platform: 'win32',
+      env: { SystemRoot: 'C:\\Windows' },
+      assertWin32Paths: asyncOk,
+    });
+    expect(reopened.payments()[0].payment_tx_hash).toBe(txHash);
+    reopened.close();
+    expect(asyncOk).toHaveBeenCalledTimes(1);
+    expect(seen[0].paths).toEqual(expect.arrayContaining([
+      join(dir, '..'),
+      dir,
+      join(dir, 'ledger.sqlite'),
+      join(dir, 'policy.json'),
+    ]));
+
+    const asyncFail = vi.fn(async () => { throw Object.assign(new Error('storage_path_unsafe'), { code: 'storage_path_unsafe' }); });
+    await expect(openLedgerAsync(dir, {
+      platform: 'win32',
+      env: { SystemRoot: 'C:\\Windows' },
+      assertWin32Paths: asyncFail,
+    })).rejects.toMatchObject({ code: 'storage_path_unsafe' });
+
+    // Any sidecar appearing between openLedgerAsync's async check and openLedger's sync open is still verified!
+    const journalPath = join(dir, 'ledger.sqlite-journal');
+    const syncDeltaSeen = [];
+    const asyncBeforeSidecar = vi.fn(async () => {
+      writeFileSync(journalPath, '', { mode: 0o600 });
+    });
+    const syncDeltaCheck = vi.fn((paths, env) => { syncDeltaSeen.push({ paths, env }); });
+    const reopenedDelta = await openLedgerAsync(dir, {
+      platform: 'win32',
+      env: { SystemRoot: 'C:\\Windows' },
+      assertWin32Paths: asyncBeforeSidecar,
+      assertWin32PathsSync: syncDeltaCheck,
+    });
+    reopenedDelta.close();
+    expect(syncDeltaCheck).toHaveBeenCalledTimes(1);
+    expect(syncDeltaSeen[0].paths).toEqual([journalPath]);
   });
 });
 

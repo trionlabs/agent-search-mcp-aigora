@@ -6,14 +6,14 @@ const read = async (path) => JSON.parse(await readFile(new URL(path, import.meta
 
 // AD-372 §2 / OA-102: a published version freezes its default authority. The release evidence records it, so a
 // later bridge.js change (custom domain, recreated service) fails here instead of silently diverging from npm.
-it('the release evidence binds the published default MCP URL and preserves historical 0.1.x, 0.2.x, and 0.3.0 evidence', async () => {
+it('the release evidence binds the published default MCP URL and preserves historical 0.1.x, 0.2.x, 0.3.0, and 0.3.1 evidence', async () => {
   const pkg = await read('../package.json');
-  expect(pkg.version).toBe('0.3.1');
+  expect(pkg.version).toBe('0.3.2');
   expect(pkg.repository?.directory).toBe('packages/mcp');
   expect(pkg.dependencies).toEqual({});
   expect(pkg.optionalDependencies).toBeUndefined();
 
-  for (const historical of ['0.1.0', '0.1.1', '0.1.2', '0.2.0', '0.2.1', '0.2.2', '0.3.0']) {
+  for (const historical of ['0.1.0', '0.1.1', '0.1.2', '0.2.0', '0.2.1', '0.2.2', '0.3.0', '0.3.1']) {
     const rec = await read(`../release/${historical}.json`);
     expect(rec.package).toBe(`@aigora/mcp@${historical}`);
   }
@@ -22,9 +22,12 @@ it('the release evidence binds the published default MCP URL and preserves histo
     expect(rec.status).toBe('published');
     expect(rec.publish_method).toBe('owner-2fa-no-provenance');
   }
+  const published031 = await read('../release/0.3.1.json');
+  expect(published031.published_at).toBe('2026-12-05T10:51:44.370Z');
 
   const evidence = await read(`../release/${pkg.version}.json`);
-  expect(evidence.package).toBe('@aigora/mcp@0.3.1');
+  expect(evidence.package).toBe('@aigora/mcp@0.3.2');
+  expect(evidence.status).toBe('candidate');
   expect(evidence.runtime_dependencies).toBe(0);
   expect(evidence.unpacked_bytes).toBeLessThan(3_000_000);
   expect(evidence.default_mcp_url).toBe('https://mcp.aigora.org/mcp');
@@ -39,6 +42,7 @@ it('the release evidence binds the published default MCP URL and preserves histo
     readFile(new URL('../dist/THIRD_PARTY_LICENSES.txt', import.meta.url), 'utf8'),
   ]);
   for (const chunk of [distCli, distPayServer, distPaySigner, distWalletCli]) {
+    expect(chunk).not.toContain('"0.3.1"');
     expect(chunk).not.toContain('"0.3.0"');
     expect(chunk).not.toContain('"0.2.2"');
     expect(chunk).not.toContain('"0.2.1"');

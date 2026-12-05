@@ -159,9 +159,11 @@ export function createDirectBuyer({ bindings, getOwner, storage, locks, fetchImp
     }
     return record;
   }
-  async function request(url, options, timeoutMs = 30_000) {
+  async function request(url, options, timeoutMs = 30_000, signal = undefined) {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const combinedSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
     return fetchImpl(url, { ...options, redirect: 'error', credentials: 'omit', cache: 'no-store',
-      signal: AbortSignal.timeout(timeoutMs) });
+      signal: combinedSignal });
   }
   async function json(response) {
     const reader = response.body?.getReader();
@@ -403,19 +405,21 @@ export function createDirectBuyer({ bindings, getOwner, storage, locks, fetchImp
         : 'recovery_requires_attention';
     }
   }
-  async function send(r, ctx, recovery) {
+  async function send(r, ctx, recovery, signal = undefined) {
     retainedAuthority(r, ctx);
     if (!ctx.current()) return null;
+    if (signal?.aborted) return publicView(r);
     let response;
     try {
       if (recovery) {
         const url = new URL(`/v1/results/${encodeURIComponent(r.id)}`, r.binding.origin);
         url.searchParams.set('payer', r.owner.wallet);
-        response = await request(url.toString(), { method: 'GET', headers: { 'x-pulsar-recovery-key': r.recoveryKey } });
+        response = await request(url.toString(), { method: 'GET', headers: { 'x-pulsar-recovery-key': r.recoveryKey } }, 30_000, signal);
       } else {
         // A crash after this commit is conservatively an unknown send, never a new purchase.
         r.state = 'sent'; r.payment = 'unknown'; await save(r);
         if (!ctx.current()) return null;
+        if (signal?.aborted) return publicView(r);
         // Seller p99 is ~28 s (max ~35 s), up to ~60 s for slow Site Brief / YouTube Summary: wait 90 s, never past the
         // accepted authorization window or remaining signed validBefore lifetime (with a 5 s floor so expired local sign-offs still probe).
         const validBeforeSec = Number(r.payload?.payload?.authorization?.validBefore);
@@ -423,7 +427,7 @@ export function createDirectBuyer({ bindings, getOwner, storage, locks, fetchImp
           ? (validBeforeSec - Math.floor(now() / 1000)) * 1000
           : Infinity;
         const paidTimeoutMs = Math.max(5_000, Math.min(90_000, r.requirement.maxTimeoutSeconds * 1000, remainingMs));
-        response = await request(r.expected.resourceUrl, paidOptions(r), paidTimeoutMs);
+        response = await request(r.expected.resourceUrl, paidOptions(r), paidTimeoutMs, signal);
       }
       await observe(r, response);
     } catch (error) {
@@ -535,17 +539,21 @@ export function createDirectBuyer({ bindings, getOwner, storage, locks, fetchImp
       return ctx.current() ? projection : null;
     });
   }
-  async function retry(id) {
+  /** @param {string} id @param {{ signal?: AbortSignal }} [options] */
+  async function retry(id, options = undefined) {
+    const signal = options?.signal;
     return locked(id, async ctx => {
       const r = await load(ctx, id);
       if (!ctx.current()) return null;
       if (!r?.payload) fail('purchase_not_found');
+      if (signal?.aborted) return publicView(r);
       if (isDirectPurchaseResolved(r) || r.result && !r.conflict) return publicView(r);
       // A GET first establishes which continuation the seller currently requests.
-      await send(r, ctx, true);
+      await send(r, ctx, true, signal);
       if (!ctx.current()) return null;
+      if (signal?.aborted) return publicView(r);
       if (r.conflict || r.recoveryError || !['purchase_unknown', 'original_payment_required'].includes(r.error)) return publicView(r);
-      return send(r, ctx, false);
+      return send(r, ctx, false, signal);
     });
   }
   async function remove(id) {

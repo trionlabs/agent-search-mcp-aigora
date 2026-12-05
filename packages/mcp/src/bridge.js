@@ -150,7 +150,8 @@ export function formatBridgeError(err) {
  * Wire the two transports into a bidirectional pipe and start both ends.
  * @param {{ url?: string, apiKey?: string|null, env?: NodeJS.ProcessEnv,
  *           makeLocal?: () => any, makeRemote?: (url: URL, init: any) => any,
- *           onError?: (where: string, err: unknown) => void }} [opts]
+ *           onError?: (where: string, err: unknown) => void,
+ *           reservedToolHint?: string }} [opts]
  * @returns {Promise<{ close: () => Promise<void>, closed: Promise<void> }>}
  */
 export async function startBridge(opts = {}) {
@@ -179,8 +180,11 @@ export async function startBridge(opts = {}) {
     if (method === 'tools/call') {
       const reserved = matchReservedPayToolName(msg.params?.name);
       if (reserved) {
+        const hint = typeof opts.reservedToolHint === 'string' && opts.reservedToolHint.length > 0
+          ? opts.reservedToolHint
+          : "run 'wallet init' in your own terminal, then restart the MCP client";
         const reservedErr = new Error(
-          `Local payment tool "${reserved}" is reserved and unavailable without a local burner wallet`,
+          `Local payment tool "${reserved}" is reserved and unavailable without a local burner wallet (${hint})`,
         );
         onError('reserved local tool', reservedErr);
         if (hasId) replyError(msg.id, -32601, reservedErr.message);
@@ -265,9 +269,13 @@ export async function startBridge(opts = {}) {
   local.onerror = (err) => onError('stdio', err);
   remote.onerror = (err) => { if (!closing) onError('http', err); };
   remote.onclose = () => {
+    const orphaned = !closing ? [...remoteOwnedIds] : [];
     remoteOwnedIds.clear();
     pendingToolsListIds.clear();
     pendingInitializeIds.clear();
+    for (const id of orphaned) {
+      replyError(id, -32603, 'Aigora MCP remote connection closed');
+    }
   };
 
   // `closed` resolves when the LOCAL client hangs up (stdio EOF) and async transport cleanup settles —
@@ -276,9 +284,20 @@ export async function startBridge(opts = {}) {
   const closed = new Promise((r) => { resolveClosed = r; });
   /** @type {Promise<void> | null} */
   let shutdownPromise = null;
+  const onStdinClosed = () => { local.close().catch(() => {}); };
+  const onShutdownSignal = () => { void shutdown(false); };
+  const unregisterProcessHandlers = () => {
+    if (!opts.makeLocal) {
+      process.stdin.off('end', onStdinClosed);
+      process.stdin.off('close', onStdinClosed);
+      process.off('SIGTERM', onShutdownSignal);
+      process.off('SIGINT', onShutdownSignal);
+    }
+  };
   const shutdown = (fromLocalOnclose = false) => {
     if (shutdownPromise) return shutdownPromise;
     closing = true;
+    unregisterProcessHandlers();
     remoteOwnedIds.clear();
     pendingToolsListIds.clear();
     pendingInitializeIds.clear();
@@ -298,14 +317,20 @@ export async function startBridge(opts = {}) {
     await local.start();
   } catch (error) {
     closing = true;
+    unregisterProcessHandlers();
     remoteOwnedIds.clear();
     pendingToolsListIds.clear();
     pendingInitializeIds.clear();
     await Promise.allSettled([local.close(), remote.close()]);
     throw new Error(`Could not start the Aigora MCP bridge: ${formatBridgeError(error)}`);
   }
-  // The SDK stdio transport ignores stdin EOF; close on it so `run` settles and exits 0.
-  if (!opts.makeLocal) process.stdin.once('end', () => { local.close().catch(() => {}); });
+  // The SDK stdio transport ignores stdin EOF; close on EOF/close/signals so `run` settles and exits 0.
+  if (!opts.makeLocal) {
+    process.stdin.once('end', onStdinClosed);
+    process.stdin.once('close', onStdinClosed);
+    process.once('SIGTERM', onShutdownSignal);
+    process.once('SIGINT', onShutdownSignal);
+  }
   return {
     closed,
     close: () => shutdown(false),

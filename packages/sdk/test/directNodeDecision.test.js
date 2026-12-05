@@ -321,6 +321,8 @@ describe('openNodeHumanPassphrase', () => {
     expect(html).toContain('unicode-bidi:isolate');
     expect(html).not.toContain(x.capability);
     expect(html).not.toContain("'OK'");
+    expect(html).toContain('Passphrase sent — check your assistant for status.');
+    expect(html).not.toContain('Passphrase submitted — you can close this tab.');
     const review = await (await x.call('/review', { headers: x.auth })).json();
     expect(review).toEqual({ actionId: expect.stringMatching(/^[a-f0-9]{64}$/), displayHash: passHash, display: passDisplay });
     const secret = 'şifre-çağrı-özgür-🔐';

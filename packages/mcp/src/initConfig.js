@@ -1,12 +1,23 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { promisify } from 'node:util';
+import { existsSync } from 'node:fs';
 import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
+import { homedir, platform } from 'node:os';
 import { dirname, join, win32 } from 'node:path';
-import { platform } from 'node:os';
+import { promisify } from 'node:util';
 import { SERVER_ENTRY } from './clientConfig.js';
+import pkg from '../package.json' with { type: 'json' };
 
 const PINNED_PACKAGE_ARG = /^@aigora\/mcp@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const HTTP_ENTRY_TYPES = new Set(['http', 'sse', 'streamable-http', 'streamablehttp']);
+const PINNED_DEFAULT_PACKAGE = `@aigora/mcp@${pkg.version}`;
+
+/** Return true when a local burner wallet setup exists under `~/.aigora/pay`. */
+export function hasLocalWallet(env = process.env) {
+  const home = env?.HOME || env?.USERPROFILE || homedir();
+  const dir = join(home, '.aigora', 'pay');
+  return existsSync(join(dir, 'policy.json')) || existsSync(join(dir, 'ledger.sqlite'));
+}
 
 /**
  * Validate an explicit `--url` value from an existing `aigora` entry. Refuses malformed, empty,
@@ -133,10 +144,11 @@ async function readJson(path) {
 /**
  * Merge only the `aigora` server entry and atomically replace the client config.
  * @param {string} client
- * @param {{ env?: NodeJS.ProcessEnv, platform?: NodeJS.Platform, restrictToOwner?: (path: string) => Promise<unknown> }} [opts]
+ * @param {{ env?: NodeJS.ProcessEnv, platform?: NodeJS.Platform, restrictToOwner?: (path: string) => Promise<unknown>, hasLocalWallet?: (env: NodeJS.ProcessEnv) => boolean }} [opts]
  */
 export async function installClientConfig(client, opts = {}) {
-  const target = initTarget(client, opts.env, opts.platform);
+  const env = opts.env ?? process.env;
+  const target = initTarget(client, env, opts.platform);
   if (!target.ok) return target;
 
   const config = await readJson(target.path);
@@ -150,6 +162,12 @@ export async function installClientConfig(client, opts = {}) {
   if (existing !== undefined && (!existing || Array.isArray(existing) || typeof existing !== 'object')) {
     throw new Error(`Refusing to replace non-object aigora in ${target.path}`);
   }
+  const existingType = typeof existing?.type === 'string' ? existing.type.trim().toLowerCase() : '';
+  if (existing && (existing.url !== undefined || HTTP_ENTRY_TYPES.has(existingType))) {
+    throw new Error(
+      `Refusing to overwrite existing hosted HTTP/SSE aigora entry in ${target.path}. Remove or disable it manually before switching to the stdio bridge.`,
+    );
+  }
   const userEnv = existing?.env;
   if (userEnv !== undefined && (!userEnv || Array.isArray(userEnv) || typeof userEnv !== 'object')) {
     throw new Error(`Refusing to replace non-object aigora.env in ${target.path}`);
@@ -158,8 +176,12 @@ export async function installClientConfig(client, opts = {}) {
     throw new Error(`Refusing to replace invalid aigora.args in ${target.path}`);
   }
   const { pinnedPackage, customUrl } = extractPreservedArgs(existing?.args, target.path);
+  const walletEnv = userEnv ? { ...env, ...userEnv } : env;
+  const walletPresent = typeof opts.hasLocalWallet === 'function' ? opts.hasLocalWallet(walletEnv) : hasLocalWallet(walletEnv);
+  const autoPinned = walletPresent && !pinnedPackage ? PINNED_DEFAULT_PACKAGE : null;
+  const defaultPackage = autoPinned ?? SERVER_ENTRY.args[0];
   const args = [
-    pinnedPackage ?? SERVER_ENTRY.args[0],
+    pinnedPackage ?? defaultPackage,
     ...SERVER_ENTRY.args.slice(1),
     ...(customUrl ? ['--url', customUrl] : []),
   ];
@@ -196,5 +218,10 @@ export async function installClientConfig(client, opts = {}) {
         ...(customUrl ? { url: customUrl } : {}),
       }
     : undefined;
-  return preserved ? { ok: true, path: target.path, preserved } : { ok: true, path: target.path };
+  return {
+    ok: true,
+    path: target.path,
+    ...(preserved ? { preserved } : {}),
+    ...(autoPinned ? { autoPinned } : {}),
+  };
 }

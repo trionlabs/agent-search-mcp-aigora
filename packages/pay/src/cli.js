@@ -424,7 +424,14 @@ export async function wallet({ argv = [], dir = payDir(), out = process.stdout, 
       key = null;
       const errCode = error?.code === 'wallet_exists' ? 'wallet_exists'
         : error?.code === 'passphrase_invalid' ? 'passphrase_invalid' : 'keychain_unavailable';
-      print({ code: errCode });
+      if (errCode === 'keychain_unavailable' && activeIo.platform === 'linux') {
+        print({
+          code: errCode,
+          hint: 'Linux keyring unavailable; retry with --keystore file to use the encrypted 0600 local file keystore.',
+        });
+      } else {
+        print({ code: errCode });
+      }
       return 1;
     }
     key = null;
@@ -468,8 +475,8 @@ export async function wallet({ argv = [], dir = payDir(), out = process.stdout, 
   return 0;
 }
 
-/** `aigora-pay status` (ungated): the wallet_status fields plus the approved sellers, which stay human-side.
- * ponytail: raw JSON until ARAYÜZ-1 approves the status copy. */
+/** `aigora-pay status` (ungated): the wallet_status fields plus human-side keychain.service and approved sellers.
+ * Returns exit 0 when healthy or `wallet_not_set_up`, and exit 1 on error codes (e.g. `storage_path_unsafe`, `policy_untrusted`). */
 export async function status({ dir = payDir(), rpc = undefined, out = process.stdout, now = Date.now, env = undefined } = {}) {
   let ledger, shown;
   const readRows = { ...ROWS, ...LEGACY_ROWS };
@@ -477,16 +484,18 @@ export async function status({ dir = payDir(), rpc = undefined, out = process.st
   if (ledger) {
     try {
       const view = ledger.check(walletView(readRows)), row = readRows[view.network];
+      const keychainService = readPolicy(ledger.policyBytes()).value?.keychain?.service;
       shown = view.code ? view : { ...withBalance(view, await usdcBalance(rpc ?? publicClient(row), view.address, row)),
+        ...(keychainService ? { keychain: { service: keychainService } } : {}),
         approvedSellers: ledger.approvals(view.address).map(a => ({ seller: a.seller, service: a.service_key, approvedAt: iso(a.approved_at) })) };
     } finally { ledger.close(); }
   }
   out.write(`${JSON.stringify(shown, null, 2)}\n`);
-  return 0;
+  return shown?.code && shown.code !== 'wallet_not_set_up' ? 1 : 0;
 }
 
-/** `aigora-pay log`: every payment row, then every event. Never a binding, nonce, hash or secret.
- * ponytail: raw tab-separated fields until ARAYÜZ-1 approves the log copy. */
+/** `aigora-pay log`: header + every payment row (with human-only payment_tx_hash), then every event.
+ * Never a binding, nonce, terms hash or secret. */
 export function log({ dir = payDir(), out = process.stdout, env = undefined } = {}) {
   let ledger;
   try { ledger = openLedger(dir, { env }); }
@@ -499,12 +508,17 @@ export function log({ dir = payDir(), out = process.stdout, env = undefined } = 
     return 1;
   }
   try {
-    for (const p of ledger.payments()) {
+    const payments = ledger.payments();
+    const events = ledger.events();
+    if (payments.length) {
+      out.write(`${['kind', 'at', 'seller', 'service', 'amount_usdc', 'payee_association', 'decided_by', 'reasons', 'purchase_id', 'status', 'outcome', 'payment_tx_hash'].join('\t')}\n`);
+    }
+    for (const p of payments) {
       const reasons = JSON.parse(String(p.reasons));
       out.write(`${['payment', iso(p.created_at), p.seller, p.service, usdc(p.amount), p.payee_association, p.decided_by,
-        reasons.length ? reasons.join(',') : '-', p.purchase_id, p.status, p.outcome ?? '-'].join('\t')}\n`);
+        reasons.length ? reasons.join(',') : '-', p.purchase_id, p.status, p.outcome ?? '-', p.payment_tx_hash ?? '-'].join('\t')}\n`);
     }
-    for (const e of ledger.events()) out.write(`${['event', iso(e.at), e.kind, e.actor, e.wallet].join('\t')}\n`);
+    for (const e of events) out.write(`${['event', iso(e.at), e.kind, e.actor, e.wallet].join('\t')}\n`);
   } finally { ledger.close(); }
   return 0;
 }

@@ -839,4 +839,52 @@ describe('private external continuation over the single buyer', () => {
     expect(deliveredEnvelope.trust).toBe('untrusted_provider_data');
     expect(await x.client.disclose(request, { purchaseId: paid.purchaseId })).toMatchObject({ error: 'disclosure_consumed' });
   });
+  it('clears signingStarted and propagates explicit preSignRefused errors without stranding in reconciliation_required, while ambiguous errors still require reconciliation', async () => {
+    const x = await setup();
+    await x.client.prepare(request);
+    // 1. Definitive pre-sign refusal clears signingStarted and returns exact code.
+    x.signer.signTypedData.mockRejectedValueOnce(Object.assign(new Error('wallet_frozen'), { code: 'wallet_frozen', preSignRefused: true }));
+    expect(await x.client.pay(request)).toMatchObject({ error: 'wallet_frozen' });
+    // Retry succeeds cleanly because signingStarted was cleared!
+    expect(await x.client.pay(request)).toMatchObject({ state: 'delivered', payment: 'canonical' });
+
+    // 2. Ambiguous signer error (no preSignRefused) still permanently strands in reconciliation_required.
+    const y = await setup();
+    await y.client.prepare(request);
+    y.signer.signTypedData.mockRejectedValueOnce(new Error('signer_unavailable'));
+    expect(await y.client.pay(request)).toMatchObject({ error: 'reconciliation_required' });
+    expect(await y.client.get(request)).toMatchObject({ error: 'reconciliation_required' });
+  });
+  it('retryOriginal honors AbortSignal and never dispatches a paid POST once aborted before or during verification GET', async () => {
+    let postCalls = 0;
+    let getCalls = 0;
+    const ac = new AbortController();
+    const x = await setup({
+      fetchImpl: async (url, init) => {
+        if (init?.method === 'GET') {
+          getCalls += 1;
+          ac.abort();
+          return Response.json({ code: 'purchase_unknown' }, { status: 404 });
+        }
+        if (init?.headers && new Headers(init.headers).has('payment-signature')) {
+          postCalls += 1;
+          throw new Error('network dropped');
+        }
+        return paymentRequired(challenge({ ...binding }));
+      },
+    });
+    await x.client.prepare(request);
+    await x.client.pay(request);
+    expect(postCalls).toBe(1);
+
+    // Aborting during retryOriginal's verification GET must prevent dispatching a second paid POST.
+    await x.client.retryOriginal(request, { signal: ac.signal });
+    expect(getCalls).toBe(1);
+    expect(postCalls).toBe(1);
+
+    // Pre-aborted signal performs neither GET nor paid POST.
+    await x.client.retryOriginal(request, { signal: ac.signal });
+    expect(getCalls).toBe(1);
+    expect(postCalls).toBe(1);
+  });
 });

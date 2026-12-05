@@ -3,6 +3,7 @@
 // duplicate-row rejection, tamper/arbitrary typed-data refusal, Layer A auto-attestation & 409 duplicate handling,
 // Layer B exception-only prompt (> $0.50 or failure; silent on routine <= $0.50 calls), OA-485 8192 B bound,
 // and SSRF fail-closed URL validation.
+import https from 'node:https';
 import { mkdtempSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -535,7 +536,7 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
     } finally {
       await hThrow.close();
     }
-  });
+  }, 15_000);
 
   it('keeps Layer B silent on unpaid (closed_unpaid), unknown (response_unavailable), and transient paid_pending outcomes', async () => {
     // closed_unpaid -> silent
@@ -680,8 +681,14 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
     expect(resResumed).toBe(true);
     expect(resDestroyed).toBe(true);
     expect(capturedOpts.opts.method).toBe('POST');
-    expect(capturedOpts.opts.agent).toBe(false);
-    expect(capturedOpts.opts.proxyEnv).toEqual({});
+    expect(capturedOpts.opts.agent).toBeInstanceOf(https.Agent);
+    expect(capturedOpts.opts.agent.options).toMatchObject({
+      keepAlive: false,
+      maxSockets: 1,
+      proxyEnv: {},
+      autoSelectFamily: true,
+    });
+    expect(capturedOpts.opts.agent.options.lookup).toBe(capturedOpts.opts.lookup);
     expect(capturedOpts.opts.rejectUnauthorized).toBe(true);
     expect(capturedOpts.opts.signal).toBe(ac.signal);
 
