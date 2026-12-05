@@ -5,60 +5,8 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
 const CAP_HEADER = 'x-aigora-review-capability';
 const BODY_LIMIT = 1024, MAX_LIFETIME = 5 * 60_000;
+const MAX_PASSPHRASE_CHARS = 256, MAX_PASSPHRASE_BYTES = 512;
 const unavailable = () => new Error('review_unavailable');
-
-function page(nonce) {
-  return `<!doctype html><html lang="en"><meta charset="utf-8"><title>Aigora human review</title>
-<h1>Review service request</h1><p>Rejection only. This page cannot sign or pay.</p>
-<pre id="review">Loading private review…</pre><button id="reject" disabled>Reject request</button><p id="status"></p>
-<script nonce="${nonce}">
-(() => {
-  const capability = location.hash.slice(1);
-  history.replaceState(null, '', '/');
-  const button = document.getElementById('reject'), status = document.getElementById('status');
-  const headers = {'${CAP_HEADER}': capability};
-  if (!/^[a-f0-9]{64}$/.test(capability)) { status.textContent = 'Review unavailable.'; return; }
-  fetch('/review', {headers, cache: 'no-store', credentials: 'omit'}).then(async response => {
-    if (!response.ok) throw new Error();
-    const review = await response.json();
-    document.getElementById('review').textContent = JSON.stringify(review.display, null, 2);
-    button.disabled = false;
-    button.addEventListener('click', async () => {
-      button.disabled = true;
-      try {
-        const response = await fetch('/reject', {method: 'POST', credentials: 'omit',
-          headers: {...headers, 'content-type': 'application/json'}, body: JSON.stringify({actionId: review.actionId})});
-        status.textContent = response.ok ? 'Request rejected. Purchase retained; no payment.' : 'Review unavailable.';
-      } catch { status.textContent = 'Review unavailable.'; }
-    }, {once: true});
-  }).catch(() => { status.textContent = 'Review unavailable.'; });
-})();
-</script></html>`;
-}
-
-/** @typedef {{display: unknown, expiresAtMs: number, reject: () => Promise<unknown>}} HumanReview */
-/** Open one existing review in the trusted browser, outside the model process.
- * showBrowser must return after opening, not wait for human action. The returned
- * object and fragment URL are host capabilities; neither may enter a model response.
- * @param {{reference: {inspect: (reviewRef: string) => Promise<HumanReview>}, reviewRef: string,
- * showBrowser: (url: string) => unknown}} options
- */
-export async function openNodeRejectedPurchaseReview({ reference, reviewRef, showBrowser }) {
-  if (typeof reference?.inspect !== 'function' || typeof showBrowser !== 'function'
-    || typeof reviewRef !== 'string') throw unavailable();
-  const human = await reference.inspect(reviewRef);
-  const deadline = human.expiresAtMs;
-  if (!Number.isSafeInteger(deadline) || deadline <= Date.now()
-    || deadline > Date.now() + MAX_LIFETIME || typeof human.reject !== 'function') throw unavailable();
-  const actionId = randomBytes(32).toString('hex'), nonce = randomBytes(16).toString('base64');
-  return serveOnce({ deadline, nonce, html: page(nonce), actionPath: '/reject', lost: { review: 'unavailable' }, showBrowser,
-    async read() {
-      const current = await reference.inspect(reviewRef);
-      return current.expiresAtMs === deadline ? { actionId, display: current.display } : null;
-    },
-    accept: action => Object.keys(action).length === 1 && action.actionId === actionId,
-    act: () => human.reject() });
-}
 
 /** One loopback page, one capability, one consumed action: the hardened core both pages share.
  * `read` serves GET /review (null means stale); `accept` checks a POST body before it is consumed;
@@ -76,9 +24,11 @@ async function serveOnce({ deadline, nonce, html, actionPath, lost, showBrowser,
   let timer;
   /** @type {Promise<void> | undefined} */
   let closing;
+  const onAbort = () => { void close(); };
   function close() {
     if (closing) return closing;
     closed = true; consumed = true; clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
     finish(lost);
     closing = new Promise(resolve => {
       server.close(() => resolve());
@@ -177,7 +127,7 @@ async function serveOnce({ deadline, nonce, html, actionPath, lost, showBrowser,
     timer.unref();
     // Cancellation is connected before the browser launches, so an abort during the launch closes the page.
     if (signal?.aborted) await close();
-    else signal?.addEventListener('abort', () => { void close(); }, { once: true });
+    else signal?.addEventListener('abort', onAbort, { once: true });
     /** @type {NodeJS.Timeout | undefined} */
     let launchTimer;
     try {
@@ -199,43 +149,47 @@ dd{margin:0;unicode-bidi:isolate;white-space:normal;overflow-wrap:anywhere}
 bdi,p,label{unicode-bidi:isolate}
 #status{margin-top:1rem;font-weight:500}`;
 
-// The decision page renders only the caller's display: every visible string comes from the host.
-// Each row is isolated in its own DOM element with unicode-bidi: isolate and <bdi> so seller text cannot forge rows.
-function decisionPage(nonce) {
+// Shared HTML shell + isolated row-DOM builder (unicode-bidi: isolate + <bdi> per row so seller text cannot forge rows).
+function buildReviewHtml(nonce, controlsHtml, unavailableFallback, interactiveScript) {
   return `<!doctype html><html lang="en"><meta charset="utf-8"><title>Aigora</title>
 <style nonce="${nonce}">${REVIEW_STYLES}</style>
-<h1 id="title"></h1><dl id="review"></dl><button id="reject" disabled></button> <button id="approve" disabled></button><p id="status" role="status"></p>
+<h1 id="title"></h1><dl id="review"></dl>${controlsHtml}<p id="status" role="status"></p>
 <script nonce="${nonce}">
 (() => {
   const capability = location.hash.slice(1);
   history.replaceState(null, '', '/');
   const titleEl = document.getElementById('title'), reviewEl = document.getElementById('review'), status = document.getElementById('status');
-  const buttons = ['reject', 'approve'].map(id => document.getElementById(id));
   const headers = {'${CAP_HEADER}': capability};
   const clean = s => String(s ?? '').replace(/[\\p{Cc}\\p{Cf}\\u2028\\u2029]/gu, '');
-  if (!/^[a-f0-9]{64}$/.test(capability)) { status.textContent = 'Approval unavailable — you can close this tab.'; return; }
-  fetch('/review', {headers, cache: 'no-store', credentials: 'omit'}).then(async response => {
-    if (!response.ok) { status.textContent = 'Approval unavailable — you can close this tab.'; return; }
-    const review = await response.json(), shown = review.display;
+  const renderRows = shown => {
     if (typeof shown.lang === 'string' && /^[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*$/.test(shown.lang)) document.documentElement.lang = shown.lang;
     titleEl.textContent = clean(shown.title);
-    if (Array.isArray(shown.rows)) {
-      for (const pair of shown.rows) {
-        if (!Array.isArray(pair)) continue;
-        const row = document.createElement('div');
-        row.className = 'row';
-        const dt = document.createElement('dt');
-        const lBdi = document.createElement('bdi');
-        lBdi.textContent = clean(pair[0]);
-        dt.appendChild(lBdi);
-        const dd = document.createElement('dd');
-        const vBdi = document.createElement('bdi');
-        vBdi.textContent = clean(pair[1]);
-        dd.appendChild(vBdi);
-        row.append(dt, dd);
-        reviewEl.appendChild(row);
-      }
+    if (!Array.isArray(shown.rows)) return;
+    for (const pair of shown.rows) {
+      if (!Array.isArray(pair)) continue;
+      const row = document.createElement('div'); row.className = 'row';
+      const dt = document.createElement('dt'), lBdi = document.createElement('bdi'); lBdi.textContent = clean(pair[0]); dt.appendChild(lBdi);
+      const dd = document.createElement('dd'), vBdi = document.createElement('bdi'); vBdi.textContent = clean(pair[1]); dd.appendChild(vBdi);
+      row.append(dt, dd); reviewEl.appendChild(row);
     }
+  };
+  if (!/^[a-f0-9]{64}$/.test(capability)) { status.textContent = ${JSON.stringify(unavailableFallback)}; return; }
+  fetch('/review', {headers, cache: 'no-store', credentials: 'omit'}).then(async response => {
+    if (!response.ok) { status.textContent = ${JSON.stringify(unavailableFallback)}; return; }
+    const review = await response.json(), shown = review.display;
+    renderRows(shown);
+    ${interactiveScript}
+  }).catch(() => { status.textContent = ${JSON.stringify(unavailableFallback)}; });
+})();
+</script></html>`;
+}
+
+function decisionPage(nonce) {
+  return buildReviewHtml(
+    nonce,
+    '<button id="reject" disabled></button> <button id="approve" disabled></button>',
+    'Approval unavailable — you can close this tab.',
+    `const buttons = ['reject', 'approve'].map(id => document.getElementById(id));
     const approvedText = typeof shown.approved === 'string' ? clean(shown.approved) : 'Decision recorded — you can close this tab.';
     const rejectedText = typeof shown.rejected === 'string' ? clean(shown.rejected) : 'Rejected — you can close this tab.';
     const unavailableText = typeof shown.unavailable === 'string' ? clean(shown.unavailable) : 'Approval unavailable — you can close this tab.';
@@ -259,83 +213,17 @@ function decisionPage(nonce) {
       sent = true;
       fetch('/decide', {method: 'POST', keepalive: true, credentials: 'omit', headers: {...headers, 'content-type': 'application/json'},
         body: JSON.stringify({actionId: review.actionId, displayHash: review.displayHash, choice: 'reject'})}).catch(() => {});
-    }, {once: true});
-  }).catch(() => { status.textContent = 'Approval unavailable — you can close this tab.'; });
-})();
-</script></html>`;
+    }, {once: true});`,
+  );
 }
-const sortedData = value => Array.isArray(value) ? value.map(sortedData) : value && typeof value === 'object'
-  ? Object.fromEntries(Object.keys(value).sort().map(key => [key, sortedData(value[key])])) : value;
-let decisionOpen = false;
-
-/** Ask the human one question on a one-shot 127.0.0.1 page (OA-453). Resolves to exactly 'approve',
- * 'reject' or 'unavailable'. An answer must carry the action ID and sha256 of the canonical display.
- * Expiry (at most 5 minutes), an abort, a browser that fails to open within 5 s, or a page already
- * open in this process all give 'unavailable'; no timer approves. The URL is a host capability. */
-export async function openNodeHumanDecision({ display, expiresAtMs, showBrowser, signal = undefined }) {
-  if (decisionOpen || typeof showBrowser !== 'function' || signal?.aborted || !Number.isSafeInteger(expiresAtMs)) return 'unavailable';
-  const deadline = Math.min(expiresAtMs, Date.now() + MAX_LIFETIME);
-  let shown;
-  try { shown = JSON.parse(JSON.stringify(display)); } catch { return 'unavailable'; }
-  if (deadline <= Date.now() || !shown || typeof shown !== 'object') return 'unavailable';
-  const displayHash = createHash('sha256').update(JSON.stringify(sortedData(shown))).digest('hex');
-  const actionId = randomBytes(32).toString('hex'), nonce = randomBytes(16).toString('base64');
-  decisionOpen = true;
-  try {
-    const page = await serveOnce({ deadline, nonce, html: decisionPage(nonce), actionPath: '/decide', lost: 'unavailable', showBrowser, signal,
-      read: async () => ({ actionId, displayHash, display: shown }),
-      accept: action => JSON.stringify(Object.keys(action).sort()) === '["actionId","choice","displayHash"]'
-        && action.actionId === actionId && action.displayHash === displayHash && ['approve', 'reject'].includes(action.choice),
-      act: async action => action.choice });
-    try {
-      const outcome = await page.outcome;
-      // An answer that arrived for a cancelled request never counts.
-      return !signal?.aborted && (outcome === 'approve' || outcome === 'reject') ? outcome : 'unavailable';
-    } finally { await page.close(); }
-  } catch { return 'unavailable'; } finally { decisionOpen = false; }
-}
-
-const MAX_PASSPHRASE_CHARS = 256;
-const MAX_PASSPHRASE_BYTES = 512;
 
 function passphrasePage(nonce) {
-  return `<!doctype html><html lang="en"><meta charset="utf-8"><title>Aigora</title>
-<style nonce="${nonce}">${REVIEW_STYLES}</style>
-<h1 id="title"></h1><dl id="review"></dl><form id="form" autocomplete="off"><label id="label" for="passphrase"></label><br>
-<input id="passphrase" type="password" autocomplete="off" spellcheck="false" disabled>
-<button id="cancel" type="button" disabled></button> <button id="submit" type="submit" disabled></button></form><p id="status" role="status"></p>
-<script nonce="${nonce}">
-(() => {
-  const capability = location.hash.slice(1);
-  history.replaceState(null, '', '/');
-  const titleEl = document.getElementById('title'), reviewEl = document.getElementById('review');
-  const form = document.getElementById('form'), input = document.getElementById('passphrase'), label = document.getElementById('label');
-  const cancel = document.getElementById('cancel'), submit = document.getElementById('submit'), status = document.getElementById('status');
-  const headers = {'${CAP_HEADER}': capability};
-  const clean = s => String(s ?? '').replace(/[\\p{Cc}\\p{Cf}\\u2028\\u2029]/gu, '');
-  if (!/^[a-f0-9]{64}$/.test(capability)) { status.textContent = 'Unlock unavailable — you can close this tab.'; return; }
-  fetch('/review', {headers, cache: 'no-store', credentials: 'omit'}).then(async response => {
-    if (!response.ok) { status.textContent = 'Unlock unavailable — you can close this tab.'; return; }
-    const review = await response.json(), shown = review.display;
-    if (typeof shown.lang === 'string' && /^[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*$/.test(shown.lang)) document.documentElement.lang = shown.lang;
-    titleEl.textContent = clean(shown.title);
-    if (Array.isArray(shown.rows)) {
-      for (const pair of shown.rows) {
-        if (!Array.isArray(pair)) continue;
-        const row = document.createElement('div');
-        row.className = 'row';
-        const dt = document.createElement('dt');
-        const lBdi = document.createElement('bdi');
-        lBdi.textContent = clean(pair[0]);
-        dt.appendChild(lBdi);
-        const dd = document.createElement('dd');
-        const vBdi = document.createElement('bdi');
-        vBdi.textContent = clean(pair[1]);
-        dd.appendChild(vBdi);
-        row.append(dt, dd);
-        reviewEl.appendChild(row);
-      }
-    }
+  return buildReviewHtml(
+    nonce,
+    '<form id="form" autocomplete="off"><label id="label" for="passphrase"></label><br><input id="passphrase" type="password" autocomplete="off" spellcheck="false" disabled><button id="cancel" type="button" disabled></button> <button id="submit" type="submit" disabled></button></form>',
+    'Unlock unavailable — you can close this tab.',
+    `const form = document.getElementById('form'), input = document.getElementById('passphrase'), label = document.getElementById('label');
+    const cancel = document.getElementById('cancel'), submit = document.getElementById('submit');
     label.textContent = clean(shown.prompt);
     cancel.textContent = clean(shown.cancel);
     submit.textContent = clean(shown.submit);
@@ -369,10 +257,64 @@ function passphrasePage(nonce) {
       const passphrase = input.value;
       if (!passphrase) return;
       send({actionId: review.actionId, displayHash: review.displayHash, choice: 'unlock', passphrase});
+    });`,
+  );
+}
+
+const sortedData = value => Array.isArray(value) ? value.map(sortedData) : value && typeof value === 'object'
+  ? Object.fromEntries(Object.keys(value).sort().map(key => [key, sortedData(value[key])])) : value;
+let decisionOpen = false;
+
+/** Shared single-open-page harness for both human decision and passphrase unlock pages. */
+async function runLockedPrompt({ display, expiresAtMs, showBrowser, signal, lost, htmlFor, actionPath, acceptFor, act, respond = undefined, normalizeOutcome }) {
+  if (decisionOpen || typeof showBrowser !== 'function' || signal?.aborted || !Number.isSafeInteger(expiresAtMs)) return lost;
+  const deadline = Math.min(expiresAtMs, Date.now() + MAX_LIFETIME);
+  let shown;
+  try { shown = JSON.parse(JSON.stringify(display)); } catch { return lost; }
+  if (deadline <= Date.now() || !shown || typeof shown !== 'object') return lost;
+  const displayHash = createHash('sha256').update(JSON.stringify(sortedData(shown))).digest('hex');
+  const actionId = randomBytes(32).toString('hex'), nonce = randomBytes(16).toString('base64');
+  decisionOpen = true;
+  try {
+    const page = await serveOnce({
+      deadline,
+      nonce,
+      html: htmlFor(nonce),
+      actionPath,
+      lost,
+      showBrowser,
+      signal,
+      read: async () => ({ actionId, displayHash, display: shown }),
+      accept: acceptFor(actionId, displayHash),
+      act,
+      respond,
     });
-  }).catch(() => { status.textContent = 'Unlock unavailable — you can close this tab.'; });
-})();
-</script></html>`;
+    try {
+      const outcome = await page.outcome;
+      return signal?.aborted ? lost : normalizeOutcome(outcome);
+    } finally { await page.close(); }
+  } catch { return lost; } finally { decisionOpen = false; }
+}
+
+/** Ask the human one question on a one-shot 127.0.0.1 page (OA-453). Resolves to exactly 'approve',
+ * 'reject' or 'unavailable'. An answer must carry the action ID and sha256 of the canonical display.
+ * Expiry (at most 5 minutes), an abort, a browser that fails to open within 5 s, or a page already
+ * open in this process all give 'unavailable'; no timer approves. The URL is a host capability. */
+export async function openNodeHumanDecision({ display, expiresAtMs, showBrowser, signal = undefined }) {
+  return runLockedPrompt({
+    display,
+    expiresAtMs,
+    showBrowser,
+    signal,
+    lost: 'unavailable',
+    htmlFor: decisionPage,
+    actionPath: '/decide',
+    acceptFor: (actionId, displayHash) => action =>
+      JSON.stringify(Object.keys(action).sort()) === '["actionId","choice","displayHash"]'
+      && action.actionId === actionId && action.displayHash === displayHash && ['approve', 'reject'].includes(action.choice),
+    act: async action => action.choice,
+    normalizeOutcome: outcome => (outcome === 'approve' || outcome === 'reject' ? outcome : 'unavailable'),
+  });
 }
 
 /** Ask the human for a local file-keystore passphrase on a one-shot 127.0.0.1 page (Provisional AD-405).
@@ -383,48 +325,35 @@ function passphrasePage(nonce) {
  */
 export async function openNodeHumanPassphrase({ display, expiresAtMs, showBrowser, signal = undefined }) {
   const unavailableOutcome = /** @type {{ok: false, code: 'unavailable'}} */ ({ ok: false, code: 'unavailable' });
-  if (decisionOpen || typeof showBrowser !== 'function' || signal?.aborted || !Number.isSafeInteger(expiresAtMs)) return unavailableOutcome;
-  const deadline = Math.min(expiresAtMs, Date.now() + MAX_LIFETIME);
-  let shown;
-  try { shown = JSON.parse(JSON.stringify(display)); } catch { return unavailableOutcome; }
-  if (deadline <= Date.now() || !shown || typeof shown !== 'object') return unavailableOutcome;
-  const displayHash = createHash('sha256').update(JSON.stringify(sortedData(shown))).digest('hex');
-  const actionId = randomBytes(32).toString('hex'), nonce = randomBytes(16).toString('base64');
-  decisionOpen = true;
-  try {
-    const page = await serveOnce({
-      deadline,
-      nonce,
-      html: passphrasePage(nonce),
-      actionPath: '/unlock',
-      lost: unavailableOutcome,
-      showBrowser,
-      signal,
-      read: async () => ({ actionId, displayHash, display: shown }),
-      accept: action => {
-        const keys = JSON.stringify(Object.keys(action).sort());
-        if (keys === '["actionId","choice","displayHash"]') {
-          return action.actionId === actionId && action.displayHash === displayHash && action.choice === 'cancel';
-        }
-        if (keys === '["actionId","choice","displayHash","passphrase"]') {
-          return action.actionId === actionId && action.displayHash === displayHash && action.choice === 'unlock'
-            && typeof action.passphrase === 'string'
-            && action.passphrase.length >= 1 && action.passphrase.length <= MAX_PASSPHRASE_CHARS
-            && Buffer.byteLength(action.passphrase, 'utf8') <= MAX_PASSPHRASE_BYTES;
-        }
-        return false;
-      },
-      act: async action => (action.choice === 'unlock'
-        ? { ok: true, passphrase: action.passphrase }
-        : { ok: false, code: 'cancelled' }),
-      respond: () => ({ ok: true }),
-    });
-    try {
-      const outcome = /** @type {{ok: true, passphrase: string} | {ok: false, code: 'cancelled' | 'unavailable'}} */ (await page.outcome);
-      if (signal?.aborted) return unavailableOutcome;
+  return runLockedPrompt({
+    display,
+    expiresAtMs,
+    showBrowser,
+    signal,
+    lost: unavailableOutcome,
+    htmlFor: passphrasePage,
+    actionPath: '/unlock',
+    acceptFor: (actionId, displayHash) => action => {
+      const keys = JSON.stringify(Object.keys(action).sort());
+      if (keys === '["actionId","choice","displayHash"]') {
+        return action.actionId === actionId && action.displayHash === displayHash && action.choice === 'cancel';
+      }
+      if (keys === '["actionId","choice","displayHash","passphrase"]') {
+        return action.actionId === actionId && action.displayHash === displayHash && action.choice === 'unlock'
+          && typeof action.passphrase === 'string'
+          && action.passphrase.length >= 1 && action.passphrase.length <= MAX_PASSPHRASE_CHARS
+          && Buffer.byteLength(action.passphrase, 'utf8') <= MAX_PASSPHRASE_BYTES;
+      }
+      return false;
+    },
+    act: async action => (action.choice === 'unlock'
+      ? { ok: true, passphrase: action.passphrase }
+      : { ok: false, code: 'cancelled' }),
+    respond: () => ({ ok: true }),
+    normalizeOutcome: outcome => {
       if (outcome?.ok === true && typeof outcome.passphrase === 'string') return outcome;
       if (outcome?.ok === false && outcome.code === 'cancelled') return outcome;
       return unavailableOutcome;
-    } finally { await page.close(); }
-  } catch { return unavailableOutcome; } finally { decisionOpen = false; }
+    },
+  });
 }

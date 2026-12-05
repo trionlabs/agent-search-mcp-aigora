@@ -44,13 +44,6 @@ it.each(['https://source.example:8443/page', `https://source.example/${'é'.repe
   expect(x.signer.signTypedData).not.toHaveBeenCalled();
 });
 
-it('keeps the legacy v1-only chat sharing route from admitting a v2 purchase', async () => {
-  const x = setup(), buyer = x.buyer(); await prepare(buyer);
-  await expect(buyer.approveResultUse(purchaseId, { uid: owner.uid, convId: 'default', contextGeneration: 0,
-    chainId: 11142220, provider: 'test', model: 'offline', maxContentBytes: 8192 })).rejects.toThrow('result_use_not_available');
-  expect(x.signer.signTypedData).not.toHaveBeenCalled();
-});
-
 it('rechecks a legacy unsigned quote content marker before opening the signer', async () => {
   const x = setup({ version: '1' }), buyer = x.buyer(); await prepare(buyer);
   const key = JSON.stringify([owner.uid, owner.wallet.toLowerCase(), owner.chainId]);

@@ -16,13 +16,14 @@ import {
   buildReceiptFeedbackTypedData,
   verifyReceiptFeedbackAttestation,
 } from '@aigora/sdk/direct';
+import { createServer } from '../src/server.js';
+import { createSelection } from '../src/selection.js';
 import {
-  createSelection,
-  createServer,
+  buildSuggestedX402CycleId,
   parseReceiptFeedbackUrl,
   postPinnedReceiptFeedback,
-  signerClient,
-} from '../src/server.js';
+} from '../src/receiptFeedbackClient.js';
+import { signerClient } from '../src/signerClient.js';
 import { createSigner } from '../src/signer.js';
 import { payDir } from '../src/ledger.js';
 import { evaluate, fingerprint, usdc } from '../src/policy.js';
@@ -338,7 +339,6 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
       } : {}),
     });
     await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
-    await server.startUnlock();
 
     return {
       dir,
@@ -453,7 +453,10 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
         reason: 'high_value',
         anchorFunding: 'user_funded_celo_only',
         optionalTool: 'give_feedback_intent',
+        suggestedCycleId: buildSuggestedX402CycleId(SERVICE_DOC_ID, parsed.purchaseId),
       });
+      expect(parsed.feedbackPrompt.suggestedCycleId).toMatch(/^x402:[A-Za-z0-9][A-Za-z0-9._~-]{0,127}:[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$/);
+      expect(parsed.feedbackPrompt.suggestedCycleId).not.toContain('0x');
       expect(await h.server.waitForFeedback()).toEqual([{ status: 'submitted' }]);
       expect(submitted).toHaveLength(1);
     } finally {
@@ -617,6 +620,7 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
         reason: 'execution_failure',
         anchorFunding: 'user_funded_celo_only',
         optionalTool: 'give_feedback_intent',
+        suggestedCycleId: buildSuggestedX402CycleId(SERVICE_DOC_ID, parsed.purchaseId),
       });
     } finally {
       await hSettledExpired.close();
@@ -798,6 +802,7 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
         reason: 'high_value',
         anchorFunding: 'user_funded_celo_only',
         optionalTool: 'give_feedback_intent',
+        suggestedCycleId: buildSuggestedX402CycleId(SERVICE_DOC_ID, rec.parsed.purchaseId),
       });
       expect(rec.parsed.receiptAttestation).toBeUndefined();
     } finally {
@@ -845,7 +850,11 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
         reason: 'execution_failure',
         anchorFunding: 'user_funded_celo_only',
         optionalTool: 'give_feedback_intent',
+        suggestedCycleId: buildSuggestedX402CycleId(SERVICE_DOC_ID, failed.parsed.purchaseId),
       });
+      // Colon/special-char sanitization produces valid CYCLE_PART_RE parts identical across buy_service & get_purchase.
+      expect(buildSuggestedX402CycleId('42220:svc:extract/v2', 'purch:123')).toBe('x402:42220_svc_extract_v2:purch_123');
+      expect(buildSuggestedX402CycleId('---', 'abc-123')).toBe('x402:service:abc-123');
     } finally {
       await hFailure.close();
     }
@@ -965,7 +974,6 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
     const client = new Client({ name: 'claude-code', version: '0' });
     const server = createServer({ home, rpc: fixture.rpc, now, select, fetchImpl, signer, profiles: PROFILES, submitReceiptFeedback: submitSpy });
     await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
-    await server.startUnlock();
     try {
       const res = await client.callTool({ name: 'buy_service', arguments: { agentDocId: AGENT_DOC_ID, serviceDocId: SERVICE_DOC_ID, input: INPUT } });
       const parsed = JSON.parse(res.content[0].text);

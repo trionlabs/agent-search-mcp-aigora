@@ -5,7 +5,6 @@ import {
   decodePaymentResponse, validateSettlement,
 } from './x402.js';
 import { isDirectPurchaseResolved } from './directState.js';
-import { projectResultUse, resultUseTarget } from './directResultUse.js';
 import { assertReviewedDirectOperation, encodeDirectOperationInput, validateDirectOperationResult } from './directOperations.js';
 
 const address = value => typeof value === 'string' && /^0x[0-9a-fA-F]{40}$/.test(value);
@@ -99,8 +98,7 @@ function publicView(r) {
     resultWasReceived: typeof r.resultWasReceived === 'boolean' ? r.resultWasReceived : null,
     resultExpiresAt: r.resultExpiresAt ?? null, error: r.error ?? null,
     recoveryError: r.recoveryError ?? null,
-    conflict: r.conflict ?? null, hasAuthorization: !!r.payload, authorizationWindow,
-    ...(r.resultUse ? { resultUse: { target: r.resultUse.target, status: r.resultUse.status } } : {}) });
+    conflict: r.conflict ?? null, hasAuthorization: !!r.payload, authorizationWindow });
 }
 
 /** @typedef {{ request?: <T>(name: string, options: {mode: 'exclusive'}, work: () => T | Promise<T>) => Promise<T> }} DirectPurchaseLocks */
@@ -188,7 +186,8 @@ export function createDirectBuyer({ bindings, getOwner, storage, locks, fetchImp
     }
     finally { reader.releaseLock(); }
   }
-  async function prepare({ purchaseId, serviceKey, input }) {
+  /** @param {{ purchaseId: string, serviceKey: string, input: any, signal?: AbortSignal }} params */
+  async function prepare({ purchaseId, serviceKey, input, signal = undefined }) {
     if (!Object.hasOwn(trusted, serviceKey)) fail('unknown_service');
     const binding = trusted[serviceKey];
     if (!binding) fail('unknown_service');
@@ -220,7 +219,7 @@ export function createDirectBuyer({ bindings, getOwner, storage, locks, fetchImp
       let response;
       try {
         response = await request(expected.resourceUrl, { method: 'POST',
-          headers: { 'content-type': 'application/json' }, body });
+          headers: { 'content-type': 'application/json' }, body }, 30_000, signal);
       } catch { fail('challenge_transport_failed'); }
       let required;
       try {
@@ -449,14 +448,15 @@ export function createDirectBuyer({ bindings, getOwner, storage, locks, fetchImp
     await save(r);
     return ctx.current() ? publicView(r) : null;
   }
-  async function pay(id, { signer }) {
+  /** @param {string} id @param {{ signer: any, signal?: AbortSignal }} opts */
+  async function pay(id, { signer, signal = undefined }) {
     return locked(id, async ctx => {
       const r = await load(ctx, id);
       if (!ctx.current()) return null;
       if (!r) fail('purchase_not_found');
       if (r.draft) fail('quote_required');
       if (isDirectPurchaseResolved(r) || r.state === 'delivered' && !r.conflict) return publicView(r);
-      if (r.payload) return send(r, ctx, true);
+      if (r.payload) return send(r, ctx, true, signal);
       if (r.conflict) return publicView(r);
       if (!contentVersionMatches(r.binding, r.requirement, r.requireContentVersion)) fail('challenge_mismatch');
       if (!address(signer?.address) || signer.address.toLowerCase() !== ctx.owner.wallet) fail('wrong_signer');
@@ -486,16 +486,18 @@ export function createDirectBuyer({ bindings, getOwner, storage, locks, fetchImp
       r.state = 'recoverable_error'; r.payment = 'unknown'; r.error = 'authorization_saved';
       await save(r);
       if (!ctx.current()) return null;
-      return send(r, ctx, false);
+      return send(r, ctx, false, signal);
     });
   }
-  async function recover(id) {
+  /** @param {string} id @param {{ signal?: AbortSignal }} [options] */
+  async function recover(id, options = undefined) {
+    const signal = options?.signal;
     return locked(id, async ctx => {
       const r = await load(ctx, id);
       if (!ctx.current()) return null;
       if (!r) fail('purchase_not_found');
       if (!r.payload || isDirectPurchaseResolved(r)) return publicView(r);
-      return send(r, ctx, true);
+      return send(r, ctx, true, signal);
     });
   }
   async function get(id) {
@@ -506,37 +508,6 @@ export function createDirectBuyer({ bindings, getOwner, storage, locks, fetchImp
         r.state = 'expired'; r.payment = 'closed_unpaid'; r.resolvedAt = now(); await save(r);
       }
       return ctx.current() && r ? publicView(r) : null;
-    });
-  }
-  async function approveResultUse(id, destination) {
-    const target = resultUseTarget(destination);
-    return locked(id, async ctx => {
-      const r = await load(ctx, id);
-      if (!ctx.current()) return null;
-      if (ctx.owner.kind === 'wallet' || !r || r.binding.service !== 'extract' || r.binding.version !== '1'
-        || r.draft || r.conflict || r.payload || r.state !== 'prepared'
-        || target.uid !== ctx.owner.uid || target.chainId !== ctx.owner.chainId) fail('result_use_not_available');
-      if (r.resultUse) {
-        if (r.resultUse.version !== 1 || r.resultUse.status !== 'approved' || r.resultUse.ownerEpoch !== ctx.owner.epoch
-          || JSON.stringify(r.resultUse.target) !== JSON.stringify(target) || r.resultUse.body !== r.body) fail('result_use_not_available');
-        return publicView(r);
-      }
-      r.resultUse = { version: 1, target, ownerEpoch: ctx.owner.epoch, body: r.body, status: 'approved' };
-      await save(r);
-      return ctx.current() ? publicView(r) : null;
-    });
-  }
-  async function consumeResultUse(id, destination) {
-    const target = resultUseTarget(destination);
-    return locked(id, async ctx => {
-      const r = await load(ctx, id), consent = r?.resultUse;
-      if (!ctx.current() || !consent || r.binding.service !== 'extract' || consent.version !== 1 || consent.status !== 'approved' || consent.ownerEpoch !== ctx.owner.epoch
-        || consent.body !== r.body || JSON.stringify(consent.target) !== JSON.stringify(target)
-        || r.conflict || r.state !== 'delivered' || !r.result) return null;
-      const projection = projectResultUse(r.result, r.id, target);
-      // Consume durably before HTTP. Ambiguous model delivery never grants a new use/charge.
-      consent.status = 'consumed'; await save(r);
-      return ctx.current() ? projection : null;
     });
   }
   /** @param {string} id @param {{ signal?: AbortSignal }} [options] */
@@ -574,5 +545,5 @@ export function createDirectBuyer({ bindings, getOwner, storage, locks, fetchImp
     // lock. Opening M7 neither acquires a signer nor contacts the seller.
     return ctx.current() ? refs : [];
   }
-  return { begin, prepare, pay, recover, retry, get, remove, listUnresolved, approveResultUse, consumeResultUse };
+  return { begin, prepare, pay, recover, retry, get, remove, listUnresolved };
 }

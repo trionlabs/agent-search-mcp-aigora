@@ -4,16 +4,17 @@ import dns from 'node:dns/promises';
 import https from 'node:https';
 import { isIP } from 'node:net';
 import {
+  buildReceiptFeedbackTypedData,
+  computeObjectiveReceiptScore,
   evaluateLayerBFeedbackPrompt,
   serializeReceiptFeedbackPayload,
 } from '@aigora/sdk/direct';
 import {
   assertHttpsUrl,
-  isPrivateIp,
-  makePinnedLookup,
+  pinnedHttpsRequest,
 } from '@aigora/sdk/direct/node';
 
-export const FEEDBACK_TIMEOUT_MS = 5_000;
+const FEEDBACK_TIMEOUT_MS = 5_000;
 
 /** Fail-closed HTTPS validator for the optional AD-406 off-chain attestation receiver URL.
  * Enforces HTTPS on standard port 443, rejects credentials, `.internal`, `.local`, `localhost`,
@@ -27,7 +28,7 @@ export function parseReceiptFeedbackUrl(raw) {
   return parsed.toString();
 }
 
-export function raceWithSignal(work, feedbackSignal) {
+function raceWithSignal(work, feedbackSignal) {
   if (!feedbackSignal) return Promise.resolve().then(work);
   return new Promise((resolve, reject) => {
     if (feedbackSignal.aborted) { reject(new Error('feedback_aborted')); return; }
@@ -40,8 +41,8 @@ export function raceWithSignal(work, feedbackSignal) {
   });
 }
 
-/** DNS-pinned HTTPS POST for AD-406 Layer A receipt feedback: resolves DNS once, rejects any private IP,
- * uses an explicit single-use `https.Agent` with `proxyEnv: {}` + pinned `lookup` (disabling env proxies & keepAlive),
+/** DNS-pinned HTTPS POST for AD-406 Layer A receipt feedback reusing SDK `pinnedHttpsRequest`:
+ * resolves DNS once, rejects private IPs and IP literals, uses a single-use `https.Agent` (`proxyEnv: {}`),
  * enforces signal timeout, and drains/destroys both response and agent on completion.
  * @param {string} endpointUrl
  * @param {unknown} payload
@@ -49,93 +50,62 @@ export function raceWithSignal(work, feedbackSignal) {
 export async function postPinnedReceiptFeedback(endpointUrl, payload, { signal = undefined, dnsLookup = dns.lookup, httpsRequest = https.request } = {}) {
   const safeUrl = parseReceiptFeedbackUrl(endpointUrl);
   if (!safeUrl) throw new Error('feedback_unsafe_target');
-  const parsed = new URL(safeUrl);
-  const hostname = parsed.hostname.toLowerCase();
-  if (signal?.aborted) throw new Error('feedback_aborted');
-
-  const resolved = await raceWithSignal(() => dnsLookup(hostname, { all: true, verbatim: true }), signal);
-  if (!Array.isArray(resolved) || resolved.length < 1 || resolved.length > 32) {
-    throw new Error('feedback_unsafe_target');
-  }
-  const vetted = [];
-  for (const entry of resolved) {
-    const address = typeof entry?.address === 'string' ? entry.address.trim() : '';
-    const family = isIP(address);
-    if ((family !== 4 && family !== 6) || (entry.family != null && Number(entry.family) !== family) || isPrivateIp(address)) {
-      throw new Error('feedback_unsafe_target');
-    }
-    vetted.push({ address, family });
-  }
-  if (signal?.aborted) throw new Error('feedback_aborted');
-
-  const lookup = makePinnedLookup(hostname, vetted);
-  const agent = new https.Agent(/** @type {any} */ ({
-    keepAlive: false,
-    maxSockets: 1,
-    proxyEnv: {},
-    lookup,
-    autoSelectFamily: true,
-  }));
-  const bodyBytes = Buffer.from(JSON.stringify(payload), 'utf8');
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let req;
-    const finish = (err, status = 0) => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener('abort', onAbort);
-      try { agent.destroy(); } catch {}
-      if (err) reject(err);
-      else resolve({ status });
-    };
-    const onAbort = () => {
-      req?.destroy();
-      finish(new Error('feedback_aborted'));
-    };
-    if (signal?.aborted) { finish(new Error('feedback_aborted')); return; }
-    signal?.addEventListener('abort', onAbort, { once: true });
-    try {
-      req = httpsRequest(parsed, /** @type {any} */ ({
-        method: 'POST',
-        agent,
-        lookup,
-        rejectUnauthorized: true,
-        autoSelectFamily: true,
-        signal,
-        headers: {
-          'content-type': 'application/json',
-          'content-length': String(bodyBytes.length),
-          'accept-encoding': 'identity',
-        },
-      }), (res) => {
-        const statusCode = Number(res?.statusCode ?? 0);
-        res?.once?.('error', () => {});
-        res?.resume?.();
-        res?.destroy?.();
-        finish(null, statusCode);
-      });
-      req.once('error', (err) => finish(err));
-      req.end(bodyBytes);
-    } catch (err) {
-      finish(err);
-    }
+  const { status } = await pinnedHttpsRequest({
+    url: safeUrl,
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal,
+    dnsLookup,
+    httpsRequest,
+    rejectIpLiterals: true,
+    maxUrlBytes: 2048,
+    drainBody: true,
+    timeoutCode: 'feedback_aborted',
+    unsafeTargetCode: 'feedback_unsafe_target',
+    unavailableCode: 'feedback_unavailable',
+    tooLargeCode: 'feedback_unsafe_target',
   });
+  return { status };
 }
 
-export function applyLayerBFeedbackPrompt(status, amountAtomic, context) {
-  if (!['canonical', 'finalized', 'settled'].includes(status.payment) || status.state === 'paid_pending') return;
+const CYCLE_PART_RE = /^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$/;
+
+function sanitizeCyclePart(raw, fallback) {
+  const cleaned = String(raw ?? '')
+    .replace(/[^A-Za-z0-9._~-]+/g, '_')
+    .replace(/^[^A-Za-z0-9]+/, '')
+    .slice(0, 128);
+  const normalized = /^0x[0-9a-fA-F]+$/.test(cleaned) ? cleaned.toLowerCase() : cleaned;
+  return CYCLE_PART_RE.test(normalized) ? normalized : fallback;
+}
+
+/** Build a canonical `x402:<service>:<purchaseId>` cycle_id matching Track B `give_feedback_intent` `CYCLE_PART_RE`,
+ * using `purchaseId` (never raw `paymentTxHash`) so it stays identical across `buy_service` and `get_purchase`. */
+export function buildSuggestedX402CycleId(serviceDocId, purchaseId) {
+  if (typeof purchaseId !== 'string' || !purchaseId.trim()) return undefined;
+  const part2 = sanitizeCyclePart(purchaseId, '');
+  if (!part2) return undefined;
+  const part1 = sanitizeCyclePart(serviceDocId, 'service');
+  return `x402:${part1}:${part2}`;
+}
+
+/** Pure Layer B exception-only quality prompt evaluator (> $0.50 USDC or settled post-payment failure). */
+export function layerBFeedbackPrompt(status, amountAtomic, { serviceDocId = undefined, purchaseId = undefined } = {}) {
+  if (!['canonical', 'finalized', 'settled'].includes(status.payment) || status.state === 'paid_pending') return undefined;
   const layerB = evaluateLayerBFeedbackPrompt({
     amountAtomic,
     delivered: !status.error && status.state === 'delivered',
-    failed: Boolean(status.error) || status.state === 'recoverable_error',
+    failed: Boolean(status.error) || status.state === 'recoverable_error' || status.state === 'failed',
   });
-  if (layerB.prompt) {
-    context.feedbackPrompt = {
-      reason: layerB.reason,
-      anchorFunding: layerB.anchorFunding,
-      optionalTool: layerB.optionalTool,
-    };
-  }
+  if (!layerB.prompt) return undefined;
+  const suggestedCycleId = buildSuggestedX402CycleId(serviceDocId, purchaseId ?? status?.purchaseId);
+  return {
+    reason: layerB.reason,
+    anchorFunding: layerB.anchorFunding,
+    optionalTool: layerB.optionalTool,
+    ...(suggestedCycleId ? { suggestedCycleId } : {}),
+  };
 }
 
 /** Background Layer A feedback runner bounded by abort & 5s timeout. */
@@ -189,8 +159,49 @@ export function createFeedbackRunner({ signer, feedbackEndpoint, submitReceiptFe
     return task;
   }
 
+  /** Build & launch background Layer A receipt attestation when eligible, returning the model-safe summary (no txHash). */
+  function maybeLaunchLayerA({ status, candidate, wallet, serviceDocId, paymentTxHash, latencyMs, rowId, now, signal }) {
+    if (
+      status.error || status.state !== 'delivered' || !['canonical', 'finalized'].includes(status.payment)
+      || (typeof submitReceiptFeedback !== 'function' && feedbackEndpoint === null)
+      || typeof signer?.attestReceipt !== 'function' || rowId === undefined || signal?.aborted
+      || !paymentTxHash || wallet.toLowerCase() === candidate.payTo.toLowerCase()
+    ) {
+      return undefined;
+    }
+    try {
+      const score = computeObjectiveReceiptScore({ httpStatus: 200, schemaValid: true, latencyMs });
+      const typedData = buildReceiptFeedbackTypedData({
+        chainId: candidate.chainId,
+        identityRegistry: candidate.identityRegistry,
+        agentId: candidate.registryAgentId,
+        serviceDocId,
+        paymentTxHash,
+        payer: wallet,
+        payTo: candidate.payTo,
+        amountAtomic: candidate.amount,
+        httpStatus: 200,
+        schemaValid: true,
+        latencyMs,
+        ...score,
+        issuedAt: Math.floor(now() / 1000),
+      });
+      launch({ typedData, rowId });
+      return {
+        status: 'queued',
+        value: score.value,
+        valueDecimals: score.valueDecimals,
+        tag1: score.tag1,
+        tag2: score.tag2,
+      };
+    } catch {
+      return { status: 'failed' };
+    }
+  }
+
   return {
     launch,
+    maybeLaunchLayerA,
     async waitForFeedback() {
       while (pendingFeedback.size > 0) await Promise.all([...pendingFeedback]);
       return completedFeedback.splice(0);

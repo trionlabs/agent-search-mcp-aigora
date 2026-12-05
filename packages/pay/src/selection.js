@@ -96,11 +96,24 @@ export function rowMcp(
     return pending;
   }
 
+  const raceAbort = (promise, signal) => {
+    if (!signal) return promise;
+    if (signal.aborted) return Promise.reject(Object.assign(new Error('request_aborted'), { name: 'AbortError', code: 'ABORT_ERR' }));
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(Object.assign(new Error('request_aborted'), { name: 'AbortError', code: 'ABORT_ERR' }));
+      signal.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        value => { signal.removeEventListener('abort', onAbort); resolve(value); },
+        error => { signal.removeEventListener('abort', onAbort); reject(error); },
+      );
+    });
+  };
+
   return {
     async callTool(params, schema, options) {
       if (closed) throw new Error('mcp_closed');
       let pending = connectClient();
-      let client = await pending;
+      let client = await raceAbort(pending, options?.signal);
       try {
         return await client.callTool(params, schema, options);
       } catch (error) {
@@ -108,7 +121,7 @@ export function rowMcp(
         if (!isReconnectableMcpError(error)) throw error;
         resetIfCurrent(pending, client);
         pending = connectClient();
-        client = await pending;
+        client = await raceAbort(pending, options?.signal);
         return client.callTool(params, schema, options);
       }
     },
@@ -188,8 +201,69 @@ export function createSelection({ row = ROW, mcp, rpc, readPublicDocument, profi
       } : {}),
     };
   }
+  select.lookupService = async (reference, opts = undefined) => {
+    const profile = await getAgentProfile(mcp, reference.agentDocId, opts?.signal);
+    if (!profile || profile.registration_pending === true || profile.listed === false) return null;
+    const service = (Array.isArray(profile.services) ? profile.services : [])
+      .find(entry => entry?.service_doc_id === reference.serviceDocId);
+    if (!service || typeof service.url !== 'string' || !service.url.trim()) return null;
+    const identity = profile.self_agent_identity;
+    return {
+      profile,
+      service,
+      url: service.url.trim(),
+      method: typeof service.method === 'string' && service.method.trim() ? service.method.trim().toUpperCase() : 'POST',
+      sellerName: sanitizeDisplayText(profile.name, 120) || sanitizeDisplayText(reference.agentDocId, 120),
+      serviceName: sanitizeDisplayText(service.name || service.id || reference.serviceDocId, 120),
+      listedPriceAtomic: listedPriceAtomic(service.price_usdc),
+      selfAgent: {
+        id: typeof identity?.self_agent_id === 'string' ? identity.self_agent_id : null,
+        idVerified: identity?.verified === true && typeof identity?.self_agent_id === 'string',
+        registryListed: !!row.selfRegistry && String(identity?.registry ?? '').toLowerCase() === row.selfRegistry.toLowerCase(),
+      },
+    };
+  };
   select.close = () => mcp?.close?.();
   return select;
+}
+
+/** Deepened per-call selection session owning the 15 s intra-call TTL cache and mandatory live pre-sign revalidation.
+ * @param {{ select: Function, row: import('./chain.js').NetworkRow, reference: { agentDocId: string, serviceDocId: string }, initial: any, now?: () => number, ttlMs?: number }} opts */
+export function createSelectionSession({ select, row, reference, initial, now = Date.now, ttlMs = 15_000 }) {
+  const state = {
+    reference,
+    row,
+    alias: initial.alias,
+    candidate: initial.candidate,
+    listedPriceAtomic: initial.listedPriceAtomic,
+    seller: initial.seller,
+    selfAgent: initial.selfAgent,
+    ...(initial.catalogAdmitted !== undefined ? { catalogAdmitted: initial.catalogAdmitted, catalogPin: initial.catalogPin } : {}),
+  };
+  let freshAt = now();
+  let preSignPhase = false;
+  return {
+    state,
+    beginPreSign() {
+      preSignPhase = true;
+      freshAt = -Infinity;
+    },
+    invalidate() {
+      freshAt = -Infinity;
+    },
+    async revalidate(opts = undefined) {
+      const at = now();
+      if (!preSignPhase && freshAt <= at && (at - freshAt) < ttlMs) {
+        const listedOk = state.listedPriceAtomic === state.candidate.amount;
+        const selfOk = !row?.selfRegistry
+          || (state.selfAgent?.idVerified === true && state.selfAgent.registryListed === true);
+        if (listedOk && selfOk) return { binding: state.candidate };
+      }
+      const fresh = await revalidator(select, state)(opts);
+      freshAt = now();
+      return fresh;
+    },
+  };
 }
 
 /** The continuation's `revalidate`: re-resolve this call's reference, keep the context current, compare by alias,

@@ -23,6 +23,7 @@ const REASONS = {
   over_per_call_cap: 'exceeds per-call cap',
   buy_again: 'repeat purchase of same request',
   terms_refresh: 'terms or identity changed',
+  standard_x402: 'standard x402 endpoint (mandatory per-call approval)',
 };
 
 /** The page's "Why asked" row in English (Provisional AD-408 P1, amending Q3). A3 reads as a first payment unless
@@ -59,6 +60,48 @@ export function pageDisplay({ context, view, input, requestedAtomic, reasons }) 
       ['Network', `${sanitizeDisplayText(row.label, 80)} (${row.chainId}) · Self: ${self ? 'verified' : 'unverified'}`],
       ['Input', `${summary} · SHA-256: ${context.inputSha256}`],
       ['Payee address', `${sanitizeDisplayText(c.payTo, 80)} · ${c.payeeAssociation === 'registered_agent_wallet' ? 'matches registered address' : 'unverified'}`],
+      ['Last 24h', `${view.spentLast24h} / ${view.caps.daily} USDC`],
+      ['Period', `${view.spentSinceStart} / ${view.caps.total} USDC`],
+      ['Remaining', `24h ${remaining(view.caps.daily, view.spentLast24h)} USDC · period ${remaining(view.caps.total, view.spentSinceStart)} USDC`],
+      ['Why asked', sanitizeDisplayText(reasons, 240)],
+    ],
+  };
+}
+
+/** Local Tier 2 Standard x402 payment approval page display (Provisional AD-410):
+ * ALWAYS displays the mandatory no-recovery warning banner and never records durable approvals. */
+export function tier2PageDisplay({ row, view, quote, method, body, inputSha256, sellerName = undefined, serviceName = undefined, reasons }) {
+  const remaining = (cap, spent) => {
+    const left = atomicOf(cap) - atomicOf(spent);
+    return usdc(String(left > 0n ? left : 0n));
+  };
+  const endpointUrl = quote.requestUrl ?? quote.resourceUrl;
+  let parsedUrl;
+  try { parsedUrl = new URL(endpointUrl); } catch { parsedUrl = null; }
+  const originLabel = parsedUrl?.origin ?? endpointUrl;
+  const pathLabel = parsedUrl ? `${method} ${parsedUrl.pathname}${parsedUrl.search}` : String(method);
+  const rawSummary = sanitizeDisplayText(body === undefined ? '(empty)' : JSON.stringify(body), 200);
+  const summary = rawSummary.length > 80 ? `${rawSummary.slice(0, 79)}…` : rawSummary;
+  return {
+    lang: 'en',
+    title: 'Aigora — payment approval (local)',
+    reject: 'Reject',
+    approve: 'Approve',
+    approved: 'Decision recorded — you can close this tab.',
+    rejected: 'Rejected — you can close this tab.',
+    unavailable: 'Approval unavailable — you can close this tab.',
+    rows: [
+      ['Tier', 'Standard x402 (mandatory human approval — no seller recovery guarantee)'],
+      ['Endpoint', sanitizeDisplayText(endpointUrl, 200)],
+      ...(quote.resourceUrl && quote.resourceUrl !== endpointUrl
+        ? [['Challenge resource', sanitizeDisplayText(quote.resourceUrl, 200)]]
+        : []),
+      ['Seller', sanitizeDisplayText(sellerName || originLabel, 120)],
+      ['Service', sanitizeDisplayText(serviceName || pathLabel, 120)],
+      ['Requested', `${usdc(quote.amount)} USDC (x402 v${quote.protocolVersion})`],
+      ['Network', `${sanitizeDisplayText(row.label, 80)} (${row.chainId})`],
+      ['Input', `${summary} · SHA-256: ${inputSha256}`],
+      ['Payee address', sanitizeDisplayText(quote.payTo, 80)],
       ['Last 24h', `${view.spentLast24h} / ${view.caps.daily} USDC`],
       ['Period', `${view.spentSinceStart} / ${view.caps.total} USDC`],
       ['Remaining', `24h ${remaining(view.caps.daily, view.spentLast24h)} USDC · period ${remaining(view.caps.total, view.spentSinceStart)} USDC`],

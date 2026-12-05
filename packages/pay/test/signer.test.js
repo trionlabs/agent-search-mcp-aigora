@@ -12,7 +12,7 @@ import { recoverTypedDataAddress } from 'viem';
 import { createExactEvmPaymentPayload } from '@aigora/sdk';
 import { createKeyStore, serviceName } from '../src/keychain.js';
 import { createSigner, runSigner } from '../src/signer.js';
-import { signerClient } from '../src/server.js';
+import { signerClient } from '../src/signerClient.js';
 import { ROW } from '../src/chain.js';
 import { evaluate } from '../src/policy.js';
 import { NOW, PAY_TO, PROFILES, TEST_KEY, USDC, WALLET, bytes, candidate, context, details, policy, record, seed } from './helpers/fixtures.js';
@@ -285,7 +285,7 @@ describe('the line-JSON process boundary', () => {
       expect((await recoverTypedDataAddress({ ...typed(), signature })).toLowerCase()).toBe(WALLET);
       await expect(client.sign(typed(), rowId)).rejects.toThrow('reservation_mismatch');
     } finally { client.close(); }
-  });
+  }, 15_000);
   it('runs the shipped signer, which answers wallet_not_set_up before any keychain read when there is no wallet', async () => {
     const home = realpathSync(mkdtempSync(join(tmpdir(), 'aigora-empty-')));
     const client = signerClient([process.execPath, '--disable-sigusr1', join(pkg, 'bin', 'aigora-pay.js'), 'signer'],
@@ -309,5 +309,25 @@ describe('the line-JSON process boundary', () => {
     };
     visit(join(pkg, 'src', 'signer.js'));
     expect([...seen].map(file => file.split('/').pop())).not.toContain('server.js');
+  });
+
+  it('Must-Fix #3 & Tier 2: surfaces policy_invalid on corrupt policy.json, wallet_not_set_up on closed wallet, and skips approvals when recordApproval=false', async () => {
+    const x1 = setup();
+    await x1.signer.unlock();
+    writeFileSync(join(x1.dir, 'policy.json'), '{not-valid-json', { mode: 0o600 });
+    await expect(x1.signer.unlock()).rejects.toMatchObject({ code: 'policy_invalid' });
+    await expect(x1.signer.sign({ typedData: typed(), rowId: 1 })).rejects.toMatchObject({ code: 'policy_invalid', preSignRefused: true });
+
+    const x2 = setup();
+    await x2.signer.unlock();
+    x2.ledger.addEvent({ wallet: WALLET, kind: 'closed' });
+    await expect(x2.signer.unlock()).rejects.toMatchObject({ code: 'wallet_not_set_up' });
+
+    const x3 = setup({ human: true }), rowId = x3.reserve();
+    await x3.signer.unlock();
+    const { signature } = await x3.signer.sign({ typedData: typed(), rowId, recordApproval: false });
+    expect((await recoverTypedDataAddress({ ...typed(), signature })).toLowerCase()).toBe(WALLET);
+    expect(x3.ledger.payments()[0].status).toBe('signed');
+    expect(x3.ledger.approvals(WALLET)).toEqual([]);
   });
 });

@@ -1,6 +1,6 @@
-// Wallet unlock coordination for both OS keystores (Owner Q4 retryable amendment)
-// and lazy retryable `--keystore file` passphrase unlock (Provisional AD-408 P3).
-import { PAGE_LIFETIME, passphraseDisplay } from './browser.js';
+// Lazy retryable wallet unlock & human-presence verification across ALL keystores
+// (Provisional AD-408 P3 + Provisional AD-410 Q4: OS keystores and `--keystore file` both unlock lazily on first buy_service).
+import { MIN_PAGE_TIME, PAGE_LIFETIME, passphraseDisplay } from './browser.js';
 
 export const isFileKeystore = service => typeof service === 'string' && service.startsWith('org.aigora.pay.file.');
 
@@ -47,8 +47,8 @@ export function createUnlockController({ signer, openPassphrase, showBrowser, pa
 
   function startOsUnlock(policy) {
     if (!policy || isFileKeystore(policy?.keychain?.service)) return null;
-    if (unlockAbort.signal.aborted) return Promise.resolve(false);
-    if (isOsUnlocked(policy)) return Promise.resolve(true);
+    if (unlockAbort.signal.aborted) return Promise.resolve({ ok: false, code: 'wallet_locked' });
+    if (isOsUnlocked(policy)) return Promise.resolve({ ok: true, code: null });
     const startGen = signerGen();
     if (osUnlockInFlight && osUnlockInFlight.wallet === policy.wallet
       && osUnlockInFlight.epoch === policy.walletEpoch && osUnlockInFlight.generation === startGen) {
@@ -61,13 +61,17 @@ export function createUnlockController({ signer, openPassphrase, showBrowser, pa
         const stillSameGen = signerGen() === startGen;
         if (!unlockAbort.signal.aborted && stillSameGen) {
           osUnlocked = { wallet: policy.wallet, epoch: policy.walletEpoch, generation: startGen };
+          return { ok: true, code: null };
         }
-        return !unlockAbort.signal.aborted && stillSameGen;
-      }, () => {
+        return { ok: false, code: unlockAbort.signal.aborted ? 'wallet_locked' : 'signer_unavailable' };
+      }, error => {
         if (osUnlocked && osUnlocked.wallet === policy.wallet && osUnlocked.epoch === policy.walletEpoch) {
           osUnlocked = null;
         }
-        return false;
+        const code = typeof error?.code === 'string' && PRESERVED_SIGNER_UNLOCK_CODES.has(error.code)
+          ? error.code
+          : 'wallet_locked';
+        return { ok: false, code };
       })
       .finally(() => {
         if (osUnlockInFlight === entry) osUnlockInFlight = null;
@@ -77,8 +81,7 @@ export function createUnlockController({ signer, openPassphrase, showBrowser, pa
   }
 
   /** Ensure the key is unlocked for `policy`; returns `null` when ready, or a specific refusal code.
-   * For `--keystore file`, returns distinct `approval_unavailable`, `unlock_cancelled`, `passphrase_incorrect`,
-   * `wallet_not_set_up`, `signer_unavailable`, or `request_aborted` codes instead of collapsing all failures. */
+   * Preserves actionable signer/infrastructure codes (`PRESERVED_SIGNER_UNLOCK_CODES`) on both OS and file keystores. */
   async function ensureKeyReady(policy, signal) {
     if (!isFileKeystore(policy?.keychain?.service)) {
       if (signal?.aborted) return 'request_aborted';
@@ -94,13 +97,13 @@ export function createUnlockController({ signer, openPassphrase, showBrowser, pa
           signal?.removeEventListener('abort', onAbort);
           resolve(value);
         };
-        const onAbort = () => finish('aborted');
+        const onAbort = () => finish({ aborted: true });
         if (signal?.aborted) { onAbort(); return; }
         signal?.addEventListener('abort', onAbort, { once: true });
-        attempt.then(v => finish(Boolean(v)), () => finish(false));
+        attempt.then(v => finish(v), () => finish({ ok: false, code: 'wallet_locked' }));
       });
-      if (outcome === 'aborted') return 'request_aborted';
-      return outcome ? null : 'wallet_locked';
+      if (outcome?.aborted) return 'request_aborted';
+      return outcome?.ok ? null : (outcome?.code ?? 'wallet_locked');
     }
     if (signal?.aborted) return 'request_aborted';
     if (unlockAbort.signal.aborted) return 'wallet_locked';
@@ -109,7 +112,6 @@ export function createUnlockController({ signer, openPassphrase, showBrowser, pa
       fileUnlockInFlight.abort.signal.aborted
       || fileUnlockInFlight.wallet !== policy.wallet
       || fileUnlockInFlight.epoch !== policy.walletEpoch
-      || fileUnlockInFlight.generation !== signerGen()
     )) {
       if (!fileUnlockInFlight.abort.signal.aborted) fileUnlockInFlight.abort.abort();
       await fileUnlockInFlight.promise.catch(() => {});
@@ -193,10 +195,37 @@ export function createUnlockController({ signer, openPassphrase, showBrowser, pa
     }
   }
 
+  /** Verify fresh human presence (file passphrase prompt or OS keychain read) after a human approval page.
+   * Returns `null` when confirmed, else the refusal code (`quote_window_too_short`, `approval_unavailable`,
+   * `presence_denied`, or `request_aborted`). */
+  async function verifyPresence(policy, untilMs, signal, now = Date.now) {
+    if (signal?.aborted) return 'request_aborted';
+    if (isFileKeystore(policy?.keychain?.service)) {
+      const presenceRemaining = Math.min(pageLifetimeMs, untilMs - 60_000 - now());
+      if (presenceRemaining < MIN_PAGE_TIME) return 'quote_window_too_short';
+      let entered = await openPassphrase({
+        display: passphraseDisplay({ wallet: policy.wallet, reason: 'required payment approval' }),
+        expiresAtMs: Date.now() + presenceRemaining,
+        showBrowser,
+        signal,
+      });
+      if (!entered?.ok || typeof entered.passphrase !== 'string') {
+        const isUnavailable = entered?.ok === false && entered.code === 'unavailable';
+        return signal?.aborted ? 'request_aborted' : isUnavailable ? 'approval_unavailable' : 'presence_denied';
+      }
+      try {
+        if (await signer.presence(entered.passphrase).catch(() => false) !== true) return 'presence_denied';
+      } finally { entered = null; }
+    } else if (await signer.presence().catch(() => false) !== true) {
+      return 'presence_denied';
+    }
+    return signal?.aborted ? 'request_aborted' : null;
+  }
+
   return {
     isReady: policy => (isFileKeystore(policy?.keychain?.service) ? isFileUnlocked(policy) : isOsUnlocked(policy)),
-    startOsUnlock,
     ensureKeyReady,
+    verifyPresence,
     clearCache,
     close() {
       try { unsubscribeSignerDisconnect?.(); } catch {}

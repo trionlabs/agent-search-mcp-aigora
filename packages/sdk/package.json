@@ -13,6 +13,7 @@
     ".": "./src/index.js",
     "./direct": "./src/direct.js",
     "./direct/node": "./src/directNode.js",
+    "./direct/node/fs": "./src/directNodeFsPolicy.js",
     "./direct/node/store": "./src/directNodeStore.js",
     "./direct/node/review": "./src/directNodeReviewServer.js"
   },

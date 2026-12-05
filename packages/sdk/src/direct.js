@@ -2,7 +2,6 @@
 export * from './directBuyer.js';
 export * from './directOperations.js';
 export * from './directState.js';
-export * from './directResultUse.js';
 export { createDirectContinuation } from './directContinuation.js';
 export { createDirectSelectionResolver, createDirectRegistrationReader } from './directSelection.js';
 export { isBlockedV4Literal } from './directAddressPolicy.js';

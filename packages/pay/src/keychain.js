@@ -10,7 +10,9 @@ import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:
 import { accessSync, closeSync, constants, existsSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
-import { assertWin32LocalPrivatePaths } from '@aigora/sdk/direct/node';
+import { assertWin32LocalPrivatePaths, win32SystemBin } from '@aigora/sdk/direct/node/fs';
+
+export { win32SystemBin };
 
 export const SERVICE = 'org.aigora.pay';
 export const LINUX_SECRET_TOOL_PATHS = Object.freeze(['/usr/bin/secret-tool', '/bin/secret-tool']);
@@ -43,20 +45,14 @@ const zero = (...buffers) => { for (const b of buffers) if (Buffer.isBuffer(b)) 
 const psQuote = value => `'${String(value).replace(/'/g, "''")}'`;
 const shQuote = value => `'${String(value).replace(/'/g, `'\\''`)}'`;
 
-/** Resolve an absolute Windows System32 executable from env.SystemRoot; returns null if unavailable (never falls back to a bare exe name). */
-export function win32SystemBin(relativePath, env = {}) {
-  const root = env?.SystemRoot ?? env?.SYSTEMROOT;
-  if (typeof root !== 'string' || !/^[A-Za-z]:\\/.test(root) || /[\0\r\n]/.test(root) || root.split(/[\\/]+/).includes('..')) return null;
-  return `${root.replace(/\\+$/, '')}\\System32\\${relativePath}`;
-}
-
 const exec = (bin, args, input = '', timeoutMs = 60_000) => new Promise((resolve, reject) => {
   const child = execFile(bin, args, { timeout: timeoutMs, maxBuffer: 64 * 1024, encoding: 'utf8', windowsHide: true },
     (error, stdout, stderr) => {
       if (error) reject(Object.assign(error, { stderr: typeof stderr === 'string' ? stderr : '' }));
       else resolve(stdout);
     });
-  child.stdin.end(input);
+  child.stdin?.on?.('error', () => {});
+  child.stdin?.end(input);
 });
 
 /** @param {string} cmd @param {string} [platform] */
@@ -103,7 +99,7 @@ function assertSafeFile(filePath, expectedMode = 0o600) {
   return true;
 }
 
-export function writeAtomicPrivate(filePath, content, { exclusive = false } = {}) {
+function writeAtomicPrivate(filePath, content, { exclusive = false } = {}) {
   const dir = dirname(filePath);
   if (!assertSafeDir(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
   assertSafeDir(dir);
@@ -113,7 +109,9 @@ export function writeAtomicPrivate(filePath, content, { exclusive = false } = {}
   }
   const temp = `${filePath}.tmp.${randomBytes(6).toString('hex')}`;
   const fd = openSync(temp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), 0o600);
-  try { writeSync(fd, content, 0, 'utf8'); } finally { closeSync(fd); }
+  try { writeSync(fd, content, 0, 'utf8'); }
+  catch (error) { rmSync(temp, { force: true }); throw error; }
+  finally { closeSync(fd); }
   if (exclusive) {
     try {
       linkSync(temp, filePath);
@@ -247,7 +245,7 @@ export function createKeyStore(options = {}) {
     platform: effectivePlatform,
     requireExecutable: false,
   });
-  const backend = resolveBackend(options);
+  const backend = resolveBackend({ ...options, dir });
   const runWin32PathCheck = process.platform === 'win32'
     || (effectivePlatform === 'win32' && typeof options.assertWin32Paths === 'function');
   const run = (args, input = '') => exec(bin, args, input, timeoutMs);
@@ -268,6 +266,7 @@ export function createKeyStore(options = {}) {
         return normalizeKey(output);
       },
       deleteCommand: item => `security delete-generic-password -s ${item.service} -a ${item.account}`,
+      async remove() { return false; },
     },
     'secret-tool': {
       run: (args, input = '') => {
@@ -290,6 +289,7 @@ export function createKeyStore(options = {}) {
         return normalizeKey(output);
       },
       deleteCommand: item => `secret-tool clear service ${item.service} account ${item.account}`,
+      async remove() { return false; },
     },
     dpapi: {
       async add(item, key, opts = {}) {
@@ -319,6 +319,11 @@ export function createKeyStore(options = {}) {
         return normalizeKey(output);
       },
       deleteCommand: () => `Remove-Item -LiteralPath ${psQuote(dpapiPath)}`,
+      async remove() {
+        if (!assertSafeFile(dpapiPath, 0o600)) return false;
+        rmSync(dpapiPath, { force: true });
+        return true;
+      },
     },
     file: {
       /** @param {any} item @param {string} key @param {{ passphrase?: string, exclusive?: boolean }} [opts] */
@@ -351,6 +356,11 @@ export function createKeyStore(options = {}) {
       deleteCommand: () => ((options.platform ?? process.platform) === 'win32'
         ? `Remove-Item -LiteralPath ${psQuote(keystorePath)}`
         : `rm -f ${shQuote(keystorePath)}`),
+      async remove() {
+        if (!assertSafeFile(keystorePath, 0o600)) return false;
+        rmSync(keystorePath, { force: true });
+        return true;
+      },
     },
   };
 
@@ -364,6 +374,7 @@ export function createKeyStore(options = {}) {
     ...(backend === 'file' ? { keystorePath } : {}),
     add: (item, key, opts) => adapterFor(item).add(item, key, opts),
     read: (item, opts) => adapterFor(item).read(item, opts),
+    remove: item => adapterFor(item).remove(item),
     deleteCommand: item => adapterFor(item).deleteCommand(item),
   };
 }

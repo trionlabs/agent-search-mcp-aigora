@@ -916,4 +916,31 @@ describe('Node durable purchase store', () => {
       await expect(create({ directory: foreignTableDir }), label).rejects.toMatchObject({ code: 'storage_path_unsafe' });
     }
   });
+
+  it('exposes directNodeFsPolicy without SQLite and tolerates child.stdin EPIPE during win32 PowerShell probe', async () => {
+    const fsPolicy = await import('../src/directNodeFsPolicy.js');
+    expect(fsPolicy.win32SystemBin('WindowsPowerShell\\v1.0\\powershell.exe', { SystemRoot: 'C:\\Windows' }))
+      .toBe('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
+    expect(fsPolicy.win32SystemBin('cmd.exe', { SystemRoot: 'C:\\Windows\\..\\Evil' })).toBeNull();
+
+    const { EventEmitter } = await import('node:events');
+    const spy = vi.spyOn(childProcess, 'execFile').mockImplementation((_file, _args, _opts, cb) => {
+      const callback = typeof _opts === 'function' ? _opts : cb;
+      const stdin = new EventEmitter();
+      /** @type {any} */ (stdin).end = () => {
+        stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+        queueMicrotask(() => callback?.(Object.assign(new Error('exit 1'), { code: 1 }), '', ''));
+      };
+      return /** @type {any} */ ({ stdin });
+    });
+    syncBuiltinESMExports();
+    const prevSystemRoot = process.env.SystemRoot;
+    try {
+      process.env.SystemRoot = 'C:\\Windows';
+      await expect(fsPolicy.assertWin32LocalPrivatePaths(['C:\\Users\\alice\\.aigora'])).rejects.toMatchObject({ code: 'storage_path_unsafe' });
+    } finally {
+      spy.mockRestore(); syncBuiltinESMExports();
+      if (prevSystemRoot === undefined) delete process.env.SystemRoot; else process.env.SystemRoot = prevSystemRoot;
+    }
+  });
 });

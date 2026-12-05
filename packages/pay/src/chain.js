@@ -1,9 +1,11 @@
 // Compiled network rows (spine AD-11 + Provisional AD-405). No env var, flag or file can inject an arbitrary chain.
 import { createDirectRegistrationReader } from '@aigora/sdk/direct';
-import { createPublicClient, http, parseAbi } from 'viem';
+import { createPublicClient, encodeFunctionData, getAddress, http, keccak256, parseAbi } from 'viem';
+import { celo } from 'viem/chains';
 
 const erc20 = parseAbi([
   'function balanceOf(address owner) view returns (uint256)',
+  'function transfer(address to, uint256 amount) returns (bool)',
   'function authorizationState(address authorizer, bytes32 nonce) view returns (bool)',
 ]);
 
@@ -31,6 +33,8 @@ export const MAINNET = Object.freeze({
   // OA-314 / OA-453 Rule 3 on Mainnet: a verified Self Agent ID in this registry (S5).
   selfRegistry: '0xaC3DF9ABf80d0F5c020C06B04Cced27763355944',
   facilitatorUrl: 'https://api.x402.celo.org',
+  // Provisional AD-410: Forno-verified CIP-64 USDC feeCurrency adapter (18-decimal fee unit -> 6-decimal USDC).
+  usdcFeeAdapter: '0x2F25deB3848C207fc8E0c34035B3Ba7fC157602B',
 });
 
 /** Every active row, by the network name a trusted policy carries. */
@@ -41,7 +45,7 @@ export const LEGACY_ROWS = Object.freeze({
   'celo-mainnet-trial': Object.freeze({ ...MAINNET, name: 'celo-mainnet-trial' }),
 });
 
-/** @typedef {{ name: string, label: string, chainId: number, identityRegistry: string, usdc: string, rpcUrl: string, mcpUrl: string, selfRegistry?: string, facilitatorUrl?: string }} NetworkRow */
+/** @typedef {{ name: string, label: string, chainId: number, identityRegistry: string, usdc: string, rpcUrl: string, mcpUrl: string, selfRegistry?: string, facilitatorUrl?: string, usdcFeeAdapter?: string }} NetworkRow */
 
 /** Current ERC-8004 registration reads over a host-supplied read-only client (5 s per read).
  * @param {any} client
@@ -51,15 +55,52 @@ export const registrationReader = (client, now = Date.now, row = ROW) => createD
 
 /** Bounded RPC read timeout strictly below directContinuation's 4 s hostRead timeout so stalled RPCs report rpc_unavailable. */
 export const RPC_TIMEOUT_MS = 3_000;
+/** Slightly longer budget for multi-step finalized authorizationState verification. */
+export const AUTH_STATE_TIMEOUT_MS = 4_500;
+/** Timeout for single-shot non-retrying sweep broadcast RPC clients. */
+export const SWEEP_SEND_TIMEOUT_MS = 15_000;
 /** Allow 1 quick retry within the 3 s budget to survive single-packet Forno RPC hiccups. */
 export const RPC_RETRY_COUNT = 1;
 export const RPC_RETRY_DELAY_MS = 250;
 
 /** A read-only client for the row's public Forno RPC; no Aigora credential (AD-188 §4).
+ * Attaches viem's `celo` chain definition on Mainnet so CIP-64 `feeCurrency` parameters serialize cleanly.
  * @param {NetworkRow} [row]
  * @param {{ timeout?: number, retryCount?: number, retryDelay?: number }} [opts] */
 export const publicClient = (row = ROW, { timeout = RPC_TIMEOUT_MS, retryCount = RPC_RETRY_COUNT, retryDelay = RPC_RETRY_DELAY_MS } = {}) =>
-  createPublicClient({ transport: http(row.rpcUrl, { timeout, retryCount, retryDelay }) });
+  createPublicClient({
+    ...(row.chainId === MAINNET.chainId ? { chain: celo } : {}),
+    transport: http(row.rpcUrl, { timeout, retryCount, retryDelay }),
+  });
+
+async function raceBounded(work, { signal = undefined, timeoutMs = RPC_TIMEOUT_MS, onTimeout }) {
+  if (signal?.aborted) return onTimeout();
+  const boundedTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : RPC_TIMEOUT_MS;
+  let timer;
+  const timeoutPromise = new Promise((resolve, reject) => {
+    timer = setTimeout(() => {
+      try { resolve(onTimeout()); } catch (err) { reject(err); }
+    }, boundedTimeoutMs);
+    timer.unref?.();
+  });
+  let onAbort;
+  const abortPromise = signal
+    ? new Promise((resolve, reject) => {
+        onAbort = () => {
+          try { resolve(onTimeout()); } catch (err) { reject(err); }
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      })
+    : null;
+  const workPromise = Promise.resolve().then(work);
+  workPromise.catch(() => {});
+  try {
+    return await Promise.race(abortPromise ? [workPromise, timeoutPromise, abortPromise] : [workPromise, timeoutPromise]);
+  } finally {
+    clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
 
 /** The wallet's USDC balance at latest as an atomic decimal string, or null when the RPC fails, times out, or is aborted.
  * @param {any} client
@@ -68,55 +109,29 @@ export const publicClient = (row = ROW, { timeout = RPC_TIMEOUT_MS, retryCount =
  * @param {{ signal?: AbortSignal, timeoutMs?: number }} [opts] */
 export async function usdcBalance(client, wallet, row = ROW, { signal = undefined, timeoutMs = RPC_TIMEOUT_MS } = {}) {
   if (!client || typeof client.readContract !== 'function' || signal?.aborted) return null;
-  const boundedTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : RPC_TIMEOUT_MS;
-  let timer;
-  const timeoutPromise = new Promise(resolve => {
-    timer = setTimeout(() => resolve(null), boundedTimeoutMs);
-    timer.unref?.();
-  });
-  let onAbort;
-  const abortPromise = signal
-    ? new Promise(resolve => {
-        onAbort = () => resolve(null);
-        signal.addEventListener('abort', onAbort, { once: true });
-      })
-    : null;
-  const readPromise = Promise.resolve()
-    .then(() => client.readContract({ address: row.usdc, abi: erc20, functionName: 'balanceOf', args: [wallet] }))
-    .then(value => String(value), () => null);
-  try {
-    return await Promise.race(abortPromise ? [readPromise, timeoutPromise, abortPromise] : [readPromise, timeoutPromise]);
-  } finally {
-    clearTimeout(timer);
-    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
-  }
+  return raceBounded(
+    () => Promise.resolve()
+      .then(() => client.readContract({ address: row.usdc, abi: erc20, functionName: 'balanceOf', args: [wallet] }))
+      .then(value => String(value), () => null),
+    { signal, timeoutMs, onTimeout: () => null },
+  );
 }
 
 /** Read EIP-3009 `authorizationState(authorizer, nonce)` at the finalized checkpoint for SDK `readAuthorization`.
  * Verifies chainId and finalized block hash stability before returning proof; throws on any unavailable/inconsistent RPC state.
  * @param {any} client
  * @param {{ chainId: number, asset: string, payer: string, nonce: string, signal?: AbortSignal, timeoutMs?: number }} params */
-export async function readAuthorizationState(client, { chainId, asset, payer, nonce, signal = undefined, timeoutMs = RPC_TIMEOUT_MS }) {
+export async function readAuthorizationState(client, { chainId, asset, payer, nonce, signal = undefined, timeoutMs = AUTH_STATE_TIMEOUT_MS }) {
   if (!client || typeof client.getChainId !== 'function' || typeof client.getBlock !== 'function'
     || typeof client.readContract !== 'function' || signal?.aborted) {
     throw new Error('rpc_unavailable');
   }
-  const boundedTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : RPC_TIMEOUT_MS;
-  let timer;
-  const timeoutPromise = new Promise((_resolve, reject) => {
-    timer = setTimeout(() => reject(new Error('rpc_unavailable')), boundedTimeoutMs);
-    timer.unref?.();
-  });
-  let onAbort;
-  const abortPromise = signal
-    ? new Promise((_resolve, reject) => {
-        onAbort = () => reject(new Error('rpc_unavailable'));
-        signal.addEventListener('abort', onAbort, { once: true });
-      })
-    : null;
-  const readPromise = (async () => {
-    if (Number(await client.getChainId()) !== chainId) throw new Error('rpc_unavailable');
-    const block = await client.getBlock({ blockTag: 'finalized' });
+  return raceBounded(async () => {
+    const [observedChainId, block] = await Promise.all([
+      client.getChainId(),
+      client.getBlock({ blockTag: 'finalized' }),
+    ]);
+    if (Number(observedChainId) !== chainId) throw new Error('rpc_unavailable');
     if (!block || typeof block.number !== 'bigint' || block.number < 0n
       || typeof block.hash !== 'string' || !/^0x[\da-f]{64}$/i.test(block.hash)
       || typeof block.timestamp !== 'bigint' || block.timestamp <= 0n) {
@@ -142,11 +157,226 @@ export async function readAuthorizationState(client, { chainId, asset, payer, no
       payer,
       nonce,
     };
-  })();
-  try {
-    return await Promise.race(abortPromise ? [readPromise, timeoutPromise, abortPromise] : [readPromise, timeoutPromise]);
-  } finally {
-    clearTimeout(timer);
-    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+  }, {
+    signal,
+    timeoutMs,
+    onTimeout: () => { throw new Error('rpc_unavailable'); },
+  });
+}
+
+const ZERO_ADDRESS = `0x${'0'.repeat(40)}`;
+const ADAPTER_TO_USDC_DIVISOR = 10n ** 12n; // 18-decimal CIP-64 adapter unit -> 6-decimal USDC atomic unit
+const ceilDiv = (num, den) => (num + den - 1n) / den;
+const fail = (code, extra = undefined) => { throw Object.assign(new Error(code), { code, ...(extra ?? {}) }); };
+
+/**
+ * Sweep USDC from the local burner EOA to `to` (Provisional AD-410 Q3, AD-188 user-funded gas).
+ * - Uses native CELO gas when the burner holds enough CELO.
+ * - On Celo Mainnet (42220) when CELO is insufficient, uses the CIP-64 USDC `feeCurrency` adapter
+ *   (`row.usdcFeeAdapter`) and deducts the conservative USDC fee reserve when sweeping full balance.
+ * - On Celo Sepolia (11142220) without CELO, fails cleanly with `insufficient_gas`.
+ * @param {{ rpc: any, account: any, to: string, row?: NetworkRow, amountAtomic?: string, signal?: AbortSignal }} opts
+ */
+export async function sweepUsdc({ rpc, account, to, row = MAINNET, amountAtomic = undefined, signal = undefined }) {
+  if (!rpc || !account?.address || typeof account.signTransaction !== 'function') fail('sweep_unavailable');
+  let recipient;
+  try { recipient = getAddress(to); } catch { fail('invalid_destination'); }
+  if (recipient.toLowerCase() === ZERO_ADDRESS) fail('invalid_destination');
+  if (recipient.toLowerCase() === account.address.toLowerCase()) fail('self_sweep');
+  if (signal?.aborted) fail('request_aborted');
+
+  const rawBalance = await usdcBalance(rpc, account.address, row, { signal, timeoutMs: 10_000 });
+  if (rawBalance === null) fail('rpc_unavailable');
+  const balance = BigInt(rawBalance);
+  if (balance <= 0n) fail('zero_balance');
+
+  let requested = null;
+  if (amountAtomic !== undefined) {
+    if (typeof amountAtomic !== 'string' || !/^[1-9]\d{0,17}$/.test(amountAtomic)) fail('invalid_amount');
+    requested = BigInt(amountAtomic);
+    if (requested > balance) fail('insufficient_balance');
   }
+
+  let nativeBalance = 0n;
+  try {
+    nativeBalance = BigInt(await rpc.getBalance({ address: account.address }));
+  } catch { fail('rpc_unavailable'); }
+
+  let nonce;
+  try {
+    nonce = Number(await rpc.getTransactionCount({ address: account.address, blockTag: 'pending' }));
+  } catch { fail('rpc_unavailable'); }
+
+  const probeData = encodeFunctionData({
+    abi: erc20,
+    functionName: 'transfer',
+    args: [recipient, requested ?? balance],
+  });
+
+  // Check native CELO path first.
+  let nativeGasPrice = null;
+  let nativePriorityFee = null;
+  let nativeGasLimit = null;
+  if (nativeBalance > 0n) {
+    try {
+      const fees = typeof rpc.estimateFeesPerGas === 'function' ? await rpc.estimateFeesPerGas() : null;
+      const gp = fees?.maxFeePerGas ?? BigInt(await rpc.getGasPrice());
+      nativeGasPrice = BigInt(gp);
+      nativePriorityFee = BigInt(fees?.maxPriorityFeePerGas ?? (nativeGasPrice / 5n));
+      if (nativePriorityFee > nativeGasPrice) nativePriorityFee = nativeGasPrice;
+      const est = typeof rpc.estimateGas === 'function'
+        ? BigInt(await rpc.estimateGas({ account: account.address, to: row.usdc, data: probeData }))
+        : 65_000n;
+      nativeGasLimit = (est * 120n) / 100n + 10_000n;
+    } catch {
+      nativeGasPrice = null;
+    }
+  }
+
+  const canUseNative = nativeGasPrice !== null && nativeGasLimit !== null && nativeBalance >= nativeGasLimit * nativeGasPrice;
+
+  /** @type {'native_celo' | 'cip64_usdc'} */
+  let feeMode;
+  let sweepAmount;
+  let signedTx;
+  /** @type {bigint | undefined} */
+  let cip64GasLimit;
+
+  if (canUseNative) {
+    feeMode = 'native_celo';
+    sweepAmount = requested ?? balance;
+    const data = encodeFunctionData({ abi: erc20, functionName: 'transfer', args: [recipient, sweepAmount] });
+    signedTx = await account.signTransaction({
+      chainId: row.chainId,
+      nonce,
+      to: row.usdc,
+      data,
+      value: 0n,
+      gas: nativeGasLimit,
+      maxFeePerGas: nativeGasPrice,
+      maxPriorityFeePerGas: nativePriorityFee,
+    });
+  } else if (row.usdcFeeAdapter && row.chainId === MAINNET.chainId) {
+    feeMode = 'cip64_usdc';
+    let adapterGasPrice;
+    try {
+      const rawPrice = await rpc.request({ method: 'eth_gasPrice', params: [row.usdcFeeAdapter] });
+      adapterGasPrice = BigInt(rawPrice);
+      if (adapterGasPrice <= 0n) fail('rpc_unavailable');
+    } catch (error) {
+      if (error?.code === 'rpc_unavailable') throw error;
+      fail('rpc_unavailable');
+    }
+    const maxFeePerGas = (adapterGasPrice * 125n) / 100n + 1n;
+    let maxPriorityFeePerGas = adapterGasPrice / 5n;
+    if (maxPriorityFeePerGas > maxFeePerGas) maxPriorityFeePerGas = maxFeePerGas;
+
+    // On full-balance sweeps, probe with 1 atomic unit (never 100% balance) so CIP-64 feeCurrency debit
+    // does not cause eth_estimateGas to revert with "transfer amount exceeds balance".
+    const CIP64_GAS_FALLBACK = 200_000n;
+    const cip64ProbeAmount = requested ?? (balance > 1n ? 1n : balance);
+    const cip64ProbeData = encodeFunctionData({
+      abi: erc20,
+      functionName: 'transfer',
+      args: [recipient, cip64ProbeAmount],
+    });
+    let gasEstimate = null;
+    if (typeof rpc.request === 'function') {
+      try {
+        const rawEst = await rpc.request({
+          method: 'eth_estimateGas',
+          params: [{
+            from: account.address,
+            to: row.usdc,
+            data: cip64ProbeData,
+            feeCurrency: row.usdcFeeAdapter,
+          }],
+        });
+        const parsedEst = BigInt(rawEst);
+        if (parsedEst > 0n) gasEstimate = parsedEst;
+      } catch {
+        gasEstimate = null;
+      }
+    }
+    if (gasEstimate === null && typeof rpc.estimateGas === 'function') {
+      try {
+        const parsedEst = BigInt(await rpc.estimateGas({
+          account: account.address,
+          to: row.usdc,
+          data: cip64ProbeData,
+          feeCurrency: row.usdcFeeAdapter,
+        }));
+        if (parsedEst > 0n) gasEstimate = parsedEst;
+      } catch {
+        gasEstimate = null;
+      }
+    }
+    const effectiveEstimate = gasEstimate !== null && gasEstimate > CIP64_GAS_FALLBACK ? gasEstimate : CIP64_GAS_FALLBACK;
+    const gasLimit = (effectiveEstimate * 125n) / 100n + 15_000n;
+    cip64GasLimit = gasLimit;
+    const maxFeeAdapterWei = gasLimit * maxFeePerGas;
+    // Add 1 atomic USDC buffer on top of rounded-up adapter fee.
+    const feeReserveUsdc = ceilDiv(maxFeeAdapterWei, ADAPTER_TO_USDC_DIVISOR) + 1n;
+
+    if (requested !== null) {
+      if (balance < requested + feeReserveUsdc) fail('balance_below_gas');
+      sweepAmount = requested;
+    } else {
+      if (balance <= feeReserveUsdc) fail('balance_below_gas');
+      sweepAmount = balance - feeReserveUsdc;
+    }
+
+    const data = encodeFunctionData({ abi: erc20, functionName: 'transfer', args: [recipient, sweepAmount] });
+    signedTx = await account.signTransaction({
+      chainId: row.chainId,
+      nonce,
+      to: row.usdc,
+      data,
+      value: 0n,
+      gas: gasLimit,
+      maxFeePerGas,
+      maxPriorityFeePerGas,
+      feeCurrency: row.usdcFeeAdapter,
+    }, { serializer: celo.serializers.transaction });
+  } else {
+    fail('insufficient_gas');
+  }
+
+  let expectedHash;
+  if (typeof signedTx === 'string' && /^0x[0-9a-fA-F]+$/.test(signedTx)) {
+    try { expectedHash = keccak256(/** @type {`0x${string}`} */ (signedTx)).toLowerCase(); } catch {}
+  }
+  let txHash;
+  try {
+    txHash = await rpc.sendRawTransaction({ serializedTransaction: signedTx });
+  } catch {
+    fail('broadcast_failed', expectedHash ? { txHash: expectedHash } : undefined);
+  }
+  if (typeof txHash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
+    fail('broadcast_failed', expectedHash ? { txHash: expectedHash } : undefined);
+  }
+  const normalizedTxHash = txHash.toLowerCase();
+  /** @type {'confirmed' | 'submitted'} */
+  let status = 'submitted';
+  if (typeof rpc.waitForTransactionReceipt === 'function') {
+    try {
+      const receipt = await rpc.waitForTransactionReceipt({ hash: txHash, timeout: 30_000 });
+      const sameHash = !receipt?.transactionHash || String(receipt.transactionHash).toLowerCase() === normalizedTxHash;
+      if (sameHash && receipt?.status === 'reverted') fail('sweep_reverted', { txHash: normalizedTxHash });
+      if (receipt?.status !== undefined && sameHash) status = 'confirmed';
+    } catch (error) {
+      if (error?.code === 'sweep_reverted') throw error;
+      status = 'submitted';
+    }
+  }
+  return {
+    txHash: normalizedTxHash,
+    to: recipient.toLowerCase(),
+    amountAtomic: String(sweepAmount),
+    feeMode,
+    chainId: row.chainId,
+    network: row.name,
+    status,
+    ...(cip64GasLimit !== undefined ? { gasLimit: String(cip64GasLimit) } : {}),
+  };
 }

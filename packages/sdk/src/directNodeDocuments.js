@@ -134,7 +134,7 @@ export function isSafeGateway(u) {
 }
 
 
-function normalizeResolvedAddresses(raw) {
+export function normalizeResolvedAddresses(raw) {
   if (!Array.isArray(raw) || raw.length < 1 || raw.length > 32) return null;
   const unique = new Map();
   for (const entry of raw) {
@@ -285,66 +285,213 @@ function inlineBytes(uri, cap) {
   if (bytes.length > cap) fail('document_too_large');
   return bytes;
 }
-async function httpsBytes(uri, cap, rawBlock, signal, deadline) {
-  checkDeadline(signal, deadline);
-  if (Buffer.byteLength(uri) > 8192) fail('document_too_large');
-  const url = assertHttpsUrl(uri);
-  if (!url) fail('document_unsafe_target');
-  const hostname = bareHostname(url.hostname);
-  const literalFamily = isIP(hostname);
-  let addresses;
-  try {
-    addresses = literalFamily ? [{ address: hostname, family: literalFamily }]
-      : normalizeResolvedAddresses(await abortable(dns.lookup(hostname, { all: true, verbatim: true }), signal));
-  } catch (error) {
-    checkDeadline(signal, deadline);
-    fail('document_unsafe_target');
+/** Shared DNS-pinned HTTPS request over a fresh single-use `https.Agent` (`keepAlive: false`, `maxSockets: 1`,
+ * `proxyEnv: {}`, `rejectUnauthorized: true`, pinned socket `lookup`, zero redirects).
+ * Resolves DNS once, rejects any private/loopback IP (and optionally raw IP literals), honors `signal`/`deadline`,
+ * and destroys both socket/response and agent in `finally`.
+ * @param {{
+ *   url: string,
+ *   method?: string,
+ *   headers?: Record<string, string>,
+ *   body?: Buffer | string,
+ *   signal?: AbortSignal,
+ *   deadline?: number,
+ *   dnsLookup?: Function,
+ *   httpsRequest?: Function,
+ *   rejectIpLiterals?: boolean,
+ *   maxUrlBytes?: number,
+ *   maxResponseBytes?: number,
+ *   allowTruncate?: boolean,
+ *   drainBody?: boolean,
+ *   validateResponse?: (res: any) => void,
+ *   timeoutCode?: string,
+ *   unsafeTargetCode?: string,
+ *   unavailableCode?: string,
+ *   tooLargeCode?: string,
+ * }} opts
+ * @returns {Promise<{ status: number, headers: Record<string, string | string[] | undefined>, body: Buffer, truncated: boolean }>}
+ */
+export async function pinnedHttpsRequest({
+  url: rawUrl,
+  method = 'GET',
+  headers = {},
+  body = undefined,
+  signal = undefined,
+  deadline = undefined,
+  dnsLookup = dns.lookup,
+  httpsRequest = https.request,
+  rejectIpLiterals = false,
+  maxUrlBytes = 8192,
+  maxResponseBytes = 256 * 1024,
+  allowTruncate = false,
+  drainBody = false,
+  validateResponse = undefined,
+  timeoutCode = 'document_timeout',
+  unsafeTargetCode = 'document_unsafe_target',
+  unavailableCode = 'document_unavailable',
+  tooLargeCode = 'document_too_large',
+}) {
+  let internal;
+  let forwardAbort;
+  let deadlineTimer;
+  if (deadline !== undefined) {
+    internal = new AbortController();
+    forwardAbort = () => internal.abort();
+    if (signal?.aborted) internal.abort();
+    else signal?.addEventListener('abort', forwardAbort, { once: true });
+    const remainingMs = Math.ceil(deadline - performance.now());
+    if (remainingMs <= 0) internal.abort();
+    else {
+      deadlineTimer = setTimeout(() => internal.abort(), remainingMs);
+      deadlineTimer.unref?.();
+    }
   }
-  checkDeadline(signal, deadline);
-  if (!addresses) fail('document_unsafe_target');
-  // A fresh explicitly configured Agent avoids shared pools and environment
-  // proxy routing. Node still validates the original URL hostname's TLS cert.
-  const agent = new https.Agent({ keepAlive: false, maxSockets: 1, lookup: makePinnedLookup(hostname, addresses), autoSelectFamily: true, proxyEnv: {} });
+  const activeSignal = internal ? internal.signal : signal;
+  const checkExpired = () => {
+    if (activeSignal?.aborted || (deadline !== undefined && performance.now() >= deadline)) fail(timeoutCode);
+  };
+  const raceSignal = (promise) => {
+    if (!activeSignal) return promise;
+    if (activeSignal.aborted) return Promise.reject(failure(timeoutCode));
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(failure(timeoutCode));
+      activeSignal.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        (value) => { activeSignal.removeEventListener('abort', onAbort); resolve(value); },
+        (error) => { activeSignal.removeEventListener('abort', onAbort); reject(error); },
+      );
+    });
+  };
   let request;
   let response;
-  const cancel = () => { request?.destroy(); response?.destroy(); };
-  signal.addEventListener('abort', cancel, { once: true });
+  let agent;
+  const cancel = () => { request?.destroy?.(); response?.destroy?.(); };
+  activeSignal?.addEventListener('abort', cancel, { once: true });
   try {
-    response = await abortable(new Promise((resolve, reject) => {
-      request = https.request(url, {
-        agent, method: 'GET', rejectUnauthorized: true,
-        headers: { accept: rawBlock ? 'application/vnd.ipld.raw, application/octet-stream' : 'application/json', 'accept-encoding': 'identity' },
-      }, resolve);
-      request.once('error', () => reject(failure('document_unavailable')));
-      request.end();
-    }), signal);
-    checkDeadline(signal, deadline);
-    if (response.statusCode !== 200) fail('document_unavailable');
-    const type = String(response.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
-    const allowedTypes = rawBlock ? ['application/vnd.ipld.raw', 'application/octet-stream'] : ['application/json'];
-    const encoding = String(response.headers['content-encoding'] ?? 'identity').trim().toLowerCase();
-    if (!allowedTypes.includes(type) || encoding !== 'identity') fail('document_invalid_data');
-    const declared = response.headers['content-length'];
-    if (declared !== undefined && (!/^\d+$/.test(String(declared)) || Number(declared) > cap)) fail('document_too_large');
+    checkExpired();
+    if (typeof rawUrl !== 'string' || Buffer.byteLength(rawUrl, 'utf8') > maxUrlBytes) fail(tooLargeCode);
+    const parsed = assertHttpsUrl(rawUrl);
+    if (!parsed) fail(unsafeTargetCode);
+    const rawHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (rejectIpLiterals && (!rawHost || rawHost.endsWith('.') || isIP(rawHost) !== 0 || !rawHost.includes('.'))) {
+      fail(unsafeTargetCode);
+    }
+    const hostname = bareHostname(parsed.hostname);
+    const literalFamily = isIP(hostname);
+    let addresses;
+    try {
+      addresses = literalFamily
+        ? [{ address: hostname, family: literalFamily }]
+        : normalizeResolvedAddresses(await raceSignal(Promise.resolve().then(() => dnsLookup(hostname, { all: true, verbatim: true }))));
+    } catch {
+      checkExpired();
+      fail(unsafeTargetCode);
+    }
+    checkExpired();
+    if (!addresses) fail(unsafeTargetCode);
+
+    const lookup = makePinnedLookup(hostname, addresses);
+    agent = new https.Agent(/** @type {any} */ ({
+      keepAlive: false,
+      maxSockets: 1,
+      lookup,
+      autoSelectFamily: true,
+      proxyEnv: {},
+    }));
+    const bodyBytes = body === undefined ? undefined : (Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8'));
+    const reqHeaders = {
+      'accept-encoding': 'identity',
+      ...headers,
+      ...(bodyBytes !== undefined ? { 'content-length': String(bodyBytes.length) } : {}),
+    };
+    response = await raceSignal(new Promise((resolve, reject) => {
+      try {
+        request = httpsRequest(parsed, /** @type {any} */ ({
+          method,
+          agent,
+          lookup,
+          rejectUnauthorized: true,
+          autoSelectFamily: true,
+          ...(activeSignal ? { signal: activeSignal } : {}),
+          headers: reqHeaders,
+        }), resolve);
+        request.once('error', () => reject(failure(unavailableCode)));
+        if (bodyBytes !== undefined) request.end(bodyBytes);
+        else request.end();
+      } catch {
+        reject(failure(unavailableCode));
+      }
+    }));
+    checkExpired();
+    const status = Number(response?.statusCode ?? 0);
+    const respHeaders = response?.headers ?? {};
+    if (drainBody) {
+      response?.once?.('error', () => {});
+      response?.resume?.();
+      response?.destroy?.();
+      return { status, headers: respHeaders, body: Buffer.alloc(0), truncated: false };
+    }
+    if (typeof validateResponse === 'function') validateResponse(response);
+    const declared = respHeaders['content-length'];
+    if (!allowTruncate && declared !== undefined && (!/^\d+$/.test(String(declared)) || Number(declared) > maxResponseBytes)) {
+      fail(tooLargeCode);
+    }
     const chunks = [];
     let size = 0;
+    let truncated = false;
     for await (const chunk of response) {
-      checkDeadline(signal, deadline);
+      checkExpired();
       const bytes = Buffer.from(chunk);
-      size += bytes.length;
-      if (size > cap) fail('document_too_large');
+      if (size + bytes.length > maxResponseBytes) {
+        if (!allowTruncate) fail(tooLargeCode);
+        const remaining = maxResponseBytes - size;
+        if (remaining > 0) {
+          chunks.push(bytes.subarray(0, remaining));
+          size += remaining;
+        }
+        truncated = true;
+        response?.once?.('error', () => {});
+        response?.destroy?.();
+        break;
+      }
       chunks.push(bytes);
+      size += bytes.length;
     }
-    checkDeadline(signal, deadline);
-    return Buffer.concat(chunks, size);
+    checkExpired();
+    return { status, headers: respHeaders, body: Buffer.concat(chunks, size), truncated };
   } catch (error) {
-    checkDeadline(signal, deadline);
-    if (typeof error.code === 'string' && error.code.startsWith('document_')) throw error;
-    fail('document_unavailable');
+    checkExpired();
+    if (error?.code && [timeoutCode, unsafeTargetCode, unavailableCode, tooLargeCode, 'document_invalid_data'].includes(error.code)) {
+      throw error;
+    }
+    fail(unavailableCode);
   } finally {
-    signal.removeEventListener('abort', cancel);
-    cancel(); agent.destroy();
+    clearTimeout(deadlineTimer);
+    if (forwardAbort) signal?.removeEventListener('abort', forwardAbort);
+    activeSignal?.removeEventListener('abort', cancel);
+    cancel();
+    try { agent?.destroy(); } catch {}
   }
+}
+
+async function httpsBytes(uri, cap, rawBlock, signal, deadline) {
+  const { body } = await pinnedHttpsRequest({
+    url: uri,
+    method: 'GET',
+    headers: { accept: rawBlock ? 'application/vnd.ipld.raw, application/octet-stream' : 'application/json' },
+    signal,
+    deadline,
+    maxUrlBytes: 8192,
+    maxResponseBytes: cap,
+    validateResponse: (response) => {
+      if (response.statusCode !== 200) fail('document_unavailable');
+      const type = String(response.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+      const allowedTypes = rawBlock ? ['application/vnd.ipld.raw', 'application/octet-stream'] : ['application/json'];
+      const encoding = String(response.headers['content-encoding'] ?? 'identity').trim().toLowerCase();
+      if (!allowedTypes.includes(type) || encoding !== 'identity') fail('document_invalid_data');
+    },
+  });
+  return body;
 }
 
 /** Bounded GET-only documents for a trusted client resolver. This does not prove
