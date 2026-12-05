@@ -1,7 +1,7 @@
 // Private client continuation, composed over the ONE direct HTTP buyer.
 // Constructor capabilities are trusted host code, never MCP/model tool arguments.
 import { createDirectBuyer } from './directBuyer.js';
-import { encodeDirectOperationInput } from './directOperations.js';
+import { encodeDirectOperationInput, splitExcerptQualifiers } from './directOperations.js';
 import { canonicalDirectData, directData, directDigest, dataBytes } from './directConsumerData.js';
 
 const fail = code => { throw new Error(code); };
@@ -86,8 +86,6 @@ const resultFields = {
   site_brief: ['result', 'sources', 'evidence', 'missing', 'partial', 'unavailable_pages', 'warnings', 'fetched_at'],
   celo: ['network', 'tx_hash', 'status', 'from', 'to', 'value_atomic', 'block', 'finality', 'decoded_call', 'token_transfers', 'transfer_coverage', 'fee', 'failure', 'sources', 'warnings', 'explanation', 'observed_at'],
 };
-const excerptFields = { extract: ['markdown'], extract_json: ['result'], x_search: ['items'], x_user_posts: ['items'],
-  tube_summary: ['summary', 'key_points'], site_brief: ['result'], celo: ['explanation'] };
 function resultProjection(view, intent, target) {
   const source = directData(view.result, 1024 * 1024, 24);
   // Keep v2's provider authority before potentially truncated content. Legacy
@@ -103,13 +101,7 @@ function resultProjection(view, intent, target) {
   if (dataBytes(envelope) > 8192) fail('target_unavailable');
   const complete = { ...envelope, content: JSON.stringify(selected) };
   if (dataBytes(complete) <= 8192) return complete;
-  const bulk = excerptFields[intent.binding.service];
-  const qualifiers = Object.fromEntries(Object.entries(selected).filter(([field]) => !bulk.includes(field)));
-  if (['x_search', 'x_user_posts'].includes(intent.binding.service)) {
-    // Per-post missing fields and source identities qualify every text excerpt.
-    qualifiers.items = source.items.map(({ text: ignored, ...metadata }) => metadata);
-  }
-  const excerpt = JSON.stringify(Object.fromEntries(bulk.filter(field => Object.hasOwn(selected, field)).map(field => [field, selected[field]])));
+  const { qualifiers, excerptSource: excerpt } = splitExcerptQualifiers(intent.binding.service, selected);
   const bounded = length => {
     // Never split a UTF-16 surrogate pair while choosing the UTF-8/escaped cap.
     const end = length > 0 && /[\uD800-\uDBFF]/.test(excerpt[length - 1]) && /[\uDC00-\uDFFF]/.test(excerpt[length] ?? '') ? length - 1 : length;
@@ -236,7 +228,9 @@ export function createDirectContinuation({ bindings, store, getOwner, cryptoImpl
     if (!view && intent.phase !== 'allocated' && !intent.retainedOutcome) fail('reconciliation_required');
     return { view, intent };
   }
-  async function prepare(raw) {
+  /** @param {any} raw @param {{ signal?: AbortSignal }} [options] */
+  async function prepare(raw, options = undefined) {
+    const signal = options?.signal;
     return withIntent(raw, true, async context => {
       let { view, intent } = await load(context);
       if (intent.signingStarted && !hasAuthority(view, intent)) fail('reconciliation_required');
@@ -245,7 +239,7 @@ export function createDirectContinuation({ bindings, store, getOwner, cryptoImpl
       }
       await bindingCurrent(intent.binding, context.ctx);
       // Preserve the FIRST validated business bytes, including nested schema order.
-      view = await buyer.prepare({ purchaseId: intent.purchaseId, serviceKey: intent.serviceKey, input: intent.input });
+      view = await buyer.prepare({ purchaseId: intent.purchaseId, serviceKey: intent.serviceKey, input: intent.input, ...(signal ? { signal } : {}) });
       checkOwner(context.ctx);
       await context.write({ ...intent, phase: 'prepared' });
       return publicStatus(view, intent);
@@ -294,14 +288,16 @@ export function createDirectContinuation({ bindings, store, getOwner, cryptoImpl
         : { ...publicStatus(null, intent), ...(intent.retainedOutcome ? { retired: true, result: null, resultWasReceived: null } : {}) };
     });
   }
-  async function recover(raw) {
+  /** @param {any} raw @param {{ signal?: AbortSignal }} [options] */
+  async function recover(raw, options = undefined) {
+    const signal = options?.signal;
     return withIntent(raw, false, async context => {
       const { view, intent } = await load(context);
       if (!view?.hasAuthorization) {
         if (intent.signingStarted && !hasAuthority(view, intent)) fail('reconciliation_required');
         return publicStatus(view, intent);
       }
-      const recovered = await buyer.recover(intent.purchaseId); checkOwner(context.ctx);
+      const recovered = await buyer.recover(intent.purchaseId, signal ? { signal } : undefined); checkOwner(context.ctx);
       return publicStatus(recovered, intent);
     });
   }
@@ -320,11 +316,13 @@ export function createDirectContinuation({ bindings, store, getOwner, cryptoImpl
       return publicStatus(recovered, intent);
     });
   }
-  async function pay(raw) {
+  /** @param {any} raw @param {{ signal?: AbortSignal }} [options] */
+  async function pay(raw, options = undefined) {
+    const signal = options?.signal;
     return withIntent(raw, false, async context => {
       let { view, intent } = await load(context);
       if (view?.hasAuthorization) {
-        view = await buyer.recover(intent.purchaseId); checkOwner(context.ctx); return publicStatus(view, intent);
+        view = await buyer.recover(intent.purchaseId, signal ? { signal } : undefined); checkOwner(context.ctx); return publicStatus(view, intent);
       }
       if (hasAuthority(view, intent)) return publicStatus(view, intent);
       if (intent.signingStarted) fail('reconciliation_required');
@@ -393,7 +391,7 @@ export function createDirectContinuation({ bindings, store, getOwner, cryptoImpl
           }
         } catch (error) { consentFailure = error; throw error; }
       } };
-      try { view = await buyer.pay(intent.purchaseId, { signer: wrapped }); }
+      try { view = await buyer.pay(intent.purchaseId, { signer: wrapped, ...(signal ? { signal } : {}) }); }
       catch (error) {
         checkOwner(context.ctx);
         if (invoked) fail('reconciliation_required');

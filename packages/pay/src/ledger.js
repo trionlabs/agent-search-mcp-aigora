@@ -2,17 +2,17 @@
 // It owns reservations and their atomicity. Decisions arrive as policy.js callbacks, run inside
 // one BEGIN IMMEDIATE transaction with the policy bytes read under the same lock.
 import { DatabaseSync } from 'node:sqlite';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { assertWin32LocalPrivatePaths, assertWin32LocalPrivatePathsSync } from '@aigora/sdk/direct/node';
+import { assertWin32LocalPrivatePaths, assertWin32LocalPrivatePathsSync } from '@aigora/sdk/direct/node/fs';
 
 const APPLICATION_ID = 0x41475059;
 const SCHEMA_VERSION = 1;
 const BUSY_TIMEOUT_MS = 10_000;
 // Only on-chain settled outcomes are already reflected in balanceOf; non-expired closed_unpaid authorizations remain in flight.
-const SETTLED = "('canonical', 'finalized')";
+const SETTLED = "('canonical', 'finalized', 'settled')";
 const UINT = /^(0|[1-9]\d{0,77})$/;
 const HEX32 = /^0x[0-9a-fA-F]{64}$/;
 const SCHEMA = `
@@ -61,6 +61,16 @@ CREATE TABLE events (
   kind TEXT NOT NULL CHECK (kind IN ('wallet_created', 'policy_changed', 'freeze', 'unfreeze', 'closed')),
   actor TEXT NOT NULL CHECK (actor = 'user' OR (actor = 'burst' AND kind = 'freeze')),
   detail TEXT NOT NULL
+);
+CREATE TABLE sweeps (
+  id INTEGER PRIMARY KEY,
+  at INTEGER NOT NULL,
+  wallet TEXT NOT NULL,
+  chain_id INTEGER NOT NULL,
+  to_address TEXT NOT NULL,
+  amount_atomic INTEGER NOT NULL CHECK (amount_atomic > 0),
+  tx_hash TEXT NOT NULL,
+  fee_mode TEXT NOT NULL
 );
 PRAGMA application_id = ${APPLICATION_ID};
 PRAGMA user_version = ${SCHEMA_VERSION};`;
@@ -135,7 +145,7 @@ export async function openLedgerAsync(dir, { create = false, now = Date.now, env
 
 /** Open the ledger in `dir`. Nothing is created unless `create` (the gated wallet create, and tests). */
 export function openLedger(dir, { create = false, now = Date.now, env = undefined, platform = process.platform,
-  assertWin32Paths = assertWin32LocalPrivatePathsSync } = {}) {
+  assertWin32Paths = assertWin32LocalPrivatePathsSync, busyTimeoutMs = BUSY_TIMEOUT_MS } = {}) {
   const file = join(dir, 'ledger.sqlite'), policyFile = join(dir, 'policy.json'), parent = dirname(dir);
   if (!present(dir, 0o700, true, platform)) {
     if (!create) fail('wallet_not_set_up');
@@ -164,7 +174,8 @@ export function openLedger(dir, { create = false, now = Date.now, env = undefine
     if (present(policyFile, 0o600, false, platform)) win32Paths.push(policyFile);
     assertWin32Paths(win32Paths, env);
   }
-  const db = new DatabaseSync(file, { timeout: BUSY_TIMEOUT_MS });
+  const timeout = Number.isInteger(busyTimeoutMs) && busyTimeoutMs > 0 ? busyTimeoutMs : BUSY_TIMEOUT_MS;
+  const db = new DatabaseSync(file, { timeout });
   function tx(work) {
     db.exec('BEGIN IMMEDIATE');
     try { const result = work(); db.exec('COMMIT'); return result; }
@@ -172,7 +183,7 @@ export function openLedger(dir, { create = false, now = Date.now, env = undefine
   }
   try {
     db.exec('PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA trusted_schema = OFF;');
-    if (process.platform === 'darwin') db.exec('PRAGMA fullfsync = ON;');
+    if (platform === 'darwin') db.exec('PRAGMA fullfsync = ON;');
     tx(() => {
       const app = db.prepare('PRAGMA application_id').get().application_id;
       const version = db.prepare('PRAGMA user_version').get().user_version;
@@ -183,6 +194,16 @@ export function openLedger(dir, { create = false, now = Date.now, env = undefine
         if (!columns.has('payment_tx_hash')) db.exec('ALTER TABLE payments ADD COLUMN payment_tx_hash TEXT');
         if (!columns.has('attested_at')) db.exec('ALTER TABLE payments ADD COLUMN attested_at INTEGER');
         if (!columns.has('policy_sha256')) db.exec('ALTER TABLE payments ADD COLUMN policy_sha256 TEXT');
+        db.exec(`CREATE TABLE IF NOT EXISTS sweeps (
+          id INTEGER PRIMARY KEY,
+          at INTEGER NOT NULL,
+          wallet TEXT NOT NULL,
+          chain_id INTEGER NOT NULL,
+          to_address TEXT NOT NULL,
+          amount_atomic INTEGER NOT NULL CHECK (amount_atomic > 0),
+          tx_hash TEXT NOT NULL,
+          fee_mode TEXT NOT NULL
+        );`);
       }
     });
   } catch (error) { db.close(); throw error; }
@@ -252,10 +273,11 @@ export function openLedger(dir, { create = false, now = Date.now, env = undefine
         return { decision, rowId: Number(lastInsertRowid), policySha256 };
       });
     },
-    /** approved → signed, only for this exact row, after the S1/S3 + window + policy-hash recheck; a human-decided row also records its approval.
+    /** approved → signed, only for this exact row, after the S1/S3 + window + policy-hash recheck; a human-decided row also records its approval
+     * unless `recordApproval === false` (Tier 2 standard x402 mandatory per-call human approval never writes to `approvals`).
      * The typed data's chain, validBefore, the trusted policy's chain/sha256 and the reservation's chain/sha256 must all match,
      * and validAfter < validBefore must hold strictly. */
-    markSigned({ rowId, nonce, payTo, amount, chainId, validAfter, validBefore }, recheck) {
+    markSigned({ rowId, nonce, payTo, amount, chainId, validAfter, validBefore, recordApproval = true }, recheck) {
       const afterStr = String(validAfter ?? ''), beforeStr = String(validBefore ?? '');
       if (!UINT.test(afterStr) || !UINT.test(beforeStr) || BigInt(afterStr) >= BigInt(beforeStr)) {
         fail('typed_data_refused');
@@ -280,7 +302,7 @@ export function openLedger(dir, { create = false, now = Date.now, env = undefine
           AND policy_sha256 = ?`)
           .run(at, rowId, verdict.wallet, verdict.chainId, nonce, normalizedPayTo, atomic, canonicalValidBefore, currentPolicySha256);
         if (Number(changes) !== 1) fail('reservation_mismatch');
-        if (candidate.decided_by === 'human') {
+        if (candidate.decided_by === 'human' && recordApproval !== false) {
           db.prepare(`INSERT INTO approvals (wallet, seller, service_key, fingerprint, approved_at) VALUES (?, ?, ?, ?, ?)
             ON CONFLICT (wallet, seller, service_key, fingerprint) DO UPDATE SET approved_at = excluded.approved_at`)
             .run(candidate.wallet, candidate.seller, candidate.service_key, candidate.fingerprint, at);
@@ -293,23 +315,41 @@ export function openLedger(dir, { create = false, now = Date.now, env = undefine
         "UPDATE payments SET status = 'released', updated_at = ? WHERE id = ? AND status = 'approved'").run(now(), id).changes), 0));
     },
     addEvent({ wallet, kind, actor = 'user', detail = {} }) { return tx(() => insertEvent(wallet, kind, actor, detail, now())); },
-    /** AD-4 policy write: rename the bytes into place and record them as trusted in one transaction.
-     * On failure the old file is restored; a crash in between leaves payments stopped (policy_untrusted). */
+    /** AD-4 policy write: read prior bytes under BEGIN IMMEDIATE, rename new bytes via a unique temp file,
+     * and record them as trusted in one transaction. Pre-lock failures never touch policy.json; post-rename failures
+     * (including COMMIT failures such as SQLITE_BUSY) restore previous bytes BEFORE ROLLBACK releases the write lock. */
     writePolicy({ wallet, bytes, kind = 'policy_changed' }) {
-      const previous = policyBytes(), temp = join(dir, `.policy-${process.pid}.tmp`);
+      const temp = join(dir, `.policy-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
       const put = content => {
         rmSync(temp, { force: true });
         writeFileSync(temp, content, { mode: 0o600, flag: 'wx' });
         renameSync(temp, policyFile);
       };
+      let previous = null;
+      let replaced = false;
+      let inTx = false;
       try {
-        tx(() => {
-          put(bytes);
-          insertEvent(wallet, kind, 'user', { policySha256: sha256(bytes), policy: bytes.toString('utf8') }, now());
-        });
+        db.exec('BEGIN IMMEDIATE');
+        inTx = true;
+        previous = policyBytes();
+        put(bytes);
+        replaced = true;
+        insertEvent(wallet, kind, 'user', { policySha256: sha256(bytes), policy: bytes.toString('utf8') }, now());
+        db.exec('COMMIT');
+        inTx = false;
       } catch (error) {
-        if (previous) put(previous); else rmSync(policyFile, { force: true });
+        if (replaced) {
+          try {
+            if (previous) put(previous);
+            else rmSync(policyFile, { force: true });
+          } catch {}
+        }
+        if (inTx) {
+          try { db.exec('ROLLBACK'); } catch {}
+        }
         throw error;
+      } finally {
+        try { rmSync(temp, { force: true }); } catch {}
       }
     },
     /** The latest CLI-written policy, from the ledger's own copy (hash-checked), whatever policy.json now holds. */
@@ -322,6 +362,11 @@ export function openLedger(dir, { create = false, now = Date.now, env = undefine
     currentWallet() {
       const latest = db.prepare("SELECT kind, wallet FROM events WHERE kind IN ('wallet_created', 'closed') ORDER BY id DESC LIMIT 1").get();
       return latest?.kind === 'wallet_created' && typeof latest.wallet === 'string' ? latest.wallet : null;
+    },
+    /** The wallet of the latest lifecycle event when it is `closed` (allows resuming an interrupted `wallet retire` archive). */
+    latestClosedWallet() {
+      const latest = db.prepare("SELECT kind, wallet FROM events WHERE kind IN ('wallet_created', 'closed') ORDER BY id DESC LIMIT 1").get();
+      return latest?.kind === 'closed' && typeof latest.wallet === 'string' ? latest.wallet : null;
     },
     /** A user freeze or unfreeze; false when the wallet is already in that state. */
     setFrozen(wallet, frozen) {
@@ -345,21 +390,56 @@ export function openLedger(dir, { create = false, now = Date.now, env = undefine
     },
     /** Sum of live in-flight rows (see `inFlightRows`). */
     inFlightAtomic(wallet, opts = undefined) {
-      const excludeRowId = typeof opts === 'number' ? opts : opts?.excludeRowId;
-      const exclude = Number.isSafeInteger(excludeRowId) ? excludeRowId : null;
-      const rows = db.prepare(`SELECT CAST(amount_atomic AS TEXT) AS amount FROM payments
-        WHERE wallet = ? AND CAST(valid_before AS INTEGER) > ? AND (
-          (status = 'signed' AND (outcome IS NULL OR outcome NOT IN ${SETTLED}))
-          OR (status = 'approved' AND (? IS NULL OR id != ?))
-        )`).all(wallet, Math.floor(now() / 1000), exclude, exclude);
       let total = 0n;
-      for (const row of rows) total += BigInt(String(row.amount));
+      for (const row of this.inFlightRows(wallet, opts)) total += BigInt(String(row.amount));
       return String(total);
     },
     payments() {
       return db.prepare(`SELECT id, created_at, seller, json_extract(binding_json, '$.service') AS service,
         CAST(amount_atomic AS TEXT) AS amount, payee_association, decided_by, reasons, purchase_id, status, outcome, payment_tx_hash
         FROM payments ORDER BY id`).all();
+    },
+    /** Model-safe purchase status summary by purchaseId (Provisional AD-410). Never exposes binding_json, nonce, terms_hash or tx hash. */
+    getPurchaseById(wallet, purchaseId) {
+      if (typeof wallet !== 'string' || typeof purchaseId !== 'string' || !purchaseId.trim()) return null;
+      const row = db.prepare(`SELECT id, purchase_id, chain_id, seller, service_doc_id, service_key,
+        json_extract(binding_json, '$.service') AS service,
+        json_extract(binding_json, '$.tier') AS tier,
+        pay_to, payee_association, CAST(amount_atomic AS TEXT) AS amount,
+        decided_by, reasons, status, outcome, created_at, updated_at
+        FROM payments WHERE wallet = ? AND purchase_id = ?
+        ORDER BY CASE WHEN status != 'released' THEN 0 ELSE 1 END, id DESC LIMIT 1`).get(wallet, purchaseId);
+      if (!row) return null;
+      let reasons = [];
+      try { reasons = JSON.parse(String(row.reasons)); } catch {}
+      return {
+        purchaseId: String(row.purchase_id),
+        chainId: Number(row.chain_id),
+        tier: row.tier === 'standard_x402' || row.payee_association === 'standard_x402' ? 'standard_x402' : 'aigora_curated',
+        seller: String(row.seller),
+        service: row.service ? String(row.service) : String(row.service_key),
+        serviceDocId: String(row.service_doc_id),
+        payTo: String(row.pay_to),
+        amountAtomic: String(row.amount),
+        status: String(row.status),
+        outcome: row.outcome ? String(row.outcome) : null,
+        decidedBy: String(row.decided_by),
+        reasons,
+        settled: ['canonical', 'finalized', 'settled'].includes(String(row.outcome ?? '')),
+        createdAt: new Date(Number(row.created_at)).toISOString(),
+        updatedAt: new Date(Number(row.updated_at)).toISOString(),
+      };
+    },
+    logSweep({ wallet, chainId, toAddress, amountAtomic, txHash, feeMode }) {
+      const amount = BigInt(String(amountAtomic ?? '0'));
+      if (amount <= 0n || typeof txHash !== 'string' || !HEX32.test(txHash)) fail('invalid_sweep');
+      return tx(() => Number(db.prepare(`INSERT INTO sweeps (at, wallet, chain_id, to_address, amount_atomic, tx_hash, fee_mode)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(now(), String(wallet).toLowerCase(), Number(chainId),
+        String(toAddress).toLowerCase(), amount, txHash.toLowerCase(), String(feeMode)).lastInsertRowid));
+    },
+    sweeps() {
+      return db.prepare(`SELECT id, at, wallet, chain_id, to_address, CAST(amount_atomic AS TEXT) AS amount, tx_hash, fee_mode
+        FROM sweeps ORDER BY id`).all();
     },
     events() { return db.prepare('SELECT id, at, wallet, kind, actor FROM events ORDER BY id').all(); },
     /** AD-7 duplicate guard: a live row for the same seller, listing and input under another alias or operation. */

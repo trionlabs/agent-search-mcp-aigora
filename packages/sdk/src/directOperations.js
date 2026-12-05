@@ -8,9 +8,39 @@ const tuples = {
 };
 export const REVIEWED_DIRECT_OPERATIONS = Object.freeze(Object.keys(tuples));
 export const isReviewedDirectOperation = key => typeof key === 'string' && Object.hasOwn(tuples, key);
+/** Bulk fields per reviewed operation that may be excerpted while preserving safety/freshness qualifiers. */
+export const EXCERPT_FIELDS = Object.freeze({
+  extract: Object.freeze(['markdown']),
+  extract_json: Object.freeze(['result']),
+  x_search: Object.freeze(['items']),
+  x_user_posts: Object.freeze(['items']),
+  tube_summary: Object.freeze(['summary', 'key_points']),
+  site_brief: Object.freeze(['result']),
+  celo: Object.freeze(['explanation']),
+});
+/** Split a parsed reviewed-operation payload into immutable `qualifiers` and a bulk `excerptSource` string.
+ * Shared by `directContinuation.resultProjection` and `packages/pay` OA-485 envelope clamping. */
+export function splitExcerptQualifiers(operation, parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { qualifiers: {}, excerptSource: JSON.stringify(parsed) };
+  }
+  const bulk = Object.hasOwn(EXCERPT_FIELDS, operation) ? EXCERPT_FIELDS[operation] : null;
+  if (!Array.isArray(bulk) || !bulk.some(field => Object.hasOwn(parsed, field))) {
+    return { qualifiers: {}, excerptSource: JSON.stringify(parsed) };
+  }
+  const qualifiers = Object.fromEntries(Object.entries(parsed).filter(([field]) => !bulk.includes(field)));
+  if (['x_search', 'x_user_posts'].includes(operation) && Array.isArray(parsed.items)) {
+    // Per-post missing fields and source identities qualify every text excerpt.
+    qualifiers.items = parsed.items.map(item => (item && typeof item === 'object'
+      ? (({ text: _ignored, ...metadata }) => metadata)(item)
+      : item));
+  }
+  const excerptSource = JSON.stringify(Object.fromEntries(bulk.filter(field => Object.hasOwn(parsed, field)).map(field => [field, parsed[field]])));
+  return { qualifiers, excerptSource };
+}
 // A second reviewed version per service: Extract v2 (current), Site Brief v1 (recovery of retained records, OA-588).
 const alsoReviewed = { extract: '2', site_brief: '1' };
-const encoder = new TextEncoder(), decoder = new TextDecoder();
+const encoder = new TextEncoder();
 const fail = (code = 'invalid_response') => { throw new Error(code); };
 const check = condition => { if (!condition) fail(); };
 const bytes = value => encoder.encode(value).length;
@@ -24,7 +54,7 @@ const nullable = (value, predicate) => value === null || predicate(value);
 const integer = (value, min = 0, max = Number.MAX_SAFE_INTEGER) => Number.isSafeInteger(value) && value >= min && value <= max;
 const string = (value, maximum) => typeof value === 'string' && value.length <= maximum;
 const codePointString = (value, maximum) => typeof value === 'string' && [...value].length <= maximum;
-const text = (value, maximum) => string(value, maximum) && !!value.trim() && bytes(value) <= maximum && decoder.decode(encoder.encode(value)) === value;
+const text = (value, maximum) => string(value, maximum) && !!value.trim() && bytes(value) <= maximum && value.isWellFormed();
 const iso = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)
   && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
 const date = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value) && Number.isFinite(Date.parse(value));
@@ -144,7 +174,7 @@ export function encodeDirectOperationInput(binding, input, purchaseId) {
     const value = snapshot(input, 32768);
     switch (operation.service) {
       case 'extract': case 'site_brief':
-        check(keys(value, ['url'])); url(value.url, operation.service === 'site_brief'); body = { url: value.url }; break;
+        check(keys(value, ['url'])); url(value.url, true); body = { url: value.url }; break;
       case 'extract_json': {
         const source = Object.hasOwn(value, 'text') ? 'text' : 'url';
         check(keys(value, [source, 'schema'])); extractionShape(value.schema);

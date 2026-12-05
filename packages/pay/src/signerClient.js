@@ -107,7 +107,11 @@ export function signerClient(command = SIGNER, options = {}) {
   return {
     unlock: (passphrase = undefined) => request('unlock', passphrase !== undefined ? { passphrase } : {}).then(() => undefined),
     presence: (passphrase = undefined) => request('presence', passphrase !== undefined ? { passphrase } : {}).then(reply => reply.present === true),
-    sign: (typedData, rowId) => request('sign', { typedData, rowId }).then(reply => reply.signature),
+    sign: (typedData, rowId, opts = undefined) => request('sign', {
+      typedData,
+      rowId,
+      ...(opts?.recordApproval === false ? { recordApproval: false } : {}),
+    }).then(reply => reply.signature),
     attestReceipt: (typedData, rowId) => request('attestReceipt', { typedData, rowId }).then(reply => reply.signature),
     generation: () => generation,
     onDisconnect(listener) {

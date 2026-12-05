@@ -20,8 +20,6 @@ const binding = { agentId: 'eip155:11142220:test-registry:1', service: 'extract'
   asset: '0x01C5C0122039549AD1493B8220cABEdD739BC44E', payTo: '0x2222222222222222222222222222222222222222',
   amount: '10000', maxTimeoutSeconds: 120, deliveryPolicy: 'finalized' };
 const input = { url: 'https://source.example.invalid/document' };
-const target = { uid: 'alice', convId: 'default', contextGeneration: 0, chainId: 11142220,
-  provider: 'test', model: 'offline-model', maxContentBytes: 8192 };
 function challenge() {
   return Response.json({}, { status: 402, headers: { 'payment-required': Buffer.from(JSON.stringify({
     x402Version: 2, resource: { url: 'https://seller.example.invalid/extract' },
@@ -84,7 +82,7 @@ it.each(['storage', 'locks', 'cryptoImpl', 'fetchImpl'])('refuses missing explic
 
 it('keeps the complete buyer API and the existing Org owner storage namespace', async () => {
   const create = constructor(); const store = storage(); const buyer = create(options({ storage: store }));
-  expect(Object.keys(buyer).sort()).toEqual(['approveResultUse', 'begin', 'consumeResultUse', 'get',
+  expect(Object.keys(buyer).sort()).toEqual(['begin', 'get',
     'listUnresolved', 'pay', 'prepare', 'recover', 'remove', 'retry']);
   await buyer.begin({ purchaseId: 'purchase-1', serviceKey: 'selected', ownerUid: 'alice' });
   await prepare(buyer);
@@ -92,20 +90,14 @@ it('keeps the complete buyer API and the existing Org owner storage namespace', 
   expect(await buyer.get('purchase-1')).toMatchObject({ id: 'purchase-1', hasAuthorization: false });
 });
 
-it('keeps wallet records distinct and refuses Org chat entry and result-use approval', async () => {
+it('keeps wallet records distinct and refuses Org chat entry', async () => {
   const create = constructor(); const store = storage();
   const buyer = create(options({ storage: store, getOwner: () => ({ kind: 'wallet', wallet, chainId: 11142220, epoch: 'wallet-1' }) }));
   await expect(buyer.begin({ purchaseId: 'purchase-1', serviceKey: 'selected', ownerUid: 'alice' })).rejects.toThrow('owner_unavailable');
   await prepare(buyer);
   expect([...store.rows.values()][0].ownerKey).toBe('["wallet",null,"0x1111111111111111111111111111111111111111",11142220]');
-  await expect(buyer.approveResultUse('purchase-1', target)).rejects.toThrow('result_use_not_available');
-});
-
-it('preserves the narrow Sepolia named-chat result-use guard', async () => {
-  const create = constructor(); const buyer = create(options()); await prepare(buyer);
-  await expect(buyer.approveResultUse('purchase-1', { ...target, chainId: 42220 })).rejects.toThrow('invalid_result_use');
-  expect(await buyer.approveResultUse('purchase-1', target)).toMatchObject({ resultUse: { status: 'approved', target } });
-  expect(await buyer.consumeResultUse('purchase-1', target)).toBeNull(); // Unpaid data is not delivered content.
+  expect('approveResultUse' in buyer).toBe(false);
+  expect('consumeResultUse' in buyer).toBe(false);
 });
 
 it('refreshes an expired unsigned quote under the same ID with the prior record CAS version', async () => {

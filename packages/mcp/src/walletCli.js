@@ -1,7 +1,7 @@
 // Lazy-loaded wallet CLI entry for `@aigora/mcp wallet ...` (`dist/wallet-cli.js`).
 // Wraps `packages/pay/src/cli.js` (human-presence gates, <= 5 USDC burner creation, zero-dep cross-OS keystores).
 import { MAINNET, ROW } from '../../pay/src/chain.js';
-import { caps, freeze, log, status, unfreeze, wallet } from '../../pay/src/cli.js';
+import { caps, freeze, log, retire, status, sweep, unfreeze, wallet } from '../../pay/src/cli.js';
 import { payDir, resolvePayHome } from '../../pay/src/ledger.js';
 import pkg from '../package.json' with { type: 'json' };
 
@@ -21,6 +21,8 @@ Usage:
   npx -y ${PINNED_PACKAGE} wallet freeze
   npx -y ${PINNED_PACKAGE} wallet unfreeze
   npx -y ${PINNED_PACKAGE} wallet caps [--per-call U] [--daily U] [--total U] [--days N] [--burst-count N] [--burst-window S] [--renew]
+  npx -y ${PINNED_PACKAGE} wallet retire [--force]
+  npx -y ${PINNED_PACKAGE} wallet sweep --to <0xAddress> [--amount <usdc>]
   npx -y ${PINNED_PACKAGE} wallet help
 `;
 
@@ -34,29 +36,17 @@ function createArgvWithDefaults(rest) {
   return args;
 }
 
-function selectedClient(argv) {
-  let value = 'claude-code';
-  for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === '--') break;
-    if (argv[i] === '--client' && typeof argv[i + 1] === 'string') {
-      value = argv[i + 1];
-      i += 1;
-    } else if (argv[i]?.startsWith('--client=')) {
-      value = argv[i].slice('--client='.length);
-    }
-  }
-  return value;
-}
-
-function selectedNetwork(argv, fallback = 'celo-mainnet') {
+/** Return the last value given for `--flag <v>` or `--flag=<v>` before `--`, or `fallback`. */
+function flagValue(argv, flag, fallback) {
+  const prefix = `${flag}=`;
   let value = fallback;
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--') break;
-    if (argv[i] === '--network' && typeof argv[i + 1] === 'string') {
+    if (argv[i] === flag && typeof argv[i + 1] === 'string') {
       value = argv[i + 1];
       i += 1;
-    } else if (argv[i]?.startsWith('--network=')) {
-      value = argv[i].slice('--network='.length);
+    } else if (argv[i]?.startsWith(prefix)) {
+      value = argv[i].slice(prefix.length);
     }
   }
   return value;
@@ -68,7 +58,7 @@ function makeStream(fn) {
 
 /**
  * Execute `aigora-mcp wallet <subcommand> ...`.
- * Supports injected `out`/`err`/`env`/`dir`/`io`/`keyStore`/`rpc`/`now`/`runHost` for tests.
+ * Supports injected `out`/`err`/`env`/`dir`/`io`/`keyStore`/`rpc`/`now`/`sweepImpl` for tests.
  */
 export async function runWalletCli(argv = [], opts = {}) {
   const [subcommand, ...rest] = argv;
@@ -98,10 +88,10 @@ export async function runWalletCli(argv = [], opts = {}) {
         skipHostWiring: true,
       });
       if (code === 0) {
-        const network = selectedNetwork(createArgv);
+        const network = flagValue(createArgv, '--network', 'celo-mainnet');
         const isSepolia = network === 'celo-sepolia-rc';
         const chainLabel = isSepolia ? 'Celo Sepolia RC (11142220)' : 'Celo Mainnet (42220)';
-        const client = selectedClient(createArgv);
+        const client = flagValue(createArgv, '--client', 'claude-code');
         const runSuffix = isSepolia ? ` --url ${ROW.mcpUrl}` : '';
         const runArgs = isSepolia ? ['-y', PINNED_PACKAGE, 'run', '--url', ROW.mcpUrl] : ['-y', PINNED_PACKAGE, 'run'];
         outStream.write(`Wallet network: ${network} (${chainLabel}).\n`);
@@ -111,7 +101,7 @@ export async function runWalletCli(argv = [], opts = {}) {
           outStream.write(`Funding: send native Celo USDC (${MAINNET.usdc}) on Celo Mainnet (chain ${MAINNET.chainId}) to the address above (<= 5 USDC recommended; 0 CELO gas needed for x402 payments).\n`);
         }
         outStream.write('Local payment tools are enabled for: claude-code, codex, openclaw (cursor, claude-desktop, and claude-ai stay read/intent-only).\n');
-        outStream.write('Petty-cash reminder: <= 5 USDC recommended. There is no wallet export or sweep command — fund only what you are willing to spend.\n');
+        outStream.write(`Petty-cash reminder: <= 5 USDC recommended — fund only what you are willing to spend. Use \`npx -y ${PINNED_PACKAGE} wallet sweep --to <0xAddress>\` to recover remaining USDC or \`wallet retire\` to archive the burner.\n`);
         if (client === 'codex') {
           outStream.write(`Next step: run \`codex mcp add aigora -- npx -y ${PINNED_PACKAGE} run${runSuffix}\` (if you previously configured an unpinned @aigora/mcp@latest entry, update it to \`${PINNED_PACKAGE}\` before restarting Codex).\n`);
           outStream.write('Then open ~/.codex/config.toml, find the existing [mcp_servers.aigora] section created by that command (do not add a duplicate table header), and add under it:\n');
@@ -166,6 +156,29 @@ export async function runWalletCli(argv = [], opts = {}) {
         env,
         ...(opts.now ? { now: opts.now } : {}),
         ...(opts.io ? { io: opts.io } : {}),
+      });
+    case 'retire':
+      return retire({
+        argv: rest,
+        dir,
+        out: outStream,
+        env,
+        ...(opts.now ? { now: opts.now } : {}),
+        ...(opts.io ? { io: opts.io } : {}),
+        ...(opts.rpc ? { rpc: opts.rpc } : {}),
+        ...(opts.keyStore ? { keyStore: opts.keyStore } : {}),
+      });
+    case 'sweep':
+      return sweep({
+        argv: rest,
+        dir,
+        out: outStream,
+        env,
+        ...(opts.now ? { now: opts.now } : {}),
+        ...(opts.io ? { io: opts.io } : {}),
+        ...(opts.rpc ? { rpc: opts.rpc } : {}),
+        ...(opts.keyStore ? { keyStore: opts.keyStore } : {}),
+        ...(opts.sweepImpl ? { sweepImpl: opts.sweepImpl } : {}),
       });
     default:
       errPrint(`Unknown wallet command "${subcommand}".`);

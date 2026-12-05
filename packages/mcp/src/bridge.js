@@ -1,9 +1,9 @@
-// M6-17A (#142 · PRD M6.7): the stdio ⇄ streamable-http bridge behind `npx @aigora/mcp run`.
-// A local MCP client (Claude Code / Cursor / Claude Desktop / Codex / OpenClaw) speaks stdio JSON-RPC;
-// the Aigora server (services/mcp, Cloud Run) speaks stateless streamable-http (PRD M6.8). Without a
-// local wallet, the bridge passes every read/intent tool through unchanged (AD-022/M6.12) while still
-// reserving local payment tool names (`wallet_status`, `buy_service`, `get_purchase`) fail-closed against
-// remote shadowing or unintended remote forwarding (Provisional AD-408). Transports are injectable for tests.
+// M6-17A (#142 · PRD M6.7) + Provisional AD-403..410: unified stdio ⇄ streamable-http bridge behind
+// `npx @aigora/mcp run`. Without `localTools`, read/intent tools pass through with zero payment overhead
+// while reserving local payment tool names fail-closed against remote shadowing or remote forwarding.
+// With `localTools` (`createPayHost` via lazy-loaded `payServer.js`), local payment tools execute directly
+// in-process with zero `InMemoryTransport` hop, target-bound ID collision protection, OA-485 8192 B clamp,
+// and admitted-host remote-outage degradation.
 
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -15,10 +15,36 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 export const DEFAULT_MCP_URL = 'https://mcp.aigora.org/mcp';
 
 /** Local payment tool names reserved across both walletless and wallet-enabled bridge modes. */
-export const LOCAL_PAY_TOOLS = Object.freeze(['wallet_status', 'buy_service', 'get_purchase']);
-const LOCAL_PAY_TOOL_SET = new Set(LOCAL_PAY_TOOLS);
+export const LOCAL_PAY_TOOLS = Object.freeze(['wallet_status', 'quote_service', 'buy_service', 'get_purchase']);
+export const OA485_RESPONSE_LIMIT = 8192;
 
+const LOCAL_PAY_TOOL_SET = new Set(LOCAL_PAY_TOOLS);
+const TARGET_BOUND_TOOLS = new Set(['buy_service', 'get_purchase']);
+const VALID_CLIENT_REQUEST_ID = /^[\w.-]{1,64}$/;
+const INTERNAL_PAY_PREFIX = '__aigora_pay_';
+const REMOTE_CANCELLED = Symbol('remote_cancelled');
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+function isValidClientRequestId(id) {
+  if (typeof id === 'number') return Number.isFinite(id) && VALID_CLIENT_REQUEST_ID.test(String(id));
+  return typeof id === 'string' && !id.startsWith(INTERNAL_PAY_PREFIX) && VALID_CLIENT_REQUEST_ID.test(id);
+}
+
+function extractPurchaseId(result) {
+  const content = Array.isArray(result?.content) ? result.content : [];
+  for (const entry of content) {
+    if (entry?.type !== 'text' || typeof entry.text !== 'string') continue;
+    try {
+      const parsed = JSON.parse(entry.text);
+      if (typeof parsed?.purchaseId === 'string' && parsed.purchaseId.length > 0 && parsed.purchaseId.length <= 256) {
+        return parsed.purchaseId;
+      }
+    } catch {
+      // Ignore non-JSON text entries.
+    }
+  }
+  return undefined;
+}
 
 /**
  * Return the canonical reserved local payment tool name if `name` matches or spoofs one
@@ -136,6 +162,35 @@ export function validateBridgeConfig({ url: flagUrl, apiKey: explicitApiKey, env
 }
 
 /**
+ * Return true when an error from remote transport/parsing represents a malformed remote payload
+ * (invalid JSON, schema/Zod validation error, or structurally ambiguous JSON-RPC message) rather
+ * than a transport outage, so multiplexed handlers fail closed instead of degrading to local-only mode.
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+export function isMalformedRemoteError(err) {
+  if (!err || typeof err !== 'object') return false;
+  const e = /** @type {any} */ (err);
+  return e.malformedRemote === true
+    || err instanceof SyntaxError
+    || e.name === 'SyntaxError'
+    || e.name === 'ZodError'
+    || (Array.isArray(e.issues) && e.issues.length > 0);
+}
+
+/**
+ * Return a fixed safe JSON-RPC error message for malformed remote errors so raw parser/Zod
+ * text (which may quote upstream body snippets) is never relayed to the MCP client.
+ * @param {any} err
+ * @returns {string}
+ */
+function malformedRemoteMessage(err) {
+  return err?.malformedRemote === true && typeof err.message === 'string' && err.message.length > 0
+    ? err.message
+    : 'Malformed remote JSON-RPC response';
+}
+
+/**
  * Redact upstream and transport errors to a fixed message and optional validated HTTP status.
  * Upstream errors may quote the URL, its query, or a reflected header, so raw error text is never relayed.
  * @param {unknown} err
@@ -147,10 +202,28 @@ export function formatBridgeError(err) {
 }
 
 /**
+ * @typedef {{
+ *   listTools: () => any[],
+ *   onClientInitialized?: (clientInfo: any) => void,
+ *   isAdmittedHost: (clientName?: string) => boolean,
+ *   callTool: (name: string, args: any, opts?: { requestId?: any, clientName?: string, signal?: AbortSignal }) => Promise<any>,
+ *   cancelRequest?: (requestId: any, reason?: string) => void,
+ *   abortInFlightRequests?: (reason?: string) => void,
+ *   close?: () => Promise<void> | void,
+ *   supportedClients?: readonly string[],
+ * }} LocalToolsAdapter
+ */
+
+/**
  * Wire the two transports into a bidirectional pipe and start both ends.
+ * When `localTools` is supplied, multiplexes local payment tools in-process without `InMemoryTransport`.
  * @param {{ url?: string, apiKey?: string|null, env?: NodeJS.ProcessEnv,
  *           makeLocal?: () => any, makeRemote?: (url: URL, init: any) => any,
  *           onError?: (where: string, err: unknown) => void,
+ *           onWarn?: (message: string) => void,
+ *           onClose?: () => Promise<void> | void,
+ *           localTools?: LocalToolsAdapter | null,
+ *           localServerInfo?: { name: string, version: string },
  *           reservedToolHint?: string }} [opts]
  * @returns {Promise<{ close: () => Promise<void>, closed: Promise<void> }>}
  */
@@ -158,6 +231,9 @@ export async function startBridge(opts = {}) {
   const env = opts.env ?? process.env;
   const { url, requestInit } = validateBridgeConfig({ url: opts.url, apiKey: opts.apiKey, env });
   const onError = opts.onError ?? ((where, err) => console.error(`[aigora-mcp] ${where}: ${formatBridgeError(err)}`));
+  const onWarn = opts.onWarn ?? ((message) => console.error(message));
+  const localTools = opts.localTools ?? null;
+  const localServerInfo = opts.localServerInfo ?? { name: 'aigora-pay', version: '0.0.0' };
 
   const local = opts.makeLocal ? opts.makeLocal() : new StdioServerTransport();
   const remote = opts.makeRemote ? opts.makeRemote(url, requestInit) : new StreamableHTTPClientTransport(url, { requestInit });
@@ -165,19 +241,359 @@ export async function startBridge(opts = {}) {
   const remoteOwnedIds = new Set();
   const pendingToolsListIds = new Set();
   const pendingInitializeIds = new Set();
+  const remotePending = new Map();
+
+  let hostAdmitted = false;
+  /** @type {string | undefined} */
+  let activeClientName;
+  let degradedRemoteWarned = false;
+  let localSeq = 0;
+  const clientToLocal = new Map();
+  const inFlightLocalByPayId = new Map();
+  const activeTargetIds = new Set();
+  // Closing aborts the HTTP transport's open SSE stream, and the SDK reports that abort through onerror: not a failure.
+  let closing = false;
+
+  const warnDegradedRemote = () => {
+    if (degradedRemoteWarned) return;
+    degradedRemoteWarned = true;
+    onWarn('[aigora-mcp] remote MCP unavailable — running with local payment tools only; restart the MCP client to restore remote tools');
+  };
+
+  /** @param {any} msg */
+  function sendLocal(msg) {
+    if (closing) return;
+    local.send(msg).catch((sendErr) => {
+      if (!closing) onError('local send', sendErr);
+    });
+  }
 
   /** @param {unknown} id @param {number} code @param {string} message */
   function replyError(id, code, message) {
-    local.send({ jsonrpc: '2.0', id, error: { code, message } })
-      .catch((sendErr) => onError('local send', sendErr));
+    sendLocal({ jsonrpc: '2.0', id, error: { code, message } });
+  }
+
+  /** @param {any} msg */
+  function sendToRemotePending(msg) {
+    remoteOwnedIds.add(msg.id);
+    return new Promise((resolve, reject) => {
+      remotePending.set(msg.id, { resolve, reject });
+      remote.send(msg).catch((err) => {
+        remotePending.delete(msg.id);
+        remoteOwnedIds.delete(msg.id);
+        reject(err);
+      });
+    });
+  }
+
+  function clearLocalCall(entry) {
+    if (entry.cleared) return;
+    entry.cleared = true;
+    if (inFlightLocalByPayId.get(entry.payId) === entry) {
+      inFlightLocalByPayId.delete(entry.payId);
+    }
+    if (clientToLocal.get(entry.clientId) === entry) {
+      clientToLocal.delete(entry.clientId);
+    }
+    if (entry.targetKey !== null) {
+      activeTargetIds.delete(entry.targetKey);
+    }
+  }
+
+  function abortAllLocalCalls(reason) {
+    for (const entry of [...inFlightLocalByPayId.values()]) {
+      entry.cancelled = true;
+      entry.controller.abort(reason);
+    }
+    localTools?.abortInFlightRequests?.(reason);
+    inFlightLocalByPayId.clear();
+    clientToLocal.clear();
+    activeTargetIds.clear();
+  }
+
+  function clearRemoteState(rejectErr = null) {
+    if (rejectErr) {
+      for (const pending of remotePending.values()) pending.reject(rejectErr);
+    }
+    remotePending.clear();
+    remoteOwnedIds.clear();
+    pendingToolsListIds.clear();
+    pendingInitializeIds.clear();
   }
 
   local.onmessage = (msg) => {
-    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
+    if (closing || !msg || typeof msg !== 'object' || Array.isArray(msg)) return;
     const hasId = Object.prototype.hasOwnProperty.call(msg, 'id') && msg.id !== undefined;
     const method = typeof msg.method === 'string' ? msg.method : undefined;
 
-    if (method === 'tools/call') {
+    // Notifications
+    if (!hasId) {
+      if (method === 'tools/call' && matchReservedPayToolName(msg.params?.name)) {
+        return;
+      }
+      if (method === 'notifications/cancelled') {
+        const reqId = msg.params?.requestId;
+        if (localTools && reqId !== undefined && reqId !== null && clientToLocal.has(reqId)) {
+          const entry = clientToLocal.get(reqId);
+          if (entry && !entry.cancelled) {
+            entry.cancelled = true;
+            // Non-target-bound tools (wallet_status, quote_service) use a monotonic internal payId, so
+            // clientId can be reused immediately; target-bound tools (buy_service, get_purchase) stay
+            // tracked until callTool settles so ID reuse (including 1 vs "1") cannot collide.
+            if (entry.targetKey === null && clientToLocal.get(reqId) === entry) {
+              clientToLocal.delete(reqId);
+            }
+            entry.controller.abort(msg.params?.reason);
+            localTools.cancelRequest?.(entry.payId, msg.params?.reason);
+          }
+          return;
+        }
+        if (reqId !== undefined && reqId !== null) {
+          remoteOwnedIds.delete(reqId);
+          pendingToolsListIds.delete(reqId);
+          pendingInitializeIds.delete(reqId);
+          const pending = remotePending.get(reqId);
+          if (pending) {
+            remotePending.delete(reqId);
+            pending.resolve(REMOTE_CANCELLED);
+          }
+        }
+      }
+      remote.send(msg).catch((err) => {
+        if (!closing) onError('remote send', err);
+      });
+      return;
+    }
+
+    // Multiplexed local-tools request handling (initialize, tools/list, tools/call).
+    if (localTools) {
+      if (method === 'initialize') {
+        const rawClientName = msg.params?.clientInfo?.name;
+        const candidateAdmitted = localTools.isAdmittedHost(rawClientName);
+        if (!candidateAdmitted) {
+          const safeClientName = typeof rawClientName === 'string'
+            ? rawClientName.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 80)
+            : '';
+          const supported = Array.isArray(localTools.supportedClients) && localTools.supportedClients.length > 0
+            ? localTools.supportedClients.join(', ')
+            : 'claude-code, codex-mcp-client, openclaw';
+          onWarn(
+            `[aigora-mcp] local burner wallet detected, but client "${safeClientName || 'unknown'}" is not an admitted paying host (supported: ${supported}); local payment tools disabled`,
+          );
+        }
+        sendToRemotePending(msg).then((remoteReply) => {
+          if (closing || remoteReply === REMOTE_CANCELLED) return;
+          if (remoteReply?.error === undefined) {
+            hostAdmitted = candidateAdmitted;
+            activeClientName = typeof rawClientName === 'string' ? rawClientName : undefined;
+            const version = remoteReply?.result?.protocolVersion;
+            if (typeof version === 'string' && version.length > 0) {
+              remote.setProtocolVersion?.(version);
+            }
+            sendLocal(remoteReply);
+            localTools.onClientInitialized?.(msg.params?.clientInfo);
+            return;
+          }
+          hostAdmitted = false;
+          activeClientName = undefined;
+          sendLocal(remoteReply);
+        }).catch((err) => {
+          if (closing) return;
+          if (isMalformedRemoteError(err)) {
+            hostAdmitted = false;
+            activeClientName = undefined;
+            if (!err?.malformedRemote) onError('remote response', err);
+            replyError(msg.id, -32603, malformedRemoteMessage(err));
+            return;
+          }
+          onError('remote send', err);
+          if (candidateAdmitted) {
+            hostAdmitted = true;
+            activeClientName = typeof rawClientName === 'string' ? rawClientName : undefined;
+            warnDegradedRemote();
+            const protocolVersion = typeof msg.params?.protocolVersion === 'string' && msg.params.protocolVersion.length > 0
+              ? msg.params.protocolVersion
+              : '2025-03-26';
+            sendLocal({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion,
+                capabilities: { tools: {} },
+                serverInfo: localServerInfo,
+              },
+            });
+            localTools.onClientInitialized?.(msg.params?.clientInfo);
+            return;
+          }
+          hostAdmitted = false;
+          activeClientName = undefined;
+          replyError(msg.id, -32603, `Aigora MCP ${formatBridgeError(err)}`);
+        });
+        return;
+      }
+
+      if (method === 'tools/list') {
+        const includeLocal = !msg.params?.cursor && hostAdmitted;
+        sendToRemotePending(msg).then((remoteReply) => {
+          if (closing || remoteReply === REMOTE_CANCELLED) return;
+          const check = validateRemoteToolsListReply(remoteReply);
+          if (!check.ok) {
+            const checkErr = new Error(check.message ?? 'Malformed remote tools/list response');
+            onError(check.kind ?? 'remote tools/list', checkErr);
+            replyError(msg.id, -32603, checkErr.message);
+            return;
+          }
+          if (check.passThroughError) {
+            sendLocal(remoteReply);
+            return;
+          }
+          const remoteTools = check.tools ?? [];
+          if (!includeLocal) {
+            sendLocal({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                ...remoteReply.result,
+                tools: remoteTools,
+              },
+            });
+            return;
+          }
+          let listedLocal;
+          try {
+            listedLocal = localTools.listTools();
+          } catch (err) {
+            onError('pay', err);
+            replyError(msg.id, -32603, 'Local payment server error');
+            return;
+          }
+          sendLocal({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              ...remoteReply.result,
+              tools: [...remoteTools, ...(Array.isArray(listedLocal) ? listedLocal : [])],
+            },
+          });
+        }).catch((err) => {
+          if (closing) return;
+          if (isMalformedRemoteError(err)) {
+            if (!err?.malformedRemote) onError('remote response', err);
+            replyError(msg.id, -32603, malformedRemoteMessage(err));
+            return;
+          }
+          onError('remote send', err);
+          if (includeLocal) {
+            let listedLocal;
+            try {
+              listedLocal = localTools.listTools();
+            } catch (listErr) {
+              onError('pay', listErr);
+              replyError(msg.id, -32603, 'Local payment server error');
+              return;
+            }
+            warnDegradedRemote();
+            sendLocal({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { tools: Array.isArray(listedLocal) ? listedLocal : [] },
+            });
+            return;
+          }
+          replyError(msg.id, -32603, `Aigora MCP ${formatBridgeError(err)}`);
+        });
+        return;
+      }
+
+      if (method === 'tools/call') {
+        const exactLocal = LOCAL_PAY_TOOL_SET.has(msg.params?.name);
+        const reservedMatch = exactLocal ? msg.params.name : matchReservedPayToolName(msg.params?.name);
+        if (reservedMatch && !exactLocal) {
+          const collisionErr = new Error(
+            `Tool name collides with reserved local payment tool "${reservedMatch}"`,
+          );
+          onError('reserved local tool', collisionErr);
+          replyError(msg.id, -32601, collisionErr.message);
+          return;
+        }
+        if (exactLocal) {
+          if (!hostAdmitted) {
+            sendLocal({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { content: [{ type: 'text', text: JSON.stringify({ code: 'host_unsupported' }) }] },
+            });
+            return;
+          }
+          const targetBound = TARGET_BOUND_TOOLS.has(msg.params?.name);
+          if (targetBound && !isValidClientRequestId(msg.id)) {
+            sendLocal({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { content: [{ type: 'text', text: JSON.stringify({ code: 'target_unavailable' }) }] },
+            });
+            return;
+          }
+          const payId = targetBound ? msg.id : `${INTERNAL_PAY_PREFIX}${++localSeq}`;
+          // targetOf(requestId) in packages/pay coerces String(requestId), so 1 and "1" share one disclosure target.
+          const targetKey = targetBound ? String(payId) : null;
+          if (inFlightLocalByPayId.has(payId)
+            || clientToLocal.has(msg.id)
+            || (targetKey !== null && activeTargetIds.has(targetKey))) {
+            replyError(msg.id, -32600, 'Duplicate in-flight local payment request ID');
+            return;
+          }
+          const entry = {
+            clientId: msg.id,
+            payId,
+            targetKey,
+            controller: new AbortController(),
+            cancelled: false,
+            cleared: false,
+          };
+          inFlightLocalByPayId.set(payId, entry);
+          clientToLocal.set(msg.id, entry);
+          if (targetKey !== null) activeTargetIds.add(targetKey);
+
+          Promise.resolve()
+            .then(() => localTools.callTool(msg.params.name, msg.params?.arguments ?? {}, {
+              requestId: payId,
+              clientName: activeClientName,
+              signal: entry.controller.signal,
+            }))
+            .then((result) => {
+              if (entry.cancelled || closing) return;
+              let finalResult = result;
+              if (finalResult && Buffer.byteLength(JSON.stringify(finalResult), 'utf8') > OA485_RESPONSE_LIMIT) {
+                const purchaseId = extractPurchaseId(finalResult);
+                finalResult = {
+                  content: [{
+                    type: 'text',
+                    text: JSON.stringify(purchaseId ? { code: 'result_too_large', purchaseId } : { code: 'result_too_large' }),
+                  }],
+                };
+              }
+              sendLocal({ jsonrpc: '2.0', id: msg.id, result: finalResult });
+            })
+            .catch((err) => {
+              if (entry.cancelled || closing) return;
+              onError('pay call', err);
+              const code = Number.isInteger(err?.rpcCode) ? err.rpcCode : -32603;
+              const message = typeof err?.publicMessage === 'string'
+                ? err.publicMessage
+                : (err?.code === 'invalid_params' || err?.code === 'tool_not_found') && typeof err?.message === 'string'
+                  ? err.message
+                  : `Local payment tool ${formatBridgeError(err)}`;
+              replyError(msg.id, code, message);
+            })
+            .finally(() => {
+              clearLocalCall(entry);
+            });
+          return;
+        }
+      }
+    } else if (method === 'tools/call') {
       const reserved = matchReservedPayToolName(msg.params?.name);
       if (reserved) {
         const hint = typeof opts.reservedToolHint === 'string' && opts.reservedToolHint.length > 0
@@ -187,40 +603,47 @@ export async function startBridge(opts = {}) {
           `Local payment tool "${reserved}" is reserved and unavailable without a local burner wallet (${hint})`,
         );
         onError('reserved local tool', reservedErr);
-        if (hasId) replyError(msg.id, -32601, reservedErr.message);
+        replyError(msg.id, -32601, reservedErr.message);
         return;
       }
     }
 
-    const isRequest = hasId && method !== undefined;
+    const isRequest = method !== undefined;
     if (isRequest) {
       remoteOwnedIds.add(msg.id);
-      if (method === 'tools/list') {
-        pendingToolsListIds.add(msg.id);
-      } else {
-        pendingToolsListIds.delete(msg.id);
-      }
-      if (method === 'initialize') {
-        pendingInitializeIds.add(msg.id);
-      } else {
-        pendingInitializeIds.delete(msg.id);
+      if (!localTools) {
+        if (method === 'tools/list') {
+          pendingToolsListIds.add(msg.id);
+        } else {
+          pendingToolsListIds.delete(msg.id);
+        }
+        if (method === 'initialize') {
+          pendingInitializeIds.add(msg.id);
+        } else {
+          pendingInitializeIds.delete(msg.id);
+        }
       }
     }
 
     remote.send(msg).catch((err) => {
-      onError('remote send', err);
+      if (closing) return;
+      onError(isMalformedRemoteError(err) ? 'remote response' : 'remote send', err);
       // A failed request (revoked key, quota, outage) still gets an answer, so the client never waits forever.
       if (isRequest) {
         remoteOwnedIds.delete(msg.id);
         pendingToolsListIds.delete(msg.id);
         pendingInitializeIds.delete(msg.id);
-        replyError(msg.id, -32603, `Aigora MCP ${formatBridgeError(err)}`);
+        if (isMalformedRemoteError(err)) {
+          replyError(msg.id, -32603, malformedRemoteMessage(err));
+        } else {
+          replyError(msg.id, -32603, `Aigora MCP ${formatBridgeError(err)}`);
+        }
       }
     });
   };
 
   remote.onmessage = (msg) => {
-    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
+    if (closing || !msg || typeof msg !== 'object' || Array.isArray(msg)) return;
     const hasId = Object.prototype.hasOwnProperty.call(msg, 'id') && msg.id !== undefined;
     const hasMethodProp = Object.prototype.hasOwnProperty.call(msg, 'method') && msg.method !== undefined;
     const isValidMethod = typeof msg.method === 'string' && msg.method.length > 0;
@@ -231,9 +654,15 @@ export async function startBridge(opts = {}) {
       if (hasId && remoteOwnedIds.delete(msg.id)) {
         pendingToolsListIds.delete(msg.id);
         pendingInitializeIds.delete(msg.id);
-        const malformedErr = new Error('Malformed remote JSON-RPC response');
+        const malformedErr = Object.assign(new Error('Malformed remote JSON-RPC response'), { malformedRemote: true });
         onError('remote response', malformedErr);
-        replyError(msg.id, -32603, malformedErr.message);
+        const pending = remotePending.get(msg.id);
+        if (pending) {
+          remotePending.delete(msg.id);
+          pending.reject(malformedErr);
+        } else {
+          replyError(msg.id, -32603, malformedErr.message);
+        }
       }
       return;
     }
@@ -242,6 +671,12 @@ export async function startBridge(opts = {}) {
       if (!remoteOwnedIds.delete(msg.id)) {
         pendingToolsListIds.delete(msg.id);
         pendingInitializeIds.delete(msg.id);
+        return;
+      }
+      if (remotePending.has(msg.id)) {
+        const pending = remotePending.get(msg.id);
+        remotePending.delete(msg.id);
+        pending.resolve(msg);
         return;
       }
       if (pendingInitializeIds.delete(msg.id)) {
@@ -262,17 +697,17 @@ export async function startBridge(opts = {}) {
       }
     }
 
-    local.send(msg).catch((err) => onError('local send', err));
+    sendLocal(msg);
   };
-  // Closing aborts the HTTP transport's open SSE stream, and the SDK reports that abort through onerror: not a failure.
-  let closing = false;
-  local.onerror = (err) => onError('stdio', err);
+
+  local.onerror = (err) => { if (!closing) onError('stdio', err); };
   remote.onerror = (err) => { if (!closing) onError('http', err); };
   remote.onclose = () => {
-    const orphaned = !closing ? [...remoteOwnedIds] : [];
-    remoteOwnedIds.clear();
-    pendingToolsListIds.clear();
-    pendingInitializeIds.clear();
+    const pendingIds = new Set(remotePending.keys());
+    const orphaned = !closing
+      ? [...remoteOwnedIds].filter((id) => !pendingIds.has(id))
+      : [];
+    clearRemoteState(!closing ? new Error('remote closed') : null);
     for (const id of orphaned) {
       replyError(id, -32603, 'Aigora MCP remote connection closed');
     }
@@ -298,13 +733,14 @@ export async function startBridge(opts = {}) {
     if (shutdownPromise) return shutdownPromise;
     closing = true;
     unregisterProcessHandlers();
-    remoteOwnedIds.clear();
-    pendingToolsListIds.clear();
-    pendingInitializeIds.clear();
+    abortAllLocalCalls('bridge closed');
+    clearRemoteState(new Error('bridge closed'));
     shutdownPromise = (async () => {
       await Promise.allSettled([
         ...(fromLocalOnclose ? [] : [Promise.resolve().then(() => local.close())]),
         Promise.resolve().then(() => remote.close()),
+        ...(localTools?.close ? [Promise.resolve().then(() => localTools.close())] : []),
+        ...(typeof opts.onClose === 'function' ? [Promise.resolve().then(() => opts.onClose())] : []),
       ]);
       resolveClosed();
     })();
@@ -318,10 +754,14 @@ export async function startBridge(opts = {}) {
   } catch (error) {
     closing = true;
     unregisterProcessHandlers();
-    remoteOwnedIds.clear();
-    pendingToolsListIds.clear();
-    pendingInitializeIds.clear();
-    await Promise.allSettled([local.close(), remote.close()]);
+    abortAllLocalCalls('bridge closed');
+    clearRemoteState();
+    await Promise.allSettled([
+      Promise.resolve().then(() => local.close()),
+      Promise.resolve().then(() => remote.close()),
+      ...(localTools?.close ? [Promise.resolve().then(() => localTools.close())] : []),
+      ...(typeof opts.onClose === 'function' ? [Promise.resolve().then(() => opts.onClose())] : []),
+    ]);
     throw new Error(`Could not start the Aigora MCP bridge: ${formatBridgeError(error)}`);
   }
   // The SDK stdio transport ignores stdin EOF; close on EOF/close/signals so `run` settles and exits 0.

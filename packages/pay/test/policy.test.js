@@ -1,6 +1,6 @@
 // Story 3.1 (US-M6-LW-007): one pure, ordered decision table.
 import { describe, expect, it, vi } from 'vitest';
-import { alias, decide, fingerprint, listedPriceAtomic, money, nextPolicy, readPolicy, usdc } from '../src/policy.js';
+import { alias, decide, decideTier2, fingerprint, listedPriceAtomic, money, nextPolicy, readPolicy, usdc } from '../src/policy.js';
 import { ROW } from '../src/chain.js';
 import { AGENT_DOC_ID, NOW, PROFILES, bytes, candidate, context, details, policy, sha } from './helpers/fixtures.js';
 
@@ -233,22 +233,26 @@ describe('fingerprint, alias, money and policy parse', () => {
   });
 });
 
-describe('Story 3.4: nextPolicy() lowers caps, tightens burst, renews the window', () => {
+describe('Story 3.4 + AD-410 Q4: nextPolicy() adjusts caps/burst within v1 ceilings and renews the window', () => {
   const next = (changes, base = P) => readPolicy(nextPolicy(base, changes, NOW + 1000)).value;
-  it('accepts lower caps and a tighter burst, and keeps everything else', () => {
-    expect(next({ perCall: '0.05', daily: '0.5', total: '2', burstCount: 3, burstWindowSeconds: 120 }))
+  it('accepts lower caps, raising back up to the v1 ceiling, and keeps everything else', () => {
+    const lowered = next({ perCall: '0.05', daily: '0.5', total: '2', burstCount: 3, burstWindowSeconds: 120 });
+    expect(lowered)
       .toEqual({ ...P, caps: { perCallAtomic: '50000', dailyAtomic: '500000', totalAtomic: '2000000' }, burst: { count: 3, windowSeconds: 120 } });
+    // Provisional AD-410 Q4: caps and burst may be raised back up to the hard v1 ceilings ($0.10 / $1 / $5, 5/60s).
+    expect(next({ perCall: '0.1', daily: '1', total: '5', burstCount: 5, burstWindowSeconds: 60 }, lowered))
+      .toEqual({ ...P, caps: { perCallAtomic: '100000', dailyAtomic: '1000000', totalAtomic: '5000000' }, burst: { count: 5, windowSeconds: 60 } });
   });
   it.each([
-    ['above the ceiling', { perCall: '0.11' }],
-    ['a raise over the current cap', { perCall: '0.06' }, policy({ caps: { perCallAtomic: '50000', dailyAtomic: '1000000', totalAtomic: '5000000' } })],
+    ['above the per-call ceiling', { perCall: '0.11' }],
+    ['above the daily ceiling', { daily: '1.01' }],
+    ['above the total ceiling', { total: '5.01' }],
     ['per-call over daily', { daily: '0.05' }],
     ['daily over total', { total: '0.5' }],
     ['more than 6 decimals', { total: '1.0000001' }],
     ['a non-decimal', { daily: 'lots' }],
-    ['a looser burst count', { burstCount: 6 }],
-    ['a burst count back up', { burstCount: 4 }, policy({ burst: { count: 3, windowSeconds: 60 } })],
-    ['a shorter burst window', { burstWindowSeconds: 59 }],
+    ['a looser burst count over ceiling', { burstCount: 6 }],
+    ['a shorter burst window under ceiling', { burstWindowSeconds: 59 }],
     ['more than 7 days', { days: 8 }],
     ['zero days', { days: 0 }],
     ['fractional days', { days: 1.5 }],
@@ -282,5 +286,27 @@ describe('Story 3.4: nextPolicy() lowers caps, tightens burst, renews the window
     const spoofedPinned = candidate({ origin: 'https://spoof.example' });
     expect(run({ context: context({ candidate: spoofedPinned, catalogAdmitted: true }),
       snapshot: snapshot({ approvals: [fingerprint(spoofedPinned)] }) })).toEqual({ result: 'stop', code: 'provider_unqualified' });
+  });
+
+  it('decideTier2 always returns ask (never auto), enforces caps/burst/maxAmountAtomic/self_purchase', () => {
+    const quote = {
+      protocolVersion: 2,
+      chainId: ROW.chainId,
+      asset: ROW.usdc,
+      payTo: `0x${'3'.repeat(40)}`,
+      amount: '50000',
+      maxTimeoutSeconds: 60,
+      resourceUrl: 'https://external.example/v1/ask',
+    };
+    const out = decideTier2({ policy: trusted(), snapshot: snapshot(), row: ROW, quote, maxAmountAtomic: '100000', now: NOW });
+    expect(out).toMatchObject({ result: 'ask', codes: ['standard_x402'], amount: '50000', alias: 'standard_x402' });
+    expect(decideTier2({ policy: trusted(), snapshot: snapshot(), row: ROW, quote: { ...quote, amount: '200000' }, now: NOW }))
+      .toMatchObject({ result: 'ask', codes: ['standard_x402', 'over_per_call_cap'] });
+    expect(decideTier2({ policy: trusted(), snapshot: snapshot(), row: ROW, quote, maxAmountAtomic: '40000', now: NOW }))
+      .toEqual({ result: 'stop', code: 'price_exceeds_max' });
+    expect(decideTier2({ policy: trusted(), snapshot: snapshot(), row: ROW, quote: { ...quote, payTo: P.wallet }, now: NOW }))
+      .toEqual({ result: 'stop', code: 'self_purchase' });
+    expect(decideTier2({ policy: trusted(), snapshot: snapshot({ burstCount: 5 }), row: ROW, quote, now: NOW }))
+      .toEqual({ result: 'stop', code: 'burst_frozen', freeze: { wallet: P.wallet, actor: 'burst' } });
   });
 });

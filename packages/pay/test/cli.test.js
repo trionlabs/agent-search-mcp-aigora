@@ -7,13 +7,13 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import { PassThrough } from 'node:stream';
-import { NON_DARWIN_DISCLOSURE, R5, RISK, askSecret, caps, freeze, gate, log, payEntry, payEntryArgv, riskFor, status, unfreeze, wallet } from '../src/cli.js';
+import { NON_DARWIN_DISCLOSURE, R5, RISK, askSecret, caps, freeze, gate, log, payEntry, payEntryArgv, retire, riskFor, status, sweep, unfreeze, wallet } from '../src/cli.js';
 import { openLedger } from '../src/ledger.js';
 import { fakeSecurity } from './helpers/fakeSecurity.js';
-import { createKeyStore } from '../src/keychain.js';
-import { getAddress } from 'viem';
+import { createKeyStore, serviceName } from '../src/keychain.js';
+import { getAddress, keccak256 } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
-import { ROW, ROWS } from '../src/chain.js';
+import { MAINNET, ROW, ROWS, SWEEP_SEND_TIMEOUT_MS, publicClient, sweepUsdc } from '../src/chain.js';
 import { evaluate, readPolicy, recheck } from '../src/policy.js';
 import { AGENT_DOC_ID, ALIAS, NOW, PROFILES, TEST_KEY, WALLET, bytes, context, details, policy, record, seed } from './helpers/fixtures.js';
 
@@ -176,10 +176,16 @@ describe('Story 3.4: caps and renewal by my own command', () => {
     expect(ledger.events().at(-1)).toMatchObject({ kind: 'policy_changed', actor: 'user' });
     expect(pay(ledger)).toEqual({ result: 'stop', code: 'daily_cap_reached' });
   });
-  it('refuses a raise, a broken order and a looser burst, changing nothing', async () => {
+  it('allows raising caps back up to v1 ceiling (AD-410 Q4) while refusing above ceiling, broken order, or looser burst', async () => {
     const { dir } = setup();
     await run(dir, ['--per-call', '0.05']);
-    for (const argv of [['--per-call', '0.06'], ['--per-call', '0.2'], ['--daily', '0.01'], ['--burst-count', '6'], ['--days', '8']]) {
+    // Provisional AD-410 Q4: raising back up to ceiling ($0.10) is allowed.
+    expect((await run(dir, ['--per-call', '0.06']))[0]).toBe(0);
+    expect(current(dir).caps.perCallAtomic).toBe('60000');
+    expect((await run(dir, ['--per-call', '0.10']))[0]).toBe(0);
+    expect(current(dir).caps.perCallAtomic).toBe('100000');
+    await run(dir, ['--per-call', '0.05']);
+    for (const argv of [['--per-call', '0.2'], ['--daily', '0.01'], ['--burst-count', '6'], ['--days', '8']]) {
       const before = readFileSync(join(dir, 'policy.json'));
       expect(await run(dir, argv), argv.join(' ')).toEqual([1, [{ code: 'caps_refused' }]]);
       expect(readFileSync(join(dir, 'policy.json'))).toEqual(before);
@@ -709,5 +715,331 @@ describe('CLI log error handling and askSecret EOF hardening', () => {
     const body = JSON.parse(out.out.at(-1));
     expect(body).toMatchObject({ code: 'keychain_unavailable' });
     expect(body.hint).toContain('--keystore file');
+  });
+});
+
+describe('Provisional AD-410 Q3: wallet retire & wallet sweep (AD-10 gated, Mainnet CIP-64 USDC feeCurrency)', () => {
+  const dest = '0x4444444444444444444444444444444444444444';
+
+  it('wallet retire refuses non-zero balance without --force, enforces AD-10 gate, removes file keystore, records closed event, and archives dir', async () => {
+    const dir = payDir();
+    const pass = 'correct horse battery staple';
+    const fileItem = { service: serviceName('file', '0011223344556677'), account: WALLET };
+    seed(dir, policy({ network: 'celo-mainnet', chainId: 42220, mainWallet: null, keychain: fileItem }), { now: () => NOW }).close();
+    const fileStore = createKeyStore({ backend: 'file', dir, askPassphrase: async () => pass });
+    await fileStore.add(fileItem, TEST_KEY, { passphrase: pass });
+
+    // 1. AD-10 gate refuses agent shell.
+    const outAgent = capture();
+    expect(await retire({ dir, out: outAgent, now: () => NOW, io: human({ env: { CLAUDECODE: '1' } }), rpc: rpc(0n), keyStore: fileStore })).toBe(1);
+    expect(json(outAgent)).toEqual([{ code: 'agent_shell' }]);
+
+    // 2. Non-zero balance refuses without --force and leaves dir intact.
+    const outNonZero = capture();
+    expect(await wallet({ argv: ['retire'], dir, out: outNonZero, now: () => NOW, io: human(), rpc: rpc(250_000n), keyStore: fileStore })).toBe(1);
+    expect(json(outNonZero)[0]).toMatchObject({ code: 'balance_nonzero', balance: '0.250000' });
+    expect(existsSync(dir)).toBe(true);
+
+    // 3. Zero balance succeeds: records closed event, removes keystore.json, archives to pay-retired-<timestamp>.
+    const outOk = capture();
+    expect(await wallet({ argv: ['retire'], dir, out: outOk, now: () => NOW, io: human(), rpc: rpc(0n), keyStore: fileStore })).toBe(0);
+    const retired = json(outOk)[0];
+    expect(retired).toMatchObject({ retired: true, wallet: WALLET, forced: false, keyRemoved: true });
+    expect(retired.archivedTo).toContain('pay-retired-');
+    expect(existsSync(dir)).toBe(false);
+    expect(existsSync(retired.archivedTo)).toBe(true);
+    expect(existsSync(join(retired.archivedTo, 'keystore.json'))).toBe(false);
+    const archivedLedger = openLedger(retired.archivedTo, { now: () => NOW });
+    try {
+      expect(archivedLedger.currentWallet()).toBeNull();
+      expect(archivedLedger.events().at(-1)).toMatchObject({ kind: 'closed', actor: 'user', wallet: WALLET });
+    } finally { archivedLedger.close(); }
+
+    // 4. --force retires OS keychain wallet even with balance > 0 and prints exact OS deleteCommand.
+    const dir2 = payDir();
+    const darwinItem = { service: serviceName('darwin', '8899aabbccddeeff'), account: WALLET };
+    seed(dir2, policy({ network: 'celo-mainnet', chainId: 42220, mainWallet: null, keychain: darwinItem }), { now: () => NOW }).close();
+    const darwinStore = createKeyStore({ platform: 'darwin', dir: dir2 });
+    const outForce = capture();
+    expect(await retire({ argv: ['--force'], dir: dir2, out: outForce, now: () => NOW, io: human(), rpc: rpc(1_000_000n), keyStore: darwinStore })).toBe(0);
+    const forced = json(outForce)[0];
+    expect(forced).toMatchObject({ retired: true, forced: true, keyRemoved: false, keystorePreserved: true });
+    expect(forced.hint).toContain('OS keychain');
+    expect(forced.deleteCommand).toBe(`security delete-generic-password -s ${darwinItem.service} -a ${WALLET}`);
+
+    // 5. Stage 3 Round 2/3 Item 2 & 7: dust (<= $0.01) sets dust: true with backend/gas-mode-agnostic hint;
+    //    --force preserves file keystore inside archiveDir with keystorePreserved: true, hint, and archive deleteCommand.
+    const dir3 = payDir();
+    const fileItem3 = { service: serviceName('file', '1122334455667788'), account: WALLET };
+    seed(dir3, policy({ network: 'celo-mainnet', chainId: 42220, mainWallet: null, keychain: fileItem3 }), { now: () => NOW }).close();
+    const fileStore3 = createKeyStore({ backend: 'file', dir: dir3, askPassphrase: async () => pass });
+    await fileStore3.add(fileItem3, TEST_KEY, { passphrase: pass });
+
+    const outDust = capture();
+    expect(await retire({ dir: dir3, out: outDust, now: () => NOW, io: human(), rpc: rpc(5_000n), keyStore: fileStore3 })).toBe(1);
+    expect(json(outDust)[0]).toMatchObject({ code: 'balance_nonzero', balance: '0.005000', dust: true });
+    expect(json(outDust)[0].hint).toBe('Remaining balance is small (<= 0.01 USDC) and may be uneconomical to sweep with USDC-paid gas. Sweep with native CELO gas if funded, or pass --force to archive while keeping your keystore intact.');
+
+    const outForceFile = capture();
+    expect(await retire({ argv: ['--force'], dir: dir3, out: outForceFile, now: () => NOW, io: human(), rpc: rpc(5_000n), keyStore: fileStore3 })).toBe(0);
+    const forceFile = json(outForceFile)[0];
+    expect(forceFile).toMatchObject({ retired: true, forced: true, keyRemoved: false, keystorePreserved: true });
+    expect(forceFile.hint).toContain(forceFile.archivedTo);
+    expect(existsSync(join(forceFile.archivedTo, 'keystore.json'))).toBe(true);
+    expect(forceFile.deleteCommand).toContain(forceFile.archivedTo);
+    expect(forceFile.deleteCommand).not.toContain(`${dir3}/`);
+
+    // 6. Archive-first order & interrupted retire recovery: renameSync failure omits deleteCommand and keeps keystore intact; retry finishes archiving via latestClosedWallet().
+    const dir4 = payDir();
+    const fileItem4 = { service: serviceName('file', 'aabbccddeeff0011'), account: WALLET };
+    seed(dir4, policy({ network: 'celo-mainnet', chainId: 42220, mainWallet: null, keychain: fileItem4 }), { now: () => NOW }).close();
+    const fileStore4 = createKeyStore({ backend: 'file', dir: dir4, askPassphrase: async () => pass });
+    await fileStore4.add(fileItem4, TEST_KEY, { passphrase: pass });
+
+    const outRenameFail = capture();
+    expect(await retire({
+      dir: dir4, out: outRenameFail, now: () => NOW, io: human(), rpc: rpc(0n), keyStore: fileStore4,
+      renameImpl: () => { throw new Error('EACCES'); },
+    })).toBe(1);
+    expect(json(outRenameFail)[0]).toMatchObject({ code: 'archive_failed', wallet: WALLET, keyRemoved: false });
+    expect(json(outRenameFail)[0]).not.toHaveProperty('deleteCommand');
+    expect(existsSync(join(dir4, 'keystore.json'))).toBe(true);
+    const closedLedger = openLedger(dir4, { now: () => NOW });
+    expect(closedLedger.currentWallet()).toBeNull();
+    expect(closedLedger.latestClosedWallet()).toBe(WALLET);
+    closedLedger.close();
+
+    // Retry succeeds without duplicating closed event and removes keystore from archiveDir after verified zero balance.
+    const outRetry = capture();
+    expect(await retire({ dir: dir4, out: outRetry, now: () => NOW, io: human(), rpc: rpc(0n), keyStore: fileStore4 })).toBe(0);
+    const retried = json(outRetry)[0];
+    expect(retried).toMatchObject({ retired: true, wallet: WALLET, forced: false, keyRemoved: true });
+    expect(existsSync(dir4)).toBe(false);
+    expect(existsSync(join(retried.archivedTo, 'keystore.json'))).toBe(false);
+    const retriedLedger = openLedger(retried.archivedTo, { now: () => NOW });
+    expect(retriedLedger.events().filter(e => e.kind === 'closed')).toHaveLength(1);
+    retriedLedger.close();
+  });
+
+  it('wallet sweep supports Mainnet CIP-64 USDC feeCurrency (0x7b tx when 0 CELO), raw eth_estimateGas with 1n probe + >=200k floor, native CELO gas, Sepolia gas precheck, receipt timeout & logSweep resilience', async () => {
+    const account = privateKeyToAccount(TEST_KEY);
+    const sentTxs = [];
+    const estimateCalls = [];
+    const sweepTxHash = `0x${'ef'.repeat(32)}`;
+    const mainnetZeroCeloRpc = {
+      readContract: async () => 2_000_000n,
+      getBalance: async () => 0n,
+      getTransactionCount: async () => 7,
+      request: async ({ method, params }) => {
+        if (method === 'eth_gasPrice' && params?.[0] === MAINNET.usdcFeeAdapter) return '0x5d21dba00'; // 25 gwei in 18-dec adapter units
+        if (method === 'eth_estimateGas') {
+          estimateCalls.push(params[0]);
+          return '0x29715'; // 169,749 gas (live Forno CIP-64 realistic figure)
+        }
+        throw new Error(`unexpected request ${method}`);
+      },
+      estimateGas: async () => 80_000n,
+      sendRawTransaction: async ({ serializedTransaction }) => {
+        sentTxs.push(serializedTransaction);
+        return sweepTxHash;
+      },
+      waitForTransactionReceipt: async () => ({ status: 'success' }),
+    };
+
+    // 0. publicClient(MAINNET) attaches Celo chain definition for CIP-64 serialization; SWEEP_SEND_TIMEOUT_MS is 15s.
+    expect(publicClient(MAINNET).chain?.id).toBe(42220);
+    expect(SWEEP_SEND_TIMEOUT_MS).toBe(15_000);
+
+    // 1. Direct sweepUsdc on Mainnet with 0 CELO sends raw eth_estimateGas with feeCurrency + 1n probe amount, enforces >= 265,000 gasLimit, and signs 0x7b tx.
+    const cip64Res = await sweepUsdc({ rpc: mainnetZeroCeloRpc, account, to: dest, row: MAINNET });
+    expect(cip64Res).toMatchObject({ txHash: sweepTxHash, to: dest, feeMode: 'cip64_usdc', chainId: 42220, network: 'celo-mainnet', status: 'confirmed' });
+    expect(estimateCalls).toHaveLength(1);
+    expect(estimateCalls[0].feeCurrency).toBe(MAINNET.usdcFeeAdapter);
+    expect(estimateCalls[0].to).toBe(MAINNET.usdc);
+    // 1n encoded as 32-byte uint256 ends in 63 zeros + '1' (never 100% balance!).
+    expect(estimateCalls[0].data.endsWith(`${'0'.repeat(63)}1`)).toBe(true);
+    expect(BigInt(cip64Res.gasLimit)).toBeGreaterThanOrEqual(265_000n);
+    expect(BigInt(cip64Res.amountAtomic)).toBeGreaterThan(1_900_000n);
+    expect(BigInt(cip64Res.amountAtomic)).toBeLessThan(2_000_000n);
+    expect(sentTxs[0].startsWith('0x7b')).toBe(true);
+
+    // 1b. When eth_estimateGas and estimateGas both throw, fallback gasEstimate=200_000n yields gasLimit >= 265_000n.
+    const fallbackRes = await sweepUsdc({
+      rpc: {
+        ...mainnetZeroCeloRpc,
+        request: async ({ method, params }) => {
+          if (method === 'eth_gasPrice' && params?.[0] === MAINNET.usdcFeeAdapter) return '0x5d21dba00';
+          throw new Error('estimate failed');
+        },
+        estimateGas: async () => { throw new Error('estimate failed'); },
+      },
+      account, to: dest, row: MAINNET,
+    });
+    expect(BigInt(fallbackRes.gasLimit)).toBeGreaterThanOrEqual(265_000n);
+
+    // 1c. Receipt timeout returns status: 'submitted' (not 'confirmed') while preserving txHash.
+    const submittedRes = await sweepUsdc({
+      rpc: {
+        ...mainnetZeroCeloRpc,
+        waitForTransactionReceipt: async () => { throw new Error('timeout'); },
+      },
+      account, to: dest, row: MAINNET,
+    });
+    expect(submittedRes).toMatchObject({ txHash: sweepTxHash, status: 'submitted' });
+
+    // 1d. Stage 3 Round 3 Item 6: replacement-hash receipt NEVER marks 'confirmed'; stays 'submitted'.
+    const replacedHash = `0x${'11'.repeat(32)}`;
+    const replacedRes = await sweepUsdc({
+      rpc: {
+        ...mainnetZeroCeloRpc,
+        waitForTransactionReceipt: async () => ({ status: 'success', transactionHash: replacedHash }),
+      },
+      account, to: dest, row: MAINNET,
+    });
+    expect(replacedRes).toMatchObject({ txHash: sweepTxHash, status: 'submitted' });
+
+    // 1e. Stage 3 Round 3 Item 6: broadcast_failed attaches keccak256(signedTx) txHash; sweep_reverted attaches txHash.
+    let failedSignedTx;
+    await expect(sweepUsdc({
+      rpc: {
+        ...mainnetZeroCeloRpc,
+        sendRawTransaction: async ({ serializedTransaction }) => {
+          failedSignedTx = serializedTransaction;
+          throw new Error('rpc timeout');
+        },
+      },
+      account, to: dest, row: MAINNET,
+    })).rejects.toMatchObject({ code: 'broadcast_failed', txHash: expect.stringMatching(/^0x[0-9a-f]{64}$/) });
+    expect(keccak256(failedSignedTx).toLowerCase()).toMatch(/^0x[0-9a-f]{64}$/);
+    await expect(sweepUsdc({
+      rpc: {
+        ...mainnetZeroCeloRpc,
+        sendRawTransaction: async ({ serializedTransaction }) => {
+          failedSignedTx = serializedTransaction;
+          throw new Error('rpc timeout');
+        },
+      },
+      account, to: dest, row: MAINNET,
+    })).rejects.toMatchObject({ code: 'broadcast_failed', txHash: keccak256(failedSignedTx).toLowerCase() });
+
+    await expect(sweepUsdc({
+      rpc: {
+        ...mainnetZeroCeloRpc,
+        waitForTransactionReceipt: async () => ({ status: 'reverted', transactionHash: sweepTxHash }),
+      },
+      account, to: dest, row: MAINNET,
+    })).rejects.toMatchObject({ code: 'sweep_reverted', txHash: sweepTxHash });
+
+    // 2. Mainnet dust balance below CIP-64 fee reserve fails cleanly with balance_below_gas.
+    await expect(sweepUsdc({
+      rpc: { ...mainnetZeroCeloRpc, readContract: async () => 5n },
+      account, to: dest, row: MAINNET,
+    })).rejects.toMatchObject({ code: 'balance_below_gas' });
+
+    // 3. Sepolia with 0 CELO fails cleanly with insufficient_gas.
+    await expect(sweepUsdc({
+      rpc: { ...mainnetZeroCeloRpc, readContract: async () => 1_000_000n },
+      account, to: dest, row: ROW,
+    })).rejects.toMatchObject({ code: 'insufficient_gas' });
+
+    // 4. Native CELO funded sweeps 100% of USDC via native_celo.
+    const nativeRes = await sweepUsdc({
+      rpc: {
+        ...mainnetZeroCeloRpc,
+        getBalance: async () => 10n ** 18n,
+        estimateFeesPerGas: async () => ({ maxFeePerGas: 10n ** 10n, maxPriorityFeePerGas: 10n ** 9n }),
+      },
+      account, to: dest, row: ROW,
+    });
+    expect(nativeRes).toMatchObject({ amountAtomic: '2000000', feeMode: 'native_celo', chainId: 11142220, status: 'confirmed' });
+
+    // 5. End-to-end CLI `wallet sweep --to <dest>` passes AD-10 gate, logs sweep in ledger & `log()`, warns on in-flight, and handles receipt timeout + logSweep throw.
+    const dir = payDir();
+    seed(dir, policy({ network: 'celo-mainnet', chainId: 42220, mainWallet: null }), { now: () => NOW }).close();
+    const fakeStore = { backend: 'darwin', read: async () => TEST_KEY };
+
+    const outAgent = capture();
+    expect(await sweep({ argv: ['--to', dest], dir, out: outAgent, now: () => NOW, io: human({ env: { CODEX_THREAD_ID: 't' } }), rpc: mainnetZeroCeloRpc, keyStore: fakeStore })).toBe(1);
+    expect(json(outAgent)).toEqual([{ code: 'agent_shell' }]);
+
+    const outSelf = capture();
+    expect(await sweep({ argv: ['--to', WALLET], dir, out: outSelf, now: () => NOW, io: human(), rpc: mainnetZeroCeloRpc, keyStore: fakeStore })).toBe(1);
+    expect(json(outSelf)).toEqual([{ code: 'self_sweep' }]);
+
+    const outOk = capture();
+    expect(await wallet({ argv: ['sweep', '--to', dest], dir, out: outOk, now: () => NOW, io: human(), rpc: mainnetZeroCeloRpc, keyStore: fakeStore })).toBe(0);
+    expect(json(outOk)[0]).toMatchObject({ swept: true, status: 'confirmed', ledgerLogged: true, wallet: WALLET, to: dest, feeMode: 'cip64_usdc', txHash: sweepTxHash });
+
+    const outLog = capture();
+    expect(log({ dir, out: outLog })).toBe(0);
+    expect(outLog.text()).toContain(`sweep\t${new Date(NOW).toISOString()}\t${dest}\t`);
+    expect(outLog.text()).toContain(sweepTxHash);
+
+    // 5b. Receipt timeout in CLI sweep outputs swept: false, status: 'submitted', txHash, and hint.
+    const outSubmitted = capture();
+    expect(await sweep({
+      argv: ['--to', dest], dir, out: outSubmitted, now: () => NOW, io: human(), keyStore: fakeStore,
+      rpc: { ...mainnetZeroCeloRpc, waitForTransactionReceipt: async () => { throw new Error('timeout'); } },
+    })).toBe(0);
+    expect(json(outSubmitted)[0]).toMatchObject({ swept: false, status: 'submitted', ledgerLogged: true, txHash: sweepTxHash });
+    expect(json(outSubmitted)[0].hint).toContain('txHash');
+
+    // 5c. Even if ledger.logSweep throws (e.g. corrupt/invalid sweep amount trigger), txHash is STILL printed with ledgerLogged: false!
+    const outLogFail = capture();
+    expect(await sweep({
+      argv: ['--to', dest], dir, out: outLogFail, now: () => NOW, io: human(), keyStore: fakeStore,
+      sweepImpl: async () => ({ txHash: '0xnot-valid-hex-triggers-logSweep-fail', to: dest, amountAtomic: '1000', feeMode: 'cip64_usdc', status: 'confirmed' }),
+    })).toBe(0);
+    expect(json(outLogFail)[0]).toMatchObject({ swept: true, status: 'confirmed', ledgerLogged: false, txHash: '0xnot-valid-hex-triggers-logSweep-fail' });
+
+    // 5d. Stage 3 Round 3 Item 6: CLI sweep prints txHash + check-on-chain hint on broadcast_failed and sweep_reverted.
+    const outBroadcastFail = capture();
+    expect(await sweep({
+      argv: ['--to', dest], dir, out: outBroadcastFail, now: () => NOW, io: human(), keyStore: fakeStore,
+      rpc: { ...mainnetZeroCeloRpc, sendRawTransaction: async () => { throw new Error('network drop'); } },
+    })).toBe(1);
+    expect(json(outBroadcastFail)[0]).toMatchObject({ code: 'broadcast_failed', txHash: expect.stringMatching(/^0x[0-9a-f]{64}$/) });
+    expect(json(outBroadcastFail)[0].hint).toContain('txHash');
+
+    const outReverted = capture();
+    expect(await sweep({
+      argv: ['--to', dest], dir, out: outReverted, now: () => NOW, io: human(), keyStore: fakeStore,
+      rpc: { ...mainnetZeroCeloRpc, waitForTransactionReceipt: async () => ({ status: 'reverted', transactionHash: sweepTxHash }) },
+    })).toBe(1);
+    expect(json(outReverted)[0]).toMatchObject({ code: 'sweep_reverted', txHash: sweepTxHash });
+    expect(json(outReverted)[0].hint).toContain('reverted');
+
+    // 5e. Stage 3 Round 3 Item 6: inFlightWarning fires via io.warn BEFORE io.prompt confirmation code and is preserved in JSON output.
+    const inflightDir = payDir();
+    const inflightLedger = seed(inflightDir, policy({ network: 'celo-sepolia-rc', chainId: ROW.chainId, mainWallet: null }), { now: () => NOW });
+    const dInflight = details();
+    const { rowId: inflightRowId } = inflightLedger.reserve(
+      evaluate({ row: ROW, kind: 'payment', context: context(), profiles: PROFILES, details: dInflight }),
+      record({ human: true }),
+    );
+    inflightLedger.markSigned({
+      rowId: inflightRowId, nonce: dInflight.nonce, payTo: dInflight.terms.payTo, amount: '50000',
+      chainId: ROW.chainId, validAfter: '0', validBefore: dInflight.validBefore,
+    }, recheck(ROWS));
+    inflightLedger.close();
+
+    const order = [];
+    const warnings = [];
+    const outInflight = capture();
+    expect(await sweep({
+      argv: ['--to', dest],
+      dir: inflightDir,
+      out: outInflight,
+      now: () => NOW,
+      keyStore: fakeStore,
+      io: human({
+        warn: msg => { order.push('warn'); warnings.push(msg); },
+        prompt: async code => { order.push('prompt'); return code; },
+      }),
+      sweepImpl: async () => ({ txHash: sweepTxHash, to: dest, amountAtomic: '100000', feeMode: 'native_celo', status: 'confirmed' }),
+    })).toBe(0);
+    expect(order).toEqual(['warn', 'prompt']);
+    expect(warnings[0]).toContain('0.050000 USDC');
+    expect(json(outInflight)[0].inFlightWarning).toMatchObject({ inFlightAtomic: '50000', inFlightUsdc: '0.050000' });
   });
 });

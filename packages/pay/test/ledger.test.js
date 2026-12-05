@@ -300,6 +300,33 @@ describe('writePolicy() (Story 3.4)', () => {
     expect(ledger.events()).toHaveLength(events);
     expect(ledger.check(evaluate(input()))).toMatchObject({ result: 'ask' });
   });
+  it('restores the old file before ROLLBACK when COMMIT fails with SQLITE_BUSY under a concurrent reader lock', () => {
+    const { dir, ledger: seeded } = open();
+    const before = readFileSync(join(dir, 'policy.json'));
+    const events = seeded.events().length;
+    seeded.close();
+
+    // Open with short busyTimeoutMs so COMMIT fails quickly when blocked by a concurrent reader SHARED lock.
+    const writer = openLedger(dir, { now, busyTimeoutMs: 50 });
+    const reader = new DatabaseSync(join(dir, 'ledger.sqlite'));
+    try {
+      // Acquire SHARED lock on reader: BEGIN IMMEDIATE (RESERVED) + INSERT succeed, then COMMIT (EXCLUSIVE) fails SQLITE_BUSY!
+      reader.exec('BEGIN');
+      reader.prepare('SELECT count(*) FROM events').get();
+      const updated = bytes(policy({ caps: { perCallAtomic: '10000', dailyAtomic: '100000', totalAtomic: '100000' } }));
+      expect(() => writer.writePolicy({ wallet: WALLET, bytes: updated })).toThrow(/locked|busy/i);
+      reader.exec('ROLLBACK');
+
+      // policy.json MUST be restored to `before`, no temp files left behind, and ledger stays trusted.
+      expect(readFileSync(join(dir, 'policy.json'))).toEqual(before);
+      expect(readdirSync(dir).filter(name => name.startsWith('.policy-'))).toEqual([]);
+      expect(writer.events()).toHaveLength(events);
+      expect(writer.check(evaluate(input()))).toMatchObject({ result: 'ask' });
+    } finally {
+      try { reader.close(); } catch {}
+      writer.close();
+    }
+  });
   it('keeps no trusted copy for a hand-edited file', () => {
     const { dir, ledger } = open();
     const trusted = ledger.trustedPolicy();
@@ -497,6 +524,65 @@ describe('open and reopen', () => {
     expect(syncDeltaCheck).toHaveBeenCalledTimes(1);
     expect(syncDeltaSeen[0].paths).toEqual([journalPath]);
   });
+
+  it('Must-Fix #2 & AD-410: writePolicy never clobbers policy.json when BEGIN IMMEDIATE fails, supports sweeps, getPurchaseById, and recordApproval=false', () => {
+    const { dir, ledger } = open();
+    const policyFile = join(dir, 'policy.json');
+    const updatedBytes = bytes(policy({ caps: { perCallAtomic: '50000', dailyAtomic: '500000', totalAtomic: '2000000' } }));
+    // Open contender BEFORE blocker acquires BEGIN EXCLUSIVE so contender's writePolicy fails at BEGIN IMMEDIATE.
+    const contender = openLedger(dir, { now: () => NOW });
+    const blocker = new DatabaseSync(join(dir, 'ledger.sqlite'));
+    try {
+      blocker.exec('BEGIN EXCLUSIVE');
+      // Simulate the lock holder having written newer policy bytes before contender's writePolicy tries BEGIN IMMEDIATE.
+      writeFileSync(policyFile, updatedBytes, { mode: 0o600 });
+      expect(() => contender.writePolicy({ wallet: WALLET, bytes: bytes(policy({ caps: { perCallAtomic: '40000', dailyAtomic: '400000', totalAtomic: '1000000' } })) })).toThrow();
+    } finally {
+      try { blocker.exec('ROLLBACK'); } catch {}
+      blocker.close();
+      contender.close();
+    }
+    // Contender's pre-lock BEGIN IMMEDIATE failure MUST NOT clobber policy.json with stale bytes!
+    expect(readFileSync(policyFile)).toEqual(updatedBytes);
+
+    // Restore original policy on disk and test post-rename rollback inside tx (insertEvent trigger abort -> restores previous).
+    const originalBytes = bytes(policy());
+    writeFileSync(policyFile, originalBytes, { mode: 0o600 });
+    const faultDb = new DatabaseSync(join(dir, 'ledger.sqlite'));
+    faultDb.exec("CREATE TRIGGER abort_policy_event BEFORE INSERT ON events WHEN NEW.kind = 'policy_changed' BEGIN SELECT RAISE(ABORT, 'synthetic_abort'); END;");
+    faultDb.close();
+    expect(() => ledger.writePolicy({ wallet: WALLET, bytes: updatedBytes })).toThrow();
+    expect(readFileSync(policyFile)).toEqual(originalBytes);
+
+    // Tier 2 markSigned({ recordApproval: false }) + getPurchaseById (omits secrets/txHash) + logSweep/sweeps.
+    const d = details();
+    const { rowId } = ledger.reserve(evaluate(input()), record({ human: true }));
+    ledger.markSigned({
+      rowId, nonce: d.nonce, payTo: candidate().payTo, amount: '50000',
+      chainId: ROW.chainId, validAfter: '0', validBefore: d.validBefore, recordApproval: false,
+    }, recheck(ROWS));
+    expect(ledger.approvals(WALLET)).toEqual([]);
+    const txHash = `0x${'cd'.repeat(32)}`;
+    ledger.setOutcome('purchase-1', 'settled', txHash);
+    expect(ledger.inFlightAtomic(WALLET)).toBe('0');
+    const summary = ledger.getPurchaseById(WALLET, 'purchase-1');
+    expect(summary).toMatchObject({
+      purchaseId: 'purchase-1',
+      status: 'signed',
+      outcome: 'settled',
+      settled: true,
+      amountAtomic: '50000',
+    });
+    expect(JSON.stringify(summary)).not.toContain(txHash);
+    expect(JSON.stringify(summary)).not.toContain(d.nonce);
+
+    const sweepHash = `0x${'ab'.repeat(32)}`;
+    ledger.logSweep({ wallet: WALLET, chainId: 42220, toAddress: `0x${'4'.repeat(40)}`, amountAtomic: '123456', txHash: sweepHash, feeMode: 'cip64_usdc' });
+    expect(ledger.sweeps()).toMatchObject([{
+      wallet: WALLET, chain_id: 42220, to_address: `0x${'4'.repeat(40)}`, amount: '123456', tx_hash: sweepHash, fee_mode: 'cip64_usdc',
+    }]);
+    ledger.close();
+  }, 20_000);
 });
 
 describe('aigora-pay log', () => {

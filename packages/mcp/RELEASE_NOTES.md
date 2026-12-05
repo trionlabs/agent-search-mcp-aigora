@@ -1,3 +1,57 @@
+# @aigora/mcp 0.4.0 — universal Celo x402 payments, unified host bridge & wallet lifecycle (`Provisional AD-410`)
+
+Minor release bundling all unpublished `0.3.2` cross-OS/recovery hardenings plus `Provisional AD-410` universal
+Celo x402 v1/v2 support (`quote_service`, Tier 1 curated + Tier 2 standard x402), unified direct in-process
+host bridging, and burner lifecycle CLI commands (default `https://mcp.aigora.org/mcp` unchanged per `PRD M6.12`,
+zero runtime npm dependencies, zero `npm audit` vulnerabilities, 100% `checkJs` across `sdk`/`pay`/`mcp`, and
+`src/clientConfig.js`, historical `release/0.1.0.json`..`0.3.2.json`, and `apps/web` parity preserved):
+
+- **Unified bridge & direct `createPayHost` composition (`src/bridge.js`, `src/payServer.js`):**
+  - Eliminates the redundant in-process `InMemoryTransport` + `McpServer` hop by wiring `startPayBridge` directly
+    to `createPayHost` (`packages/pay/src/payHost.js`) through `startBridge({ localTools })` (~160 LOC composition
+    root importing concrete `packages/pay/src/{payHost,selection,signerClient}.js` modules with zero barrel hops);
+  - Expands `LOCAL_PAY_TOOLS` to all 4 reserved local payment tools (`wallet_status`, `quote_service`,
+    `buy_service`, `get_purchase`) with full anti-shadowing and non-forwarding fail-closed protection in BOTH
+    walletless and wallet-enabled modes;
+  - Fixes bridge lifecycle edge cases: cleans up `remoteOwnedIds`, `pendingToolsListIds`, `pendingInitializeIds`,
+    and `remotePending` on remote `notifications/cancelled`; guards all async error/reply paths with `if (closing)
+    return` so shutdown never emits spurious errors or stale replies; invokes `onClientInitialized` strictly when
+    remote `initialize` succeeds without error (or during admitted-host remote-outage degradation); and fails closed
+    without degrading on malformed remote JSON-RPC replies;
+- **Two-tier universal Celo x402 payments & lazy OS/file unlock (bundled from `@aigora/sdk` & `@aigora/pay`):**
+  - Adds `quote_service` (sends HTTP requests to probe direct URLs / catalog fallback endpoints without signing or
+    spending to inspect live price, network, payee, and approval tier; `readOnlyHint: false`, `destructiveHint` not
+    guaranteed);
+  - Supports **Tier 1 (`aigora_curated`)** Self-verified reviewed services (repeat auto-pay after first approval +
+    same-ID `aigora-private-get-v1` recovery) and **Tier 2 (`standard_x402`)** universal Celo USDC x402 v1/v2
+    endpoints (direct `url` + `maxAmountUsdc` or non-curated catalog fallback, SSRF-hardened DNS pinning, mandatory
+    `127.0.0.1` human approval with no-recovery banner on every call, never auto-paid, never written to `approvals`,
+    reporting `payment: "seller_reported"` and `paymentVerified: false` while keeping rows in-flight until expiry);
+  - Extends `get_purchase` with direct read-only ledger lookup by `purchaseId` alongside curated same-ID recovery,
+    and attaches `suggestedCycleId` (`x402:<service>:<purchaseId>`) to Layer B `feedbackPrompt`;
+  - Unifies lazy retryable unlock across BOTH OS keystores (macOS Keychain, Linux `secret-tool`, Windows DPAPI) and
+    `--keystore file` — zero startup unlock prompts at client `initialize`, unlocking only on first `buy_service`
+    after pre-unlock policy checks;
+- **Wallet lifecycle & CLI ergonomics (`src/cli.js`, `src/walletCli.js`, `src/initConfig.js`):**
+  - Adds `wallet retire [--force]` (requires zero USDC balance unless `--force`; clean zero-balance retire records
+    `closed`, archives `~/.aigora/pay` to `~/.aigora/pay-retired-<timestamp>`, and removes file/DPAPI keystores or
+    prints the exact OS keystore delete command; `--force` archives and keeps the keystore with
+    `keystorePreserved: true` for file/DPAPI or OS keychain until funds are swept/verified) and
+    `wallet sweep --to <0xAddress> [--amount <usdc>]` (transfers burner USDC via native CELO gas or Mainnet CIP-64
+    USDC `feeCurrency`, surfacing pre-prompt `inFlightWarning`, `status: "confirmed" | "submitted"`, `ledgerLogged`,
+    and `txHash` on revert/timeout when available), both guarded by the AD-15 runtime isolation check;
+  - Supports raising `wallet caps` back up to v1 hard ceilings (`$0.10`/`$1`/`$5`, `1..7` days, burst `5/60s`);
+  - Adds `init --client=all` to atomically merge/update all detected supported client configs (`claude-code`,
+    `cursor`, `claude-desktop`) independently without creating stray directories for uninstalled clients while
+    preserving frozen `src/clientConfig.js` and `apps/web` parity, and updates pinned next-step commands and
+    auto-pinning to `@aigora/mcp@0.4.0`.
+
+`release/0.4.0.json` qualifies this Node 24 tarball: its SHA-256, npm integrity, file allowlist, `< 3 MB`
+unpacked size, `dependencies: {}`, and the default MCP URL (`https://mcp.aigora.org/mcp`) the bundle connects
+to. `npm run verify:release` fails if any of them changes.
+
+---
+
 # @aigora/mcp 0.3.2 — cross-OS filesystem, x402 recovery & bridge reliability hardening
 
 Patch release building on `0.3.1` (default `https://mcp.aigora.org/mcp` unchanged per `PRD M6.12`, zero runtime

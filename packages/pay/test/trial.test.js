@@ -16,7 +16,8 @@ import { MAINNET as MAINNET_ROW, ROW, ROWS } from '../src/chain.js';
 import { wallet } from '../src/cli.js';
 import { payDir } from '../src/ledger.js';
 import { decide, fingerprint, readPolicy } from '../src/policy.js';
-import { createSelection, createServer, revalidator } from '../src/server.js';
+import { createServer } from '../src/server.js';
+import { createSelection, revalidator } from '../src/selection.js';
 import { createSigner } from '../src/signer.js';
 import SHIPPED from '../src/profiles.json' with { type: 'json' };
 import { NOW, TEST_KEY, WALLET, bytes, policy, schemaHash, seed, sha } from './helpers/fixtures.js';
@@ -40,12 +41,14 @@ describe('the Mainnet row (chain 42220, general <= 5 USDC burner)', () => {
         identityRegistry: deployment.addresses.identityRegistry, usdc: deployment.addresses.usdc, rpcUrl: celo.rpcUrls.default.http[0],
         mcpUrl: 'https://mcp.aigora.org/mcp', selfRegistry: deployment.addresses.selfAgentRegistry,
         facilitatorUrl: 'https://api.x402.celo.org',
+        usdcFeeAdapter: '0x2F25deB3848C207fc8E0c34035B3Ba7fC157602B',
       });
     } else {
       expect(MAINNET_ROW).toMatchObject({
         name: 'celo-mainnet', label: 'Celo Mainnet', chainId: 42220,
         rpcUrl: celo.rpcUrls.default.http[0], mcpUrl: 'https://mcp.aigora.org/mcp',
         facilitatorUrl: 'https://api.x402.celo.org',
+        usdcFeeAdapter: '0x2F25deB3848C207fc8E0c34035B3Ba7fC157602B',
       });
     }
     expect(MAINNET_ROW.usdc).toBe(CELO_MAINNET_USDC);
@@ -183,10 +186,9 @@ describe('buy_service on the Mainnet row', () => {
     const out = await client.callTool({ name: 'buy_service', arguments: { ...fixture.reference, input: { url: 'https://example.com/' } } });
     return { out: JSON.parse(out.content[0].text), fetchImpl, signer };
   }
-  it('refuses the live listing as Root observed it, with no seller call and no signature', async () => {
+  it('routes blank-version/blank-price external listings to Tier 2 (never Tier 1 auto-pay, never signing without browser approval)', async () => {
     const x = await serverFor(f => { f.profile.services[0].version = ''; f.profile.services[0].price_usdc = ''; });
-    expect(x.out).toEqual({ code: 'unknown_service' });
-    expect(x.fetchImpl).not.toHaveBeenCalled();
+    expect(x.out).toEqual({ code: 'challenge_transport_failed' });
     expect(x.signer.sign).not.toHaveBeenCalled();
   });
 });

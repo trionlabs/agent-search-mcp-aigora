@@ -485,6 +485,14 @@ export async function verifyReceiptFeedbackAttestation({
  * Routine <= $0.50 USDC calls that delivered cleanly never prompt (including $0.01 micro-calls).
  * Optional on-chain ReputationRegistry.giveFeedback or Merkle/IPFS anchor is strictly user-funded CELO (AD-188).
  */
+const buildLayerBPrompt = (reason) => ({
+  prompt: true,
+  reason,
+  thresholdAtomic: LAYER_B_HIGH_VALUE_THRESHOLD_ATOMIC.toString(),
+  anchorFunding: 'user_funded_celo_only',
+  optionalTool: 'give_feedback_intent',
+});
+
 export function evaluateLayerBFeedbackPrompt({
   amountAtomic,
   delivered = true,
@@ -497,32 +505,8 @@ export function evaluateLayerBFeedbackPrompt({
   } catch {
     return { prompt: false, reason: null };
   }
-  if (failed === true || delivered === false) {
-    return {
-      prompt: true,
-      reason: 'execution_failure',
-      thresholdAtomic: LAYER_B_HIGH_VALUE_THRESHOLD_ATOMIC.toString(),
-      anchorFunding: 'user_funded_celo_only',
-      optionalTool: 'give_feedback_intent',
-    };
-  }
-  if (lowConfidence === true) {
-    return {
-      prompt: true,
-      reason: 'low_confidence',
-      thresholdAtomic: LAYER_B_HIGH_VALUE_THRESHOLD_ATOMIC.toString(),
-      anchorFunding: 'user_funded_celo_only',
-      optionalTool: 'give_feedback_intent',
-    };
-  }
-  if (amount > LAYER_B_HIGH_VALUE_THRESHOLD_ATOMIC) {
-    return {
-      prompt: true,
-      reason: 'high_value',
-      thresholdAtomic: LAYER_B_HIGH_VALUE_THRESHOLD_ATOMIC.toString(),
-      anchorFunding: 'user_funded_celo_only',
-      optionalTool: 'give_feedback_intent',
-    };
-  }
+  if (failed === true || delivered === false) return buildLayerBPrompt('execution_failure');
+  if (lowConfidence === true) return buildLayerBPrompt('low_confidence');
+  if (amount > LAYER_B_HIGH_VALUE_THRESHOLD_ATOMIC) return buildLayerBPrompt('high_value');
   return { prompt: false, reason: null };
 }

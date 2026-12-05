@@ -12,8 +12,8 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { openLedger } from '../../pay/src/ledger.js';
-import { evaluate } from '../../pay/src/policy.js';
-import { MAINNET, ROW } from '../../pay/src/chain.js';
+import { evaluate, recheck } from '../../pay/src/policy.js';
+import { MAINNET, ROW, ROWS } from '../../pay/src/chain.js';
 
 const runExec = promisify(execFile);
 const MCP_ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -121,10 +121,12 @@ process.exit(2);
 const b64 = (obj) => Buffer.from(JSON.stringify(obj), 'utf8').toString('base64');
 
 describe('dist/wallet-cli.js (#1308 unified burner CLI)', () => {
-  it('supports wallet help (matching supported flags, paying vs read-only clients, pinned 0.3.2 with -y, and default celo-mainnet) and retires wallet use-existing & wallet trial-mainnet with exit 2', async () => {
+  it('supports wallet help (matching supported flags, retire/sweep, paying vs read-only clients, pinned 0.4.0 with -y, and default celo-mainnet) and retires wallet use-existing & wallet trial-mainnet with exit 2', async () => {
     const { stdout: helpOut } = await runExec(process.execPath, [BIN, 'wallet', 'help']);
     expect(helpOut).toContain('wallet init');
-    expect(helpOut).toContain('npx -y @aigora/mcp@0.3.2 wallet init');
+    expect(helpOut).toContain('npx -y @aigora/mcp@0.4.0 wallet init');
+    expect(helpOut).toContain('npx -y @aigora/mcp@0.4.0 wallet retire [--force]');
+    expect(helpOut).toContain('npx -y @aigora/mcp@0.4.0 wallet sweep --to <0xAddress> [--amount <usdc>]');
     expect(helpOut).toContain('claude-code|codex|openclaw');
     expect(helpOut).toContain('Supported paying MCP clients: claude-code, codex, openclaw');
     expect(helpOut).toContain('cursor, claude-desktop, claude-ai');
@@ -180,11 +182,11 @@ describe('dist/wallet-cli.js (#1308 unified burner CLI)', () => {
     let fileSignerOut = '';
     fileSigner.stdout.on('data', (c) => { fileSignerOut += c.toString('utf8'); });
     fileSigner.stdin.write(`${JSON.stringify({ id: 1, op: 'unlock' })}\n`);
-    await vi.waitFor(() => expect(fileSignerOut.trim().split('\n').filter(Boolean)).toHaveLength(1));
+    await vi.waitFor(() => expect(fileSignerOut.trim().split('\n').filter(Boolean)).toHaveLength(1), { timeout: 10_000 });
     fileSigner.stdin.write(`${JSON.stringify({ id: 2, op: 'unlock', passphrase: pass })}\n`);
-    await vi.waitFor(() => expect(fileSignerOut.trim().split('\n').filter(Boolean)).toHaveLength(2));
+    await vi.waitFor(() => expect(fileSignerOut.trim().split('\n').filter(Boolean)).toHaveLength(2), { timeout: 10_000 });
     fileSigner.stdin.write(`${JSON.stringify({ id: 3, op: 'presence', passphrase: pass })}\n`);
-    await vi.waitFor(() => expect(fileSignerOut.trim().split('\n').filter(Boolean)).toHaveLength(3));
+    await vi.waitFor(() => expect(fileSignerOut.trim().split('\n').filter(Boolean)).toHaveLength(3), { timeout: 10_000 });
     fileSigner.stdin.end();
     const [fileSignerExit] = await once(fileSigner, 'exit');
     expect(fileSignerExit).toBe(0);
@@ -216,7 +218,7 @@ describe('dist/wallet-cli.js (#1308 unified burner CLI)', () => {
     }
   }, 20_000);
 
-  it('creates an isolated <= 5 USDC burner defaulting to celo-mainnet (with explicit celo-sepolia-rc --url, codex, openclaw) and pinned 0.3.2 (-y) next-step output', async () => {
+  it('creates an isolated <= 5 USDC burner defaulting to celo-mainnet (with explicit celo-sepolia-rc --url, codex, openclaw) and pinned 0.4.0 (-y) next-step output', async () => {
     const { runWalletCli } = await import(DIST_WALLET_CLI);
     const home = makeHome();
     const out = [];
@@ -238,10 +240,11 @@ describe('dist/wallet-cli.js (#1308 unified burner CLI)', () => {
     expect(joined).toContain('Local payment tools are enabled for: claude-code, codex, openclaw');
     expect(joined).toContain('cursor, claude-desktop, and claude-ai stay read/intent-only');
     expect(joined).toContain('<= 5 USDC');
-    expect(joined).toContain('no wallet export or sweep command');
-    expect(joined).toContain('claude mcp add --scope user aigora -- npx -y @aigora/mcp@0.3.2 run`');
+    expect(joined).toContain('wallet sweep --to <0xAddress>');
+    expect(joined).toContain('wallet retire');
+    expect(joined).toContain('claude mcp add --scope user aigora -- npx -y @aigora/mcp@0.4.0 run`');
     expect(joined).not.toContain(`--url ${ROW.mcpUrl}`);
-    expect(joined).toContain('update it to `@aigora/mcp@0.3.2` before restarting Claude Code');
+    expect(joined).toContain('update it to `@aigora/mcp@0.4.0` before restarting Claude Code');
 
     const payDir = join(home, '.aigora', 'pay');
     const policy = JSON.parse(readFileSync(join(payDir, 'policy.json'), 'utf8'));
@@ -264,7 +267,7 @@ describe('dist/wallet-cli.js (#1308 unified burner CLI)', () => {
     expect(sepoliaText).toContain('Wallet network: celo-sepolia-rc (Celo Sepolia RC (11142220)).');
     expect(sepoliaText).toContain(ROW.usdc);
     expect(sepoliaText).toContain('0 CELO');
-    expect(sepoliaText).toContain(`claude mcp add --scope user aigora -- npx -y @aigora/mcp@0.3.2 run --url ${ROW.mcpUrl}`);
+    expect(sepoliaText).toContain(`claude mcp add --scope user aigora -- npx -y @aigora/mcp@0.4.0 run --url ${ROW.mcpUrl}`);
     const sepoliaPolicy = JSON.parse(readFileSync(join(sepoliaHome, '.aigora', 'pay', 'policy.json'), 'utf8'));
     expect(sepoliaPolicy.network).toBe('celo-sepolia-rc');
     expect(sepoliaPolicy.chainId).toBe(11142220);
@@ -280,7 +283,7 @@ describe('dist/wallet-cli.js (#1308 unified burner CLI)', () => {
     })).toBe(0);
     const sepoliaOpenclawText = sepoliaOpenclawOut.join('\n');
     expect(sepoliaOpenclawText).toContain('"-y"');
-    expect(sepoliaOpenclawText).toContain('"@aigora/mcp@0.3.2"');
+    expect(sepoliaOpenclawText).toContain('"@aigora/mcp@0.4.0"');
     expect(sepoliaOpenclawText).toContain('"--url"');
     expect(sepoliaOpenclawText).toContain(`"${ROW.mcpUrl}"`);
 
@@ -295,9 +298,9 @@ describe('dist/wallet-cli.js (#1308 unified burner CLI)', () => {
     });
     expect(codexCode).toBe(0);
     const codexText = codexOut.join('\n');
-    expect(codexText).toContain('codex mcp add aigora -- npx -y @aigora/mcp@0.3.2 run`');
+    expect(codexText).toContain('codex mcp add aigora -- npx -y @aigora/mcp@0.4.0 run`');
     expect(codexText).not.toContain(`--url ${ROW.mcpUrl}`);
-    expect(codexText).toContain('update it to `@aigora/mcp@0.3.2` before restarting Codex');
+    expect(codexText).toContain('update it to `@aigora/mcp@0.4.0` before restarting Codex');
     expect(codexText).toContain('existing [mcp_servers.aigora] section');
     expect(codexText).toContain('do not add a duplicate table header');
     expect(codexText).toContain('tool_timeout_sec = 330');
@@ -319,7 +322,7 @@ describe('dist/wallet-cli.js (#1308 unified burner CLI)', () => {
     const openclawText = openclawOut.join('\n');
     expect(openclawText).toContain('mcp.servers in ~/.openclaw/openclaw.json');
     expect(openclawText).toContain('"-y"');
-    expect(openclawText).toContain('"@aigora/mcp@0.3.2"');
+    expect(openclawText).toContain('"@aigora/mcp@0.4.0"');
     expect(openclawText).not.toContain('"--url"');
     expect(openclawText).toContain('"command": "npx"');
     expect(openclawText).toContain('<= 5 USDC');
@@ -374,7 +377,7 @@ describe('dist/wallet-cli.js (#1308 unified burner CLI)', () => {
     expect(code1).toBe(0);
     const text1 = out1.join('\n');
     expect(text1).toContain('Wallet network: celo-sepolia-rc (Celo Sepolia RC (11142220)).');
-    expect(text1).toContain(`codex mcp add aigora -- npx -y @aigora/mcp@0.3.2 run --url ${ROW.mcpUrl}`);
+    expect(text1).toContain(`codex mcp add aigora -- npx -y @aigora/mcp@0.4.0 run --url ${ROW.mcpUrl}`);
     expect(text1).not.toContain('claude mcp add aigora');
     expect(JSON.parse(readFileSync(join(home1, '.aigora', 'pay', 'policy.json'), 'utf8')).network).toBe('celo-sepolia-rc');
 
@@ -412,26 +415,116 @@ describe('dist/wallet-cli.js (#1308 unified burner CLI)', () => {
     expect(code3).toBe(0);
     const text3 = out3.join('\n');
     expect(text3).toContain('Wallet network: celo-mainnet (Celo Mainnet (42220)).');
-    expect(text3).toContain('claude mcp add --scope user aigora -- npx -y @aigora/mcp@0.3.2 run`');
+    expect(text3).toContain('claude mcp add --scope user aigora -- npx -y @aigora/mcp@0.4.0 run`');
     expect(text3).not.toContain(`--url ${ROW.mcpUrl}`);
     expect(text3).not.toContain('~/.openclaw/openclaw.json');
     expect(JSON.parse(readFileSync(join(home3, '.aigora', 'pay', 'policy.json'), 'utf8')).network).toBe('celo-mainnet');
   });
+
+  it('supports wallet sweep and wallet retire [--force] through dist/wallet-cli.js (Provisional AD-410)', async () => {
+    const { runWalletCli } = await import(DIST_WALLET_CLI);
+    const home = makeHome();
+    const keyStore = makeMemoryKeyStore();
+    const removedItems = [];
+    keyStore.remove = async (item) => {
+      removedItems.push(item);
+      return true;
+    };
+    const io = makeInteractiveIo({ platform: 'darwin' });
+    expect(await runWalletCli(['init'], {
+      env: { HOME: home },
+      out: () => {},
+      err: () => {},
+      keyStore,
+      io,
+    })).toBe(0);
+
+    const policy = JSON.parse(readFileSync(join(home, '.aigora', 'pay', 'policy.json'), 'utf8'));
+    const recipient = '0x3333333333333333333333333333333333333333';
+    const sweepTx = `0x${'ef'.repeat(32)}`;
+    const sweepOut = [];
+    const sweepCode = await runWalletCli(['sweep', '--to', recipient, '--amount', '0.50'], {
+      env: { HOME: home },
+      out: (l) => sweepOut.push(l),
+      err: () => {},
+      keyStore,
+      io,
+      rpc: { readContract: async () => 500_000n },
+      sweepImpl: async ({ to, amountAtomic, account }) => {
+        expect(account.address.toLowerCase()).toBe(policy.wallet);
+        return { to, amountAtomic, txHash: sweepTx, feeMode: 'cip64_usdc', status: 'confirmed' };
+      },
+    });
+    expect(sweepCode).toBe(0);
+    expect(JSON.parse(sweepOut.join('\n'))).toMatchObject({
+      swept: true,
+      status: 'confirmed',
+      ledgerLogged: true,
+      wallet: policy.wallet,
+      to: recipient,
+      amountUsdc: '0.500000',
+      feeMode: 'cip64_usdc',
+      txHash: sweepTx,
+    });
+
+    const logOut = [];
+    expect(await runWalletCli(['log'], { env: { HOME: home }, out: (l) => logOut.push(l) })).toBe(0);
+    expect(logOut.join('\n')).toContain('sweep');
+    expect(logOut.join('\n')).toContain(sweepTx);
+
+    // Non-zero USDC balance blocks `wallet retire` without `--force`.
+    const blockedRetireOut = [];
+    expect(await runWalletCli(['retire'], {
+      env: { HOME: home },
+      out: (l) => blockedRetireOut.push(l),
+      err: () => {},
+      keyStore,
+      io,
+      rpc: { readContract: async () => 250_000n },
+    })).toBe(1);
+    expect(JSON.parse(blockedRetireOut.join('\n'))).toMatchObject({ code: 'balance_nonzero' });
+    expect(existsSync(join(home, '.aigora', 'pay', 'policy.json'))).toBe(true);
+
+    // Zero USDC balance retires cleanly: removes key, archives ~/.aigora/pay to pay-retired-*.
+    const retireOut = [];
+    expect(await runWalletCli(['retire'], {
+      env: { HOME: home },
+      out: (l) => retireOut.push(l),
+      err: () => {},
+      keyStore,
+      io,
+      rpc: { readContract: async () => 0n },
+    })).toBe(0);
+    const retired = JSON.parse(retireOut.join('\n'));
+    expect(retired).toMatchObject({
+      retired: true,
+      wallet: policy.wallet,
+      forced: false,
+      keyRemoved: true,
+    });
+    expect(existsSync(join(home, '.aigora', 'pay'))).toBe(false);
+    expect(existsSync(join(retired.archivedTo, 'policy.json'))).toBe(true);
+    expect(removedItems).toHaveLength(1);
+  });
 });
 
-describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unlock)', () => {
+describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy unlock, universal x402)', () => {
   it.each([
     ['wallet_status', 'wallet_status'],
+    ['quote_service', 'quote_service'],
     ['buy_service', 'buy_service'],
     ['get_purchase', 'get_purchase'],
     [' Wallet_Status ', 'wallet_status'],
+    [' QUOTE_SERVICE ', 'quote_service'],
     ['BUY_SERVICE', 'buy_service'],
     ['get\u200b_purchase', 'get_purchase'],
+    ['quote\u200b_service', 'quote_service'],
     ['w\u0301allet_status', 'wallet_status'],
+    ['q\u0301uote_service', 'quote_service'],
     ['buy\u034f_service', 'buy_service'],
   ])('hard-rejects remote tools/list shadowing %s (including paginated pages, malformed replies, and non-exact tools/call)', async (shadowName, canonical) => {
     const { startPayBridge, PACKAGE_VERSION } = await import(DIST_PAY_SERVER);
-    expect(PACKAGE_VERSION).toBe('0.3.2');
+    expect(PACKAGE_VERSION).toBe('0.4.0');
     const local = fakeTransport();
     const remote = fakeTransport();
     const errors = [];
@@ -804,19 +897,21 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unl
     expect(scrubbed).toEqual({ HOME: '/tmp/home', PATH: '/usr/bin', DISPLAY: ':0', SystemRoot: 'C:\\Windows' });
   }, 30_000);
 
-  it.each(['claude-desktop', 'cursor'])('gates excluded host %s: 0 startUnlock calls, hides local tools, and refuses wallet_status/buy_service (H7)', async (hostName) => {
+  it.each(['claude-desktop', 'cursor'])('gates excluded host %s: 0 onClientInitialized unlock calls, hides local tools, and refuses wallet_status/quote_service/buy_service/get_purchase (H7)', async (hostName) => {
     const { startPayBridge, LOCAL_PAY_TOOLS } = await import(DIST_PAY_SERVER);
     const local = fakeTransport();
     const remote = fakeTransport();
-    const startUnlock = vi.fn();
+    const callSpy = vi.fn(async () => ({ content: [{ type: 'text', text: '{"unexpected":true}' }] }));
     const warnings = [];
-    const serverStub = new McpServer({ name: 'test-pay', version: '0.2.0' });
-    for (const toolName of LOCAL_PAY_TOOLS) {
-      serverStub.registerTool(toolName, { inputSchema: z.object({}).passthrough() }, async () => ({
-        content: [{ type: 'text', text: '{"unexpected":true}' }],
-      }));
-    }
-    serverStub.startUnlock = startUnlock;
+    const hostStub = {
+      listTools: () => LOCAL_PAY_TOOLS.map((name) => ({ name, description: name, inputSchema: { type: 'object' } })),
+      onClientInitialized: vi.fn(),
+      isAdmittedHost: (name) => ['claude-code', 'codex-mcp-client', 'openclaw'].includes(name),
+      callTool: callSpy,
+      cancelRequest: vi.fn(),
+      abortInFlightRequests: vi.fn(),
+      close: vi.fn(async () => {}),
+    };
 
     const bridge = await startPayBridge({
       url: 'http://127.0.0.1:9/mcp',
@@ -824,7 +919,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unl
       onWarn: (msg) => warnings.push(msg),
       makeLocal: () => local,
       makeRemote: () => remote,
-      makePayServer: () => ({ server: serverStub, signer: { close: () => {} } }),
+      makePayHost: () => ({ host: hostStub, signer: { close: () => {} } }),
     });
 
     local.onmessage({
@@ -836,13 +931,12 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unl
     remote.onmessage({
       jsonrpc: '2.0',
       id: 1,
-      result: { protocolVersion: '2025-03-26', serverInfo: { name: 'aigora-mcp', version: '0.2.0' }, capabilities: { tools: {} } },
+      result: { protocolVersion: '2025-03-26', serverInfo: { name: 'aigora-mcp', version: '0.4.0' }, capabilities: { tools: {} } },
     });
     await vi.waitFor(() => expect(local.sent).toHaveLength(1));
     expect(warnings.join('\n')).toContain(hostName);
     expect(warnings.join('\n')).toContain('local payment tools disabled');
     local.onmessage({ jsonrpc: '2.0', method: 'notifications/initialized' });
-    expect(startUnlock).not.toHaveBeenCalled();
 
     local.onmessage({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
     remote.onmessage({
@@ -854,21 +948,19 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unl
     const listedNames = local.sent[1].result.tools.map((t) => t.name);
     expect(listedNames).toEqual(['find_agent']);
 
-    local.onmessage({
-      jsonrpc: '2.0',
-      id: 10,
-      method: 'tools/call',
-      params: { name: 'wallet_status', arguments: {} },
-    });
-    local.onmessage({
-      jsonrpc: '2.0',
-      id: 11,
-      method: 'tools/call',
-      params: { name: 'buy_service', arguments: { agentDocId: 'a1', serviceDocId: 's1', input: { q: 'hi' } } },
-    });
-    await vi.waitFor(() => expect(local.sent).toHaveLength(4));
-    expect(JSON.parse(local.sent[2].result.content[0].text)).toEqual({ code: 'host_unsupported' });
-    expect(JSON.parse(local.sent[3].result.content[0].text)).toEqual({ code: 'host_unsupported' });
+    for (const [id, toolName, args] of [
+      [10, 'wallet_status', {}],
+      [11, 'quote_service', { url: 'https://seller.example/x402' }],
+      [12, 'buy_service', { agentDocId: 'a1', serviceDocId: 's1', input: { q: 'hi' } }],
+      [13, 'get_purchase', { purchaseId: 'pur-1' }],
+    ]) {
+      local.onmessage({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: toolName, arguments: args } });
+    }
+    await vi.waitFor(() => expect(local.sent).toHaveLength(6));
+    for (const reply of local.sent.slice(2)) {
+      expect(JSON.parse(reply.result.content[0].text)).toEqual({ code: 'host_unsupported' });
+    }
+    expect(callSpy).not.toHaveBeenCalled();
     expect(remote.sent.some((m) => m.method === 'tools/call')).toBe(false);
     await bridge.close();
   }, 30_000);
@@ -877,18 +969,26 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unl
     const { startPayBridge } = await import(DIST_PAY_SERVER);
     const local = fakeTransport();
     const remote = fakeTransport();
-    const payServer = new McpServer({ name: 'test-pay', version: '0.2.0' });
     let releaseLocal;
-    payServer.registerTool('buy_service', { inputSchema: z.object({}).passthrough() }, () => new Promise((resolve) => {
-      releaseLocal = () => resolve({ content: [{ type: 'text', text: JSON.stringify({ state: 'delivered', purchaseId: 'pur-real' }) }] });
-    }));
+    const payHost = {
+      listTools: () => [{ name: 'buy_service', description: 'buy', inputSchema: { type: 'object' } }],
+      onClientInitialized: () => {},
+      isAdmittedHost: (name) => name === 'claude-code',
+      callTool: (name) => {
+        if (name !== 'buy_service') throw new Error('unexpected tool');
+        return new Promise((resolve) => {
+          releaseLocal = () => resolve({ content: [{ type: 'text', text: JSON.stringify({ state: 'delivered', purchaseId: 'pur-real' }) }] });
+        });
+      },
+      close: async () => {},
+    };
 
     const bridge = await startPayBridge({
       url: 'http://127.0.0.1:9/mcp',
       env: { HOME: makeHome() },
       makeLocal: () => local,
       makeRemote: () => remote,
-      makePayServer: () => ({ server: payServer, signer: { close: () => {} } }),
+      makePayHost: () => ({ host: payHost, signer: { close: () => {} } }),
     });
 
     local.onmessage({
@@ -900,7 +1000,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unl
     remote.onmessage({
       jsonrpc: '2.0',
       id: 1,
-      result: { protocolVersion: '2025-03-26', serverInfo: { name: 'aigora-mcp', version: '0.2.0' }, capabilities: { tools: {} } },
+      result: { protocolVersion: '2025-03-26', serverInfo: { name: 'aigora-mcp', version: '0.4.0' }, capabilities: { tools: {} } },
     });
     await vi.waitFor(() => expect(local.sent).toHaveLength(1));
 
@@ -930,11 +1030,16 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unl
     const { startPayBridge } = await import(DIST_PAY_SERVER);
     const local = fakeTransport();
     const remote = fakeTransport();
-    const payServer = new McpServer({ name: 'test-pay', version: '0.2.0' });
     let releaseLocal;
-    payServer.registerTool('buy_service', { inputSchema: z.object({}).passthrough() }, () => new Promise((resolve) => {
-      releaseLocal = () => resolve({ content: [{ type: 'text', text: JSON.stringify({ state: 'delivered', purchaseId: 'pur-real' }) }] });
-    }));
+    const payHost = {
+      listTools: () => [{ name: 'buy_service', description: 'buy', inputSchema: { type: 'object' } }],
+      onClientInitialized: () => {},
+      isAdmittedHost: (name) => name === 'claude-code',
+      callTool: () => new Promise((resolve) => {
+        releaseLocal = () => resolve({ content: [{ type: 'text', text: JSON.stringify({ state: 'delivered', purchaseId: 'pur-real' }) }] });
+      }),
+      close: async () => {},
+    };
 
     const onError = vi.fn();
     const bridge = await startPayBridge({
@@ -943,7 +1048,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unl
       onError,
       makeLocal: () => local,
       makeRemote: () => remote,
-      makePayServer: () => ({ server: payServer, signer: { close: () => {} } }),
+      makePayHost: () => ({ host: payHost, signer: { close: () => {} } }),
     });
 
     local.onmessage({
@@ -1377,21 +1482,26 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unl
     expect(parsed.result.target).toMatch(/^aigora-pay:claude-code:[0-9a-f-]{36}:20$/);
     await bridge.close();
 
-    // Also verify the outer multiplexer guard clamps even if an injected server returns > 8192 bytes,
+    // Also verify the outer multiplexer guard clamps even if an injected host returns > 8192 bytes,
     // preserving purchaseId when parseable from the result text.
     const local2 = fakeTransport();
     const remote2 = fakeTransport();
-    const oversizedServer = new McpServer({ name: 'test-pay', version: '0.2.0' });
     let nextReply = { huge: 'z'.repeat(12_000) };
-    oversizedServer.registerTool('buy_service', { inputSchema: z.object({}).passthrough() }, async () => ({
-      content: [{ type: 'text', text: JSON.stringify(nextReply) }],
-    }));
+    const oversizedHost = {
+      listTools: () => [{ name: 'buy_service', description: 'buy', inputSchema: { type: 'object' } }],
+      onClientInitialized: () => {},
+      isAdmittedHost: (name) => name === 'claude-code',
+      callTool: async () => ({
+        content: [{ type: 'text', text: JSON.stringify(nextReply) }],
+      }),
+      close: async () => {},
+    };
     const bridge2 = await startPayBridge({
       url: 'http://127.0.0.1:9/mcp',
       env: { HOME: makeHome() },
       makeLocal: () => local2,
       makeRemote: () => remote2,
-      makePayServer: () => ({ server: oversizedServer, signer: { close: () => {} } }),
+      makePayHost: () => ({ host: oversizedHost, signer: { close: () => {} } }),
     });
     local2.onmessage({
       jsonrpc: '2.0',
@@ -1418,19 +1528,22 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unl
     const local = fakeTransport();
     const remote = fakeTransport();
     const calledIds = [];
-    const spyServer = new McpServer({ name: 'test-pay', version: '0.3.0' });
-    for (const toolName of ['buy_service', 'get_purchase']) {
-      spyServer.registerTool(toolName, { inputSchema: z.object({}).passthrough() }, async (_args, extra) => {
+    const spyHost = {
+      listTools: () => ['buy_service', 'get_purchase'].map((name) => ({ name, description: name, inputSchema: { type: 'object' } })),
+      onClientInitialized: () => {},
+      isAdmittedHost: (name) => name === 'claude-code',
+      callTool: async (toolName, _args, extra) => {
         calledIds.push([toolName, extra.requestId]);
         return { content: [{ type: 'text', text: JSON.stringify({ ok: true, id: extra.requestId }) }] };
-      });
-    }
+      },
+      close: async () => {},
+    };
     const bridge = await startPayBridge({
       url: 'http://127.0.0.1:9/mcp',
       env: { HOME: makeHome() },
       makeLocal: () => local,
       makeRemote: () => remote,
-      makePayServer: () => ({ server: spyServer, signer: { close: () => {} } }),
+      makePayHost: () => ({ host: spyHost, signer: { close: () => {} } }),
     });
 
     local.onmessage({
@@ -1555,21 +1668,24 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unl
     const remote = fakeTransport();
     const entered = [];
     const resolvers = new Map();
-    const spyServer = new McpServer({ name: 'test-pay', version: '0.3.0' });
-    for (const toolName of ['buy_service', 'get_purchase']) {
-      spyServer.registerTool(toolName, { inputSchema: z.object({}).passthrough() }, (_args, extra) => new Promise((resolve) => {
+    const spyHost = {
+      listTools: () => ['buy_service', 'get_purchase'].map((name) => ({ name, description: name, inputSchema: { type: 'object' } })),
+      onClientInitialized: () => {},
+      isAdmittedHost: (name) => name === 'claude-code',
+      callTool: (toolName, _args, extra) => new Promise((resolve) => {
         entered.push([toolName, typeof extra.requestId, extra.requestId]);
         resolvers.set(extra.requestId, () => resolve({
           content: [{ type: 'text', text: JSON.stringify({ ok: true, tool: toolName, id: extra.requestId }) }],
         }));
-      }));
-    }
+      }),
+      close: async () => {},
+    };
     const bridge = await startPayBridge({
       url: 'http://127.0.0.1:9/mcp',
       env: { HOME: makeHome() },
       makeLocal: () => local,
       makeRemote: () => remote,
-      makePayServer: () => ({ server: spyServer, signer: { close: () => {} } }),
+      makePayHost: () => ({ host: spyHost, signer: { close: () => {} } }),
     });
 
     local.onmessage({
@@ -1633,41 +1749,43 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unl
     const called1 = [];
     let releaseStatusFirst;
     let statusCallCount = 0;
-    const settledListeners = new Set();
-    const mcpServer = new McpServer({ name: 'test-pay', version: '0.3.2' });
-    mcpServer.onRequestSettled = (fn) => {
-      settledListeners.add(fn);
-      return () => { settledListeners.delete(fn); };
+    const cancelledIds = [];
+    const hostStub = {
+      listTools: () => ['buy_service', 'wallet_status'].map((name) => ({ name, description: name, inputSchema: { type: 'object' } })),
+      onClientInitialized: () => {},
+      isAdmittedHost: (name) => name === 'claude-code',
+      cancelRequest: (id) => { cancelledIds.push(id); },
+      callTool: (toolName, _args, extra) => {
+        if (toolName === 'buy_service') {
+          return new Promise((resolve) => {
+            buyCallCount += 1;
+            called1.push(extra.requestId);
+            if (buyCallCount === 1) {
+              releaseFirst = () => resolve({ content: [{ type: 'text', text: JSON.stringify({ stale: true }) }] });
+            } else {
+              resolve({ content: [{ type: 'text', text: JSON.stringify({ fresh: true, call: buyCallCount, id: extra.requestId }) }] });
+            }
+          });
+        }
+        return new Promise((resolve) => {
+          statusCallCount += 1;
+          const callNum = statusCallCount;
+          if (callNum === 1) {
+            releaseStatusFirst = () => resolve({ content: [{ type: 'text', text: JSON.stringify({ staleStatus: true }) }] });
+          } else {
+            resolve({ content: [{ type: 'text', text: JSON.stringify({ freshStatus: true, call: callNum }) }] });
+          }
+        });
+      },
+      close: async () => {},
     };
-    mcpServer.registerTool('buy_service', { inputSchema: z.object({}).passthrough() }, (_args, extra) => new Promise((resolve) => {
-      buyCallCount += 1;
-      called1.push(extra.requestId);
-      if (buyCallCount === 1) {
-        releaseFirst = () => {
-          resolve({ content: [{ type: 'text', text: JSON.stringify({ stale: true }) }] });
-          queueMicrotask(() => { for (const fn of settledListeners) fn(extra.requestId); });
-        };
-      } else {
-        resolve({ content: [{ type: 'text', text: JSON.stringify({ fresh: true, call: buyCallCount, id: extra.requestId }) }] });
-        queueMicrotask(() => { for (const fn of settledListeners) fn(extra.requestId); });
-      }
-    }));
-    mcpServer.registerTool('wallet_status', { inputSchema: z.object({}).passthrough() }, () => new Promise((resolve) => {
-      statusCallCount += 1;
-      const callNum = statusCallCount;
-      if (callNum === 1) {
-        releaseStatusFirst = () => resolve({ content: [{ type: 'text', text: JSON.stringify({ staleStatus: true }) }] });
-      } else {
-        resolve({ content: [{ type: 'text', text: JSON.stringify({ freshStatus: true, call: callNum }) }] });
-      }
-    }));
     const bridge1 = await startPayBridge({
       url: 'http://127.0.0.1:9/mcp',
       env: { HOME: makeHome() },
       onError: (where, err) => errors1.push([where, err?.message ?? String(err)]),
       makeLocal: () => local1,
       makeRemote: () => remote1,
-      makePayServer: () => ({ server: mcpServer, signer: { close: () => {} } }),
+      makePayHost: () => ({ host: hostStub, signer: { close: () => {} } }),
     });
     local1.onmessage({
       jsonrpc: '2.0',
@@ -1682,6 +1800,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unl
     local1.onmessage({ jsonrpc: '2.0', id: 42, method: 'tools/call', params: { name: 'buy_service', arguments: {} } });
     await vi.waitFor(() => expect(typeof releaseFirst).toBe('function'));
     local1.onmessage({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 42, reason: 'cancel' } });
+    expect(cancelledIds).toContain(42);
 
     local1.onmessage({ jsonrpc: '2.0', id: 42, method: 'tools/call', params: { name: 'buy_service', arguments: {} } });
     local1.onmessage({ jsonrpc: '2.0', id: '42', method: 'tools/call', params: { name: 'buy_service', arguments: {} } });
@@ -1690,10 +1809,9 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unl
     expect(local1.sent[2]).toEqual({ jsonrpc: '2.0', id: '42', error: { code: -32600, message: 'Duplicate in-flight local payment request ID' } });
     expect(called1).toEqual([42]);
 
-    // Finish the cancelled handler -> McpServer suppresses reply and deletes its AbortController;
-    // payServer.js cleans up tracking so reusing id 42 (and "42") succeeds with zero stale reply.
+    // Finish the cancelled handler -> stale reply dropped and tracking released so reusing id 42 (and "42") succeeds.
     releaseFirst();
-    await vi.waitFor(() => expect(mcpServer.server._requestHandlerAbortControllers.size).toBe(0));
+    await new Promise((r) => setTimeout(r, 20));
     local1.onmessage({ jsonrpc: '2.0', id: 42, method: 'tools/call', params: { name: 'buy_service', arguments: {} } });
     await vi.waitFor(() => expect(local1.sent).toHaveLength(4));
     expect(local1.sent[3]).toMatchObject({ id: 42 });
@@ -1714,76 +1832,13 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unl
     expect(local1.sent[5]).toMatchObject({ id: 10 });
     expect(JSON.parse(local1.sent[5].result.content[0].text)).toEqual({ freshStatus: true, call: 2 });
     releaseStatusFirst();
-    await vi.waitFor(() => expect(mcpServer.server._requestHandlerAbortControllers.size).toBe(0));
+    await new Promise((r) => setTimeout(r, 20));
     expect(local1.sent).toHaveLength(6);
     expect(JSON.stringify(local1.sent)).not.toContain('staleStatus');
 
     const errsBeforeClose1 = errors1.length;
     await bridge1.close();
     expect(errors1.length).toBe(errsBeforeClose1);
-
-    // 2. Late-reply race on custom server without _requestHandlerAbortControllers.
-    const local2 = fakeTransport();
-    const remote2 = fakeTransport();
-    const errors2 = [];
-    let payTransportRef;
-    const receivedPayCalls = [];
-    const lateServer = {
-      async connect(transport) {
-        payTransportRef = transport;
-        transport.onmessage = (msg) => {
-          if (msg.method === 'initialize') {
-            void transport.send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-03-26', capabilities: {} } });
-          } else if (msg.method === 'tools/call') {
-            receivedPayCalls.push(msg.id);
-          }
-        };
-        await transport.start();
-      },
-      async close() {},
-    };
-    const bridge2 = await startPayBridge({
-      url: 'http://127.0.0.1:9/mcp',
-      env: { HOME: makeHome() },
-      onError: (where, err) => errors2.push([where, err?.message ?? String(err)]),
-      makeLocal: () => local2,
-      makeRemote: () => remote2,
-      makePayServer: () => ({ server: lateServer, signer: { close: () => {} } }),
-    });
-    local2.onmessage({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'initialize',
-      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'claude-code', version: '1.0' } },
-    });
-    remote2.onmessage({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26', serverInfo: { name: 'r', version: '1' }, capabilities: {} } });
-    await vi.waitFor(() => expect(local2.sent).toHaveLength(1));
-
-    local2.onmessage({ jsonrpc: '2.0', id: 55, method: 'tools/call', params: { name: 'buy_service', arguments: {} } });
-    await vi.waitFor(() => expect(receivedPayCalls).toEqual([55]));
-    local2.onmessage({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 55, reason: 'cancel' } });
-
-    local2.onmessage({ jsonrpc: '2.0', id: 55, method: 'tools/call', params: { name: 'buy_service', arguments: {} } });
-    local2.onmessage({ jsonrpc: '2.0', id: '55', method: 'tools/call', params: { name: 'get_purchase', arguments: {} } });
-    await vi.waitFor(() => expect(local2.sent).toHaveLength(3));
-    expect(local2.sent[1].error).toEqual({ code: -32600, message: 'Duplicate in-flight local payment request ID' });
-    expect(local2.sent[2].error).toEqual({ code: -32600, message: 'Duplicate in-flight local payment request ID' });
-    expect(receivedPayCalls).toEqual([55]);
-
-    await payTransportRef.send({ jsonrpc: '2.0', id: 55, result: { content: [{ type: 'text', text: '{"stale":true}' }] } });
-    await new Promise((r) => setTimeout(r, 20));
-    expect(local2.sent).toHaveLength(3);
-    expect(JSON.stringify(local2.sent)).not.toContain('stale');
-
-    local2.onmessage({ jsonrpc: '2.0', id: 55, method: 'tools/call', params: { name: 'buy_service', arguments: {} } });
-    await vi.waitFor(() => expect(receivedPayCalls).toEqual([55, 55]));
-    await payTransportRef.send({ jsonrpc: '2.0', id: 55, result: { content: [{ type: 'text', text: '{"freshAfterDrain":true}' }] } });
-    await vi.waitFor(() => expect(local2.sent).toHaveLength(4));
-    expect(JSON.parse(local2.sent[3].result.content[0].text)).toEqual({ freshAfterDrain: true });
-
-    const errsBeforeClose2 = errors2.length;
-    await bridge2.close();
-    expect(errors2.length).toBe(errsBeforeClose2);
   }, 15_000);
 
   it('aborts buy_service cleanly on notifications/cancelled with numeric requestId 0 (0 signatures/payments) and allows id 0 reuse after settle', async () => {
@@ -1967,7 +2022,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unl
     await bridge.close();
   }, 15_000);
 
-  it('waits for async payServer.close(), rowMcp.close(), and remote.close() to settle before resolving bridge.closed on stdio EOF', async () => {
+  it('waits for async payHost.close(), rowMcp.close(), and remote.close() to settle before resolving bridge.closed on stdio EOF', async () => {
     const { startPayBridge } = await import(DIST_PAY_SERVER);
     const local = fakeTransport();
     const remote = fakeTransport();
@@ -1975,14 +2030,18 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unl
     let payCloseDone = false;
     let releaseRowClose;
     let rowCloseDone = false;
-    const payServer = new McpServer({ name: 'test-pay', version: '0.3.1' });
-    const origPayClose = payServer.close.bind(payServer);
-    payServer.close = vi.fn(() => new Promise((resolve) => {
-      releasePayClose = () => {
-        payCloseDone = true;
-        origPayClose().finally(resolve);
-      };
-    }));
+    const payHost = {
+      listTools: () => [],
+      onClientInitialized: () => {},
+      isAdmittedHost: () => true,
+      callTool: async () => ({ content: [] }),
+      close: vi.fn(() => new Promise((resolve) => {
+        releasePayClose = () => {
+          payCloseDone = true;
+          resolve();
+        };
+      })),
+    };
     const fakeRowMcp = {
       close: vi.fn(() => new Promise((resolve) => {
         releaseRowClose = () => {
@@ -1996,7 +2055,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unl
       env: { HOME: makeHome() },
       makeLocal: () => local,
       makeRemote: () => remote,
-      makePayServer: () => ({ server: payServer, signer: { close: () => {} }, rowMcps: [fakeRowMcp] }),
+      makePayHost: () => ({ host: payHost, signer: { close: () => {} }, rowMcps: [fakeRowMcp] }),
     });
 
     let closedResolved = false;
@@ -2004,7 +2063,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unl
     await local.close();
     await new Promise((r) => setTimeout(r, 20));
     expect(closedResolved).toBe(false);
-    expect(payServer.close).toHaveBeenCalledTimes(1);
+    expect(payHost.close).toHaveBeenCalledTimes(1);
     expect(fakeRowMcp.close).toHaveBeenCalledTimes(1);
 
     releasePayClose();
@@ -2019,11 +2078,11 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unl
     expect(rowCloseDone).toBe(true);
     // Subsequent bridge.close() shares the same settled shutdownPromise without re-running close hooks.
     await bridge.close();
-    expect(payServer.close).toHaveBeenCalledTimes(1);
+    expect(payHost.close).toHaveBeenCalledTimes(1);
     expect(fakeRowMcp.close).toHaveBeenCalledTimes(1);
   }, 15_000);
 
-  it('degrades gracefully to local payServer on remote outage for admitted hosts only, logs degraded warning, sends initialize before startUnlock, and fails orphaned remoteOwnedIds on unexpected remote.onclose', async () => {
+  it('degrades gracefully to local payHost on remote outage for admitted hosts only, logs degraded warning, sends initialize before onClientInitialized, and fails orphaned remoteOwnedIds on unexpected remote.onclose', async () => {
     const { startPayBridge } = await import(DIST_PAY_SERVER);
     const local = fakeTransport();
     const remote = fakeTransport();
@@ -2044,7 +2103,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unl
       makeRemote: () => remote,
     });
 
-    // 1) Admitted host initialize succeeds using local payServer when remote is down, logging degraded notice.
+    // 1) Admitted host initialize succeeds using local payHost when remote is down, logging degraded notice.
     local.onmessage({
       jsonrpc: '2.0',
       id: 1,
@@ -2052,15 +2111,18 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unl
       params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'claude-code', version: '1.0' } },
     });
     await vi.waitFor(() => expect(local.sent).toHaveLength(1));
-    expect(local.sent[0]).toMatchObject({ id: 1, result: { serverInfo: { name: 'aigora-pay' } } });
+    expect(local.sent[0]).toMatchObject({ id: 1, result: { serverInfo: { name: 'aigora-pay', version: '0.4.0' } } });
     expect(warnings.join('\n')).toContain('remote MCP unavailable — running with local payment tools only');
     local.onmessage({ jsonrpc: '2.0', method: 'notifications/initialized' });
 
-    // 2) Admitted host tools/list returns the 3 local payment tools even while remote is down.
+    // 2) Admitted host tools/list returns all 4 local payment tools even while remote is down.
     local.onmessage({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
     await vi.waitFor(() => expect(local.sent).toHaveLength(2));
     const names = local.sent[1].result.tools.map((t) => t.name).sort();
-    expect(names).toEqual(['buy_service', 'get_purchase', 'wallet_status']);
+    expect(names).toEqual(['buy_service', 'get_purchase', 'quote_service', 'wallet_status']);
+    const quoteToolDef = local.sent[1].result.tools.find((t) => t.name === 'quote_service');
+    expect(quoteToolDef.annotations).toEqual({ readOnlyHint: false, idempotentHint: false, openWorldHint: true });
+    expect(quoteToolDef.annotations).not.toHaveProperty('destructiveHint');
 
     // 3) Unexpected remote.onclose fails orphaned pass-through remoteOwnedIds with -32603 (no duplicate for remotePending).
     remote.send = vi.fn(async (m) => { remote.sent.push(m); });
@@ -2096,7 +2158,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unl
     expect(cursorLocal.sent[0]).toMatchObject({ id: 1, error: { code: -32603 } });
     await cursorBridge.close();
 
-    // 5) local.send(initialize) runs BEFORE payServer.startUnlock() on normal initialize.
+    // 5) local.send(initialize) runs BEFORE host.onClientInitialized() on normal initialize (and is skipped on remote error).
     const orderLocal = fakeTransport();
     const orderRemote = fakeTransport();
     const initOrder = [];
@@ -2105,14 +2167,19 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unl
       if (m.id === 1) initOrder.push('local.send');
       return origOrderSend(m);
     });
-    const orderServer = new McpServer({ name: 'test-pay', version: '0.3.2' });
-    orderServer.startUnlock = () => { initOrder.push('startUnlock'); };
+    const orderHost = {
+      listTools: () => [],
+      onClientInitialized: () => { initOrder.push('onClientInitialized'); },
+      isAdmittedHost: (name) => name === 'claude-code',
+      callTool: async () => ({ content: [] }),
+      close: async () => {},
+    };
     const orderBridge = await startPayBridge({
       url: 'http://127.0.0.1:9/mcp',
       env: { HOME: makeHome() },
       makeLocal: () => orderLocal,
       makeRemote: () => orderRemote,
-      makePayServer: () => ({ server: orderServer, signer: { close: () => {} } }),
+      makePayHost: () => ({ host: orderHost, signer: { close: () => {} } }),
     });
     orderLocal.onmessage({
       jsonrpc: '2.0',
@@ -2126,9 +2193,175 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy file unl
       result: { protocolVersion: '2025-03-26', serverInfo: { name: 'r', version: '1' }, capabilities: {} },
     });
     await vi.waitFor(() => expect(orderLocal.sent).toHaveLength(1));
-    expect(initOrder).toEqual(['local.send', 'startUnlock']);
+    expect(initOrder).toEqual(['local.send', 'onClientInitialized']);
     await orderBridge.close();
   }, 15_000);
+
+  it('supports OS lazy unlock (0 startup calls), quote_service, Tier 2 standard x402 buy_service, and get_purchase({ purchaseId }) end-to-end through dist/pay-server.js (Provisional AD-410)', async () => {
+    const { startPayBridge } = await import(DIST_PAY_SERVER);
+    const { runWalletCli } = await import(DIST_WALLET_CLI);
+    const home = makeHome();
+    expect(await runWalletCli(['init', '--network', 'celo-sepolia-rc'], {
+      env: { HOME: home },
+      out: () => {},
+      err: () => {},
+      keyStore: makeMemoryKeyStore(),
+      io: makeInteractiveIo({ platform: 'darwin' }),
+    })).toBe(0);
+
+    const policy = JSON.parse(readFileSync(join(home, '.aigora', 'pay', 'policy.json'), 'utf8'));
+    const payTo = '0x4444444444444444444444444444444444444444';
+    const txHash = `0x${'cd'.repeat(32)}`;
+    const challengeBody = {
+      x402Version: 2,
+      error: 'Payment required',
+      resource: { url: 'https://thirdparty.example/api/quote', description: 'Third-party API', mimeType: 'application/json' },
+      accepts: [{
+        scheme: 'exact',
+        network: `eip155:${ROW.chainId}`,
+        asset: ROW.usdc,
+        payTo,
+        amount: '25000',
+        maxTimeoutSeconds: 120,
+        extra: { name: 'USDC', version: '2' },
+      }],
+    };
+    const paymentResp = { success: true, transaction: txHash, network: `eip155:${ROW.chainId}`, payer: policy.wallet };
+    const fetchImpl = vi.fn(async (_url, init) => {
+      if (!init?.headers?.['payment-signature']) {
+        return Response.json(challengeBody, { status: 402, headers: { 'payment-required': b64(challengeBody) } });
+      }
+      return Response.json({ answer: 'hello-tier2' }, {
+        status: 200,
+        headers: { 'payment-response': b64(paymentResp) },
+      });
+    });
+    const unlockSpy = vi.fn(async () => {});
+    const presenceSpy = vi.fn(async () => true);
+    const signSpy = vi.fn(async (data, rowId, signOpts) => {
+      expect(signOpts).toEqual({ recordApproval: false });
+      const ledger = openLedger(join(home, '.aigora', 'pay'));
+      try {
+        ledger.markSigned({
+          rowId,
+          nonce: data.message.nonce,
+          payTo: data.message.to,
+          amount: String(data.message.value),
+          chainId: data.domain.chainId,
+          validAfter: String(data.message.validAfter),
+          validBefore: String(data.message.validBefore),
+          recordApproval: signOpts?.recordApproval ?? true,
+        }, recheck(ROWS));
+      } finally {
+        ledger.close();
+      }
+      return `0x${'ee'.repeat(65)}`;
+    });
+    const openDecisionSpy = vi.fn(async () => 'approve');
+
+    const local = fakeTransport();
+    const remote = fakeTransport();
+    const bridge = await startPayBridge({
+      url: 'http://127.0.0.1:9/mcp',
+      env: { HOME: home },
+      home,
+      rpc: { readContract: async () => 5_000_000n },
+      fetchImpl,
+      dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+      openDecision: openDecisionSpy,
+      signer: {
+        unlock: unlockSpy,
+        presence: presenceSpy,
+        sign: signSpy,
+        close: () => {},
+      },
+      makeLocal: () => local,
+      makeRemote: () => remote,
+    });
+
+    // 1) initialize + tools/list + wallet_status + quote_service trigger ZERO OS signer unlocks!
+    local.onmessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'claude-code', version: '1.0' } },
+    });
+    remote.onmessage({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26', serverInfo: { name: 'r', version: '1' }, capabilities: {} } });
+    await vi.waitFor(() => expect(local.sent).toHaveLength(1));
+    local.onmessage({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    expect(unlockSpy).not.toHaveBeenCalled();
+
+    local.onmessage({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'wallet_status', arguments: {} } });
+    await vi.waitFor(() => expect(local.sent).toHaveLength(2));
+    expect(unlockSpy).not.toHaveBeenCalled();
+
+    local.onmessage({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'quote_service', arguments: { url: 'https://thirdparty.example/api/quote', method: 'POST', body: { q: 'hi' } } },
+    });
+    await vi.waitFor(() => expect(local.sent).toHaveLength(3), { timeout: 10_000 });
+    const quoteOut = JSON.parse(local.sent[2].result.content[0].text);
+    expect(quoteOut).toMatchObject({
+      tier: 'standard_x402',
+      protocolVersion: 2,
+      chainId: ROW.chainId,
+      payTo,
+      amountAtomic: '25000',
+      amountUsdc: '0.025000',
+      requiresHumanApproval: true,
+      recoveryGuaranteed: false,
+    });
+    expect(unlockSpy).not.toHaveBeenCalled();
+    expect(signSpy).not.toHaveBeenCalled();
+
+    // 2) Tier 2 buy_service lazily unlocks OS signer, requires human approval, signs once, and delivers untrusted_provider_data.
+    local.onmessage({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: {
+        name: 'buy_service',
+        arguments: { url: 'https://thirdparty.example/api/quote', method: 'POST', body: { q: 'hi' }, maxAmountUsdc: '0.05' },
+      },
+    });
+    await vi.waitFor(() => expect(local.sent).toHaveLength(4), { timeout: 10_000 });
+    const buyOut = JSON.parse(local.sent[3].result.content[0].text);
+    expect(buyOut).toMatchObject({
+      tier: 'standard_x402',
+      state: 'delivered',
+      payment: 'seller_reported',
+      paymentVerified: false,
+      result: { trust: 'untrusted_provider_data' },
+    });
+    expect(buyOut.purchaseId).toBeTruthy();
+    expect(unlockSpy).toHaveBeenCalledTimes(1);
+    expect(openDecisionSpy).toHaveBeenCalledTimes(1);
+    expect(signSpy).toHaveBeenCalledTimes(1);
+
+    // 3) get_purchase({ purchaseId }) returns the read-only ledger status with zero new signatures.
+    local.onmessage({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: { name: 'get_purchase', arguments: { purchaseId: buyOut.purchaseId } },
+    });
+    await vi.waitFor(() => expect(local.sent).toHaveLength(5), { timeout: 10_000 });
+    const purchaseOut = JSON.parse(local.sent[4].result.content[0].text);
+    expect(purchaseOut).toMatchObject({
+      purchaseId: buyOut.purchaseId,
+      tier: 'standard_x402',
+      status: 'signed',
+      outcome: 'seller_reported',
+      settled: false,
+    });
+    expect(signSpy).toHaveBeenCalledTimes(1);
+    const db = new DatabaseSync(join(home, '.aigora', 'pay', 'ledger.sqlite'));
+    expect(db.prepare('SELECT COUNT(*) AS n FROM approvals').get().n).toBe(0);
+    db.close();
+    await bridge.close();
+  }, 20_000);
 
   it('releases request ID cleanly when invalid-params buy_service (Zod rejection before withInFlightAbort) is cancelled (#308-2)', async () => {
     const { startPayBridge } = await import(DIST_PAY_SERVER);

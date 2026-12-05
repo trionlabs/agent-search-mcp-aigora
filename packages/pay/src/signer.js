@@ -59,13 +59,19 @@ export function createSigner({ dir = payDir(), keyStore = undefined, env = undef
   const store = keyStore ?? createKeyStore({ dir, env: env ?? {} });
   let ledger = null, cached = null;
   const open = () => (ledger ??= openLedger(dir, { now, env }));
-  /** Re-read the owner before every op; a changed wallet or epoch, or a missing policy.json, drops the key. */
+  /** Re-read the owner before every op; a changed wallet/epoch, closed wallet, or invalid/missing policy drops the key
+   * and surfaces `policy_invalid` distinctly from `wallet_not_set_up`. */
   function owner() {
-    const p = readPolicy(open().policyBytes()).value;
+    if (!open().currentWallet()) {
+      cached = null;
+      fail('wallet_not_set_up');
+    }
+    const parsed = readPolicy(open().policyBytes());
+    const p = parsed.value;
     if (!p || cached && (cached.wallet !== p.wallet || cached.epoch !== p.walletEpoch)) {
       cached = null;
     }
-    if (!p) fail('wallet_not_set_up');
+    if (!p) fail(parsed.code ?? 'wallet_not_set_up');
     return p;
   }
   function validPassphrase(raw) {
@@ -100,7 +106,7 @@ export function createSigner({ dir = payDir(), keyStore = undefined, env = undef
     /** Validate, then approved → signed in the ledger (S1/S3 recheck; a freeze wins), then sign.
      * Any refusal BEFORE `cached.account.signTypedData` is marked `preSignRefused: true` so the buyer continuation
      * knows definitively that no signature was produced. */
-    async sign({ typedData, rowId }) {
+    async sign({ typedData, rowId, recordApproval = true }) {
       let signed;
       try {
         const p = owner(), row = rows[p.network];
@@ -114,6 +120,7 @@ export function createSigner({ dir = payDir(), keyStore = undefined, env = undef
           chainId: signed.domain.chainId,
           validAfter: String(signed.message.validAfter),
           validBefore: String(signed.message.validBefore),
+          recordApproval: recordApproval !== false,
         }, recheck(rows));
       } catch (error) {
         if (error && typeof error === 'object') Object.assign(error, { preSignRefused: true });

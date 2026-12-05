@@ -10,7 +10,10 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { createSelection, createServer, reasonText, signerClient } from '../src/server.js';
+import { createServer } from '../src/server.js';
+import { createSelection } from '../src/selection.js';
+import { reasonText } from '../src/browser.js';
+import { signerClient } from '../src/signerClient.js';
 import { MAINNET as MAINNET_ROW, RPC_RETRY_COUNT, RPC_RETRY_DELAY_MS, RPC_TIMEOUT_MS, ROW, publicClient, usdcBalance } from '../src/chain.js';
 import { createSigner } from '../src/signer.js';
 import { payDir } from '../src/ledger.js';
@@ -67,7 +70,7 @@ async function harness({ approved = true, name = 'claude-code', childSigner = fa
   const core = createSigner({ dir: x.dir, keyStore: { read: (...args) => x.keyReads(...args) }, now });
   x.signer = childSigner
     ? signerClient([process.execPath, fileURLToPath(new URL('./helpers/signerChild.mjs', import.meta.url)), x.dir])
-    : { unlock: vi.fn(() => core.unlock()), sign: vi.fn((data, rowId) => core.sign({ typedData: data, rowId }).then(reply => reply.signature)),
+    : { unlock: vi.fn(() => core.unlock()), sign: vi.fn((data, rowId, opts) => core.sign({ typedData: data, rowId, ...opts }).then(reply => reply.signature)),
       presence: vi.fn(() => core.presence().then(reply => reply.present)) };
   /** The fake browser: reads the page as a browser would, records what it showed, then answers the next choice
    * ('approve', 'reject', 'ignore' to let it expire, or 'none' for a browser that fails to open). Default: reject. */
@@ -93,9 +96,7 @@ async function harness({ approved = true, name = 'claude-code', childSigner = fa
     x.server = createServer({ home: x.home, rpc: x.fixture.rpc, now, select: (reference, opts) => x.select(reference, opts), fetchImpl: x.fetchImpl,
       signer: x.signer, profiles: PROFILES, showBrowser: url => x.showBrowser(url) });
     await Promise.all([x.server.connect(serverSide), client.connect(clientSide)]);
-    // As serve() does: after connect, one background unlock when a wallet is set up.
-    x.started = x.server.startUnlock();
-    await x.started;
+    // Provisional AD-410 Q4: OS keystores unlock lazily on first buy_service (zero startup prompts).
     return client;
   };
   beforeStart(x);
@@ -412,7 +413,6 @@ describe('Story 4.4: buy with one call', () => {
       });
       await vi.waitFor(() => expect(replies.some(m => m.id === 'init-0')).toBe(true));
       await rawClientSide.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
-      await server.startUnlock();
 
       await rawClientSide.send({
         jsonrpc: '2.0',
@@ -475,7 +475,6 @@ describe('Story 4.4: buy with one call', () => {
       });
       await vi.waitFor(() => expect(replies.some(m => m.id === 'init-no-sdk-map')).toBe(true));
       await rawClientSide.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
-      await server.startUnlock();
 
       // Simulate an MCP SDK upgrade that renames or removes private _requestHandlerAbortControllers.
       const savedMap = server.server._requestHandlerAbortControllers;
@@ -815,7 +814,6 @@ describe('Story 4.7: recovery after a crash', () => {
       profiles: SHIPPED,
     });
     await Promise.all([legacySrv.connect(legacyServerSide), legacyClient.connect(legacyClientSide)]);
-    await legacySrv.startUnlock();
     const legacyBuy = JSON.parse((await legacyClient.callTool({
       name: 'buy_service',
       arguments: { ...legacyFixture.reference, input: INPUT },
@@ -1050,36 +1048,40 @@ describe('the last revalidation re-checks the listed price (Codex v6 P2)', () =>
   });
 });
 
-describe('Keychain reads follow the approved Q4 text: at program open and at each required approval only', () => {
-  it('(a) reads the key exactly once at start when a wallet is set up, without holding up the MCP handshake', async () => {
+describe('Keychain reads follow Provisional AD-410 Q4: lazy on first buy_service (never at startup) and at each required approval only', () => {
+  it('(a) reads zero keys at startup/handshake/wallet_status and unlocks once lazily on first buy_service', async () => {
     const x = await harness();
-    expect(x.signer.unlock).toHaveBeenCalledTimes(1);
-    expect(x.keyReads).toHaveBeenCalledTimes(1);
-    x.signer.unlock.mockImplementationOnce(() => new Promise(() => {}));
-    const pending = x.server.startUnlock();
-    expect(pending).toBeInstanceOf(Promise);
-    expect((await x.client.listTools()).tools).toHaveLength(3);
+    expect(x.signer.unlock).not.toHaveBeenCalled();
+    expect(x.keyReads).not.toHaveBeenCalled();
+    expect((await x.client.listTools()).tools).toHaveLength(4);
+    expect(await x.call('wallet_status', {})).toMatchObject({ address: WALLET });
+    expect(x.signer.unlock).not.toHaveBeenCalled();
+    expect(x.keyReads).not.toHaveBeenCalled();
   });
-  it('(b) pays an auto payment after the start unlock with no further Keychain read', async () => {
+  it('(b) unlocks once on first auto payment and pays subsequent auto payments with no further Keychain read', async () => {
     const x = await harness();
-    const before = x.keyReads.mock.calls.length;
     expect(await x.buy()).toMatchObject({ state: 'delivered', decision: { by: 'policy', codes: [] } });
-    expect(x.keyReads.mock.calls.length - before).toBe(0);
+    expect(x.keyReads).toHaveBeenCalledTimes(1);
+    expect(x.signer.unlock).toHaveBeenCalledTimes(1);
+    expect(await x.buy(OTHER)).toMatchObject({ state: 'delivered', decision: { by: 'policy', codes: [] } });
+    expect(x.keyReads).toHaveBeenCalledTimes(1);
     expect(x.signer.unlock).toHaveBeenCalledTimes(1);
   });
-  it('(c) retries OS keystore unlock on subsequent buy_service after a denied start unlock (Owner Q4 amendment), refuses wallet_locked when retry is also denied, and caches once allowed', async () => {
+  it('(c) retries OS keystore unlock on subsequent buy_service after refusal (Provisional AD-410 Q4), refuses wallet_locked when denied, and caches once allowed', async () => {
     const x = await harness({ startDenied: true });
-    expect(await x.started).toBe(false);
     // Wallet status never triggers an unlock prompt.
-    const beforeStatus = x.keyReads.mock.calls.length;
     const statusRes = JSON.parse((await x.client.callTool({ name: 'wallet_status', arguments: {} })).content[0].text);
     expect(statusRes).toMatchObject({ address: WALLET });
-    expect(x.keyReads.mock.calls.length - beforeStatus).toBe(0);
+    expect(x.keyReads).toHaveBeenCalledTimes(0);
+    // First buy_service hits the mocked denial -> returns wallet_locked and signs/pays nothing.
+    expect(await x.buy(OTHER)).toEqual({ code: 'wallet_locked' });
+    expect(x.keyReads).toHaveBeenCalledTimes(1);
+    expect(x.signer.sign).not.toHaveBeenCalled();
+    expect(x.sellerCalls).toEqual([]);
     // If retry is also denied, returns wallet_locked and signs/pays nothing.
     x.keyReads.mockRejectedValueOnce(Object.assign(new Error('denied again'), { code: 'wallet_locked' }));
     expect(await x.buy(OTHER)).toEqual({ code: 'wallet_locked' });
     expect(x.signer.sign).not.toHaveBeenCalled();
-    expect(x.sellerCalls).toEqual([]);
     // Once allowed on the next buy_service, unlocks once, caches, and delivers without restarting the server.
     const beforeAllow = x.keyReads.mock.calls.length;
     expect(await x.buy()).toMatchObject({ state: 'delivered', decision: { by: 'policy', codes: [] } });
@@ -1089,20 +1091,21 @@ describe('Keychain reads follow the approved Q4 text: at program open and at eac
     expect(await x.buy(OTHER)).toMatchObject({ state: 'delivered', decision: { by: 'policy', codes: [] } });
     expect(x.keyReads.mock.calls.length - beforeCached).toBe(0);
   });
-  it('(d) reads the key exactly once more after an Onayla on an ask row: the presence check', async () => {
+  it('(d) reads the key once for lazy unlock and once more after Approve on an ask row: the presence check', async () => {
     const x = await harness({ approved: false });
     x.choices.push('approve');
-    const before = x.keyReads.mock.calls.length;
     expect(await x.buy()).toMatchObject({ state: 'delivered', decision: { by: 'human' } });
-    expect(x.keyReads.mock.calls.length - before).toBe(1);
+    expect(x.keyReads).toHaveBeenCalledTimes(2);
+    expect(x.signer.unlock).toHaveBeenCalledTimes(1);
     expect(x.signer.presence).toHaveBeenCalledTimes(1);
   });
   it('(e) starts nothing and reads nothing without a wallet', async () => {
     const home = realpathSync(mkdtempSync(join(tmpdir(), 'aigora-nowallet-')));
     const signer = { unlock: vi.fn(), sign: vi.fn(), presence: vi.fn() };
     const server = createServer({ home, signer });
-    expect(server.startUnlock()).toBeNull();
+    expect('startUnlock' in server).toBe(false);
     expect(signer.unlock).not.toHaveBeenCalled();
+    await server.close();
   });
 });
 
@@ -1117,8 +1120,7 @@ describe('a bad policy at start never takes serve down (Codex v8 P2)', () => {
     }],
   ])('with a policy %s: starts nothing, still answers initialize and tools/list, refuses a buy, reads no key', async (_, spoil) => {
     const x = await harness({ beforeStart: spoil });
-    expect(await x.started).toBeNull();
-    expect((await x.client.listTools()).tools.map(tool => tool.name)).toEqual(['wallet_status', 'buy_service', 'get_purchase']);
+    expect((await x.client.listTools()).tools.map(tool => tool.name)).toEqual(['wallet_status', 'quote_service', 'buy_service', 'get_purchase']);
     const out = await x.buy();
     expect(out.code).toMatch(/^(wallet_locked|policy_untrusted|storage_path_unsafe)$/);
     expect(out.state).toBeUndefined();

@@ -4,7 +4,7 @@ The new installation source is [trionlabs/agent-search-mcp-aigora](https://githu
 
 Use the [bundled installation guide](plugins/aigora/skills/aigora-mcp/references/install.md) for client commands. The guide is authored in trionlabs/aigora-skills and copied from the [recorded source commit and file hashes](plugins/aigora/skills-source.json); the distributed Skills are not edited here.
 
-The [Codex manifest](plugins/aigora/plugin.json) and [Claude Code manifest](plugins/aigora/.claude-plugin/plugin.json) state this home's plugin version. Each home has its own version line; the legacy plugin and npm bridge (`packages/mcp`) may have different versions. The npm package currently ships `0.3.2` under `packages/mcp/`.
+The [Codex manifest](plugins/aigora/plugin.json) and [Claude Code manifest](plugins/aigora/.claude-plugin/plugin.json) state this home's plugin version. Each home has its own version line; the legacy plugin and npm bridge (`packages/mcp`) may have different versions. The npm package currently ships `0.4.0` under `packages/mcp/`.
 
 ## Existing users keep their source
 
@@ -42,4 +42,4 @@ The recorded upstream commit must remain publicly retrievable under a retained r
 
 Maintainer tools require Node 24.2 or newer within Node 24.x; this project's execution runtime is Node 24.21.0. They fail closed if the runtime lacks `import.meta.main`. Verification also needs the recorded bridge-base Git objects; when the npm package evolves under `packages/mcp/`, re-pin `BRIDGE_BASE` in `scripts/verify-plugin.mjs` and `checks/plugin-distribution.mjs` to the merged bridge commit before qualifying the next plugin release (the workspace check scopes frozen inputs to `packages/`, root `package.json`, root `README.md`, and the npm workflows).
 
-The existing npm release verifier (`npm run verify:release`) additionally compares the actual packed artifact with the immutable release receipt under `packages/mcp/release/` (preserving `0.1.0`..`0.3.2`). The root [bridge README](README.md) documents the workspace and client setup while `packages/mcp/` holds the published package source. Source checks and candidate publication do not constitute client qualification.
+The existing npm release verifier (`npm run verify:release`) additionally compares the actual packed artifact with the immutable release receipt under `packages/mcp/release/` (preserving `0.1.0`..`0.4.0`). The root [bridge README](README.md) documents the workspace and client setup while `packages/mcp/` holds the published package source. Source checks and candidate publication do not constitute client qualification.

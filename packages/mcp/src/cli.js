@@ -6,7 +6,7 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { CLIENTS, initSnippet } from './initSnippet.js';
-import { hasLocalWallet, installClientConfig } from './initConfig.js';
+import { hasLocalWallet, installAllClientConfigs, installClientConfig } from './initConfig.js';
 import { displayUrl, resolveUrl, startBridge } from './bridge.js';
 import { inspectRuntime } from './runtimeGuard.js';
 import pkg from '../package.json' with { type: 'json' };
@@ -21,8 +21,8 @@ const HELP = `@aigora/mcp — Aigora MCP client bridge & local burner wallet (PR
 
 Usage:
   npx @aigora/mcp run [--url <mcp-url>]      stdio ⇄ streamable-http bridge (env: AIGORA_MCP_URL, AIGORA_API_KEY)
-  npx @aigora/mcp init --client=<name>       safely merge client config (${CLIENTS.join(' | ')})
-  npx @aigora/mcp wallet <subcommand>        manage local <= 5 USDC burner wallet (init|status|log|freeze|unfreeze|caps)
+  npx @aigora/mcp init --client=<name>       safely merge client config (${CLIENTS.join(' | ')} | all)
+  npx @aigora/mcp wallet <subcommand>        manage local <= 5 USDC burner wallet (init|status|log|freeze|unfreeze|caps|retire|sweep)
   npx @aigora/mcp --version                  print package version
   npx @aigora/mcp help
 `;
@@ -30,7 +30,7 @@ Usage:
 const isBundledCli = () => import.meta.url.endsWith('/dist/cli.js');
 const loadWalletCli = () => import(new URL(isBundledCli() ? './wallet-cli.js' : './walletCli.js', import.meta.url).href);
 const loadPayServer = () => import(new URL(isBundledCli() ? './pay-server.js' : './payServer.js', import.meta.url).href);
-const KEY_WALLET_SUBCOMMANDS = new Set(['init', 'create', 'unfreeze', 'caps']);
+const KEY_WALLET_SUBCOMMANDS = new Set(['init', 'create', 'unfreeze', 'caps', 'retire', 'sweep']);
 
 /** @param {string} [nodeVersion] */
 function parseNodeMajor(nodeVersion = process.versions.node) {
@@ -135,18 +135,8 @@ export async function execute(parsed, io = {}) {
       err(parsed.error);
       return 2;
     case 'init': {
-      const snip = initSnippet(parsed.client);
-      if (!snip.ok) {
-        err(`Unknown --client. Supported: ${snip.clients.join(', ')}`);
-        return 2;
-      }
-      try {
-        const result = await install(snip.client, { env: io.env ?? process.env, platform: io.platform });
-        if (!result.ok) {
-          err(`Could not install Aigora MCP: ${result.error}`);
-          return 2;
-        }
-        out(`Aigora MCP installed for ${snip.client}: ${result.path}`);
+      const printInstallResult = (clientName, result) => {
+        out(`Aigora MCP installed for ${clientName}: ${result.path}`);
         if (result.preserved?.package || result.preserved?.url) {
           const kept = [
             ...(result.preserved.package ? [`version pin ${result.preserved.package}`] : []),
@@ -157,6 +147,47 @@ export async function execute(parsed, io = {}) {
         if (result.autoPinned) {
           out(`Pinned ${result.autoPinned} because a local burner wallet was detected.`);
         }
+      };
+
+      const requestedClient = (parsed.client ?? '').trim();
+      if (requestedClient === 'all') {
+        const summary = await installAllClientConfigs({
+          env: io.env ?? process.env,
+          platform: io.platform,
+          ...(io.install ? { install: io.install } : {}),
+          ...(typeof io.onlyDetected === 'boolean' ? { onlyDetected: io.onlyDetected } : {}),
+        });
+        let anyInstalled = false;
+        for (const entry of summary.results) {
+          if (entry.skipped) {
+            out(`Skipped ${entry.client} (not installed)`);
+          } else if (entry.ok) {
+            anyInstalled = true;
+            printInstallResult(entry.client, entry);
+          } else {
+            err(`Could not install Aigora MCP for ${entry.client}: ${entry.error}`);
+          }
+        }
+        if (anyInstalled) {
+          out('Quick test: ask your client to list Aigora MCP tools, then call find_agent with a short query.');
+        } else if (summary.ok) {
+          out(`No supported MCP clients were detected. Pass --client explicitly, e.g. npx @aigora/mcp@latest init --client=cursor (supported: ${CLIENTS.join(', ')}).`);
+        }
+        return summary.ok ? 0 : 2;
+      }
+
+      const snip = initSnippet(parsed.client);
+      if (!snip.ok) {
+        err(`Unknown --client. Supported: ${snip.clients.join(', ')}, all`);
+        return 2;
+      }
+      try {
+        const result = await install(snip.client, { env: io.env ?? process.env, platform: io.platform });
+        if (!result.ok) {
+          err(`Could not install Aigora MCP: ${result.error}`);
+          return 2;
+        }
+        printInstallResult(snip.client, result);
         out('Quick test: ask your client to list Aigora MCP tools, then call find_agent with a short query.');
       } catch (error) {
         err(error instanceof Error ? error.message : String(error));
@@ -188,7 +219,7 @@ export async function execute(parsed, io = {}) {
         keyStore: io.keyStore,
         rpc: io.rpc,
         now: io.now,
-        runHost: io.runHost,
+        ...(io.sweepImpl ? { sweepImpl: io.sweepImpl } : {}),
       });
     }
     case 'run': {

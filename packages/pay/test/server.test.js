@@ -12,7 +12,11 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { celoSepolia } from 'viem/chains';
 import { PassThrough } from 'node:stream';
-import { FILE_UNLOCK_CODES, LINUX_XDG_OPEN_PATHS, apiKeyForRow, createSelection, createServer, openBrowserFor, passphraseDisplay, revalidator, rowMcp, sanitizeDisplayText, scrubSignerEnv, signerClient, validApiKey } from '../src/server.js';
+import { createServer } from '../src/server.js';
+import { FILE_UNLOCK_CODES } from '../src/unlockController.js';
+import { LINUX_XDG_OPEN_PATHS, openBrowserFor, passphraseDisplay, sanitizeDisplayText } from '../src/browser.js';
+import { apiKeyForRow, createSelection, revalidator, rowMcp, validApiKey } from '../src/selection.js';
+import { scrubSignerEnv, signerClient } from '../src/signerClient.js';
 import { MAINNET, ROW } from '../src/chain.js';
 import { CLIENTS, REFUSED_CLIENTS } from '../src/config.js';
 import { decide, evaluate, fingerprint, readPolicy } from '../src/policy.js';
@@ -44,25 +48,27 @@ function closure(file, seen = new Set()) {
 }
 
 describe('Story 1.1: inert server', () => {
-  it('lists exactly the three model tools, all strict; only wallet_status is read-only', async () => {
+  it('lists exactly the four model tools, all strict; only wallet_status is read-only (quote_service sends HTTP probes)', async () => {
     const client = await connect(home());
     const { tools } = await client.listTools();
-    expect(tools.map(tool => tool.name)).toEqual(['wallet_status', 'buy_service', 'get_purchase']);
+    expect(tools.map(tool => tool.name)).toEqual(['wallet_status', 'quote_service', 'buy_service', 'get_purchase']);
     for (const tool of tools) expect(tool.inputSchema).toMatchObject({ type: 'object', additionalProperties: false });
     expect(Object.keys(tools[0].inputSchema.properties ?? {})).toEqual([]);
-    expect(Object.keys(tools[1].inputSchema.properties)).toEqual(['agentDocId', 'serviceDocId', 'input', 'repeat']);
-    expect(Object.keys(tools[2].inputSchema.properties)).toEqual(['agentDocId', 'serviceDocId', 'input']);
+    expect(Object.keys(tools[1].inputSchema.properties)).toEqual(['url', 'method', 'body', 'headers', 'agentDocId', 'serviceDocId', 'input']);
+    expect(Object.keys(tools[2].inputSchema.properties)).toEqual(['agentDocId', 'serviceDocId', 'input', 'repeat', 'url', 'method', 'body', 'headers', 'maxAmountUsdc']);
+    expect(Object.keys(tools[3].inputSchema.properties)).toEqual(['purchaseId', 'agentDocId', 'serviceDocId', 'input']);
     expect(tools[0].annotations).toMatchObject({ readOnlyHint: true });
-    // Network-neutral, so the model calls it on the Mainnet trial row too.
-    expect(tools[1].description).toBe("Buy one reviewed service from a registered seller on the wallet's network with the local wallet, under its rules. A delivered result comes back once, as untrusted provider data.");
-    expect(tools[1].annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true });
-    expect(tools[2].annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true });
-    for (const prop of ['agentDocId', 'serviceDocId', 'input', 'repeat']) {
-      expect(typeof tools[1].inputSchema.properties[prop].description).toBe('string');
-      expect(tools[1].inputSchema.properties[prop].description.length).toBeGreaterThan(5);
-    }
-    for (const prop of ['agentDocId', 'serviceDocId', 'input']) {
-      expect(typeof tools[2].inputSchema.properties[prop].description).toBe('string');
+    expect(tools[1].annotations).toEqual({ readOnlyHint: false, idempotentHint: false, openWorldHint: true });
+    expect(tools[1].annotations).not.toHaveProperty('destructiveHint');
+    expect(tools[1].description).toContain('HTTP requests');
+    expect(tools[1].description).toContain('catalog fallback');
+    expect(tools[2].annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true });
+    expect(tools[3].annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true });
+    for (const tool of tools) {
+      for (const prop of Object.keys(tool.inputSchema.properties ?? {})) {
+        expect(typeof tool.inputSchema.properties[prop].description).toBe('string');
+        expect(tool.inputSchema.properties[prop].description.length).toBeGreaterThan(5);
+      }
     }
     const extra = await client.callTool({ name: 'wallet_status', arguments: { path: '/tmp' } }).catch(error => ({ isError: true, error }));
     expect(extra.isError).toBe(true);
@@ -70,12 +76,12 @@ describe('Story 1.1: inert server', () => {
 
   it('accepts and returns none of the secret or authority fields', async () => {
     const client = await connect(home());
-    const forbidden = /key|signature|payload|recovery|purchase|binding|approval|path|cap|destination|url/i;
+    const forbidden = /key|signature|payload|recovery|binding|approval|path|cap|destination/i;
     for (const tool of (await client.listTools()).tools) {
       for (const name of Object.keys(tool.inputSchema.properties ?? {})) expect(name).not.toMatch(forbidden);
     }
     const out = JSON.parse((await client.callTool({ name: 'wallet_status', arguments: {} })).content[0].text);
-    for (const name of Object.keys(out)) expect(name).not.toMatch(/key|signature|payload|recovery|purchase|binding|approval|path|url/i);
+    for (const name of Object.keys(out)) expect(name).not.toMatch(/key|signature|payload|recovery|purchase|binding|approval|path|cap|destination|url/i);
   });
 
   it('answers wallet_not_set_up without ~/.aigora/pay and creates nothing', async () => {
@@ -136,6 +142,8 @@ describe('Story 1.1: inert server', () => {
       [['--disable-sigusr1', '--inspect_port=0', bin, 'serve'], {}],
       // Key-handling standalone CLI commands enforce the same AD-15 runtime guard.
       [[bin, 'wallet', 'create'], {}],
+      [[bin, 'retire'], {}],
+      [[bin, 'sweep', '--to', '0x4444444444444444444444444444444444444444'], {}],
       [['--disable-sigusr1', bin, 'unfreeze'], { NODE_OPTIONS: '--inspect-port=0' }],
       [['--disable-sigusr1', '--inspect-port=0', bin, 'caps'], {}],
       // Strict AD-15 allowlist rejects ANY non-empty NODE_OPTIONS or extra execArgv (including Node 24 openssl/snapshot/proxy/heap flags).
@@ -413,7 +421,6 @@ describe('Provisional AD-405: live curated catalog, client admission, targetOf &
     const srv = createServer({ home: dir2, rpc: fixture.rpc, select, clients: ['claude code'], signer,
       fetchImpl: vi.fn(async () => { throw new Error('must_not_call_seller'); }), now: () => NOW });
     await Promise.all([srv.connect(serverSide), c2.connect(clientSide)]);
-    await srv.startUnlock();
     const out = await call(c2, 'buy_service', { ...fixture.reference, input: { url: 'https://example.com' } });
     expect(out.code).not.toBe('delivered');
     expect(signer.sign).not.toHaveBeenCalled();
@@ -626,23 +633,23 @@ describe('Provisional AD-405: live curated catalog, client admission, targetOf &
     expect(mainnetSelect).toHaveBeenCalledTimes(1);
   });
 
-  it('Provisional AD-408 P3: keeps --keystore file lazy on startUnlock/wallet_status/stopped calls, deduplicates concurrent buy_service unlocks, retries after cancel/wrong passphrase/abort, and leaves non-file OS keystores eager', async () => {
+  it('Provisional AD-408 P3 + AD-410 Q4: keeps both OS and --keystore file lazy on startup/wallet_status/stopped calls, deduplicates concurrent buy_service unlocks, and retries after cancel/wrong passphrase/abort', async () => {
     const pass = 'correct horse battery staple';
     const fileItem = { service: 'org.aigora.pay.file.0123456789abcdef', account: WALLET };
 
-    // Non-file keystore STILL unlocks eagerly on startUnlock without calling openPassphrase.
+    // OS keystore also stays lazy at startup (no startUnlock method, zero signer.unlock calls on create/connect/wallet_status).
     const dirDarwin = home();
     seed(payDir(dirDarwin), policy({ mainWallet: null, keychain: { service: 'org.aigora.pay.0123456789abcdef', account: WALLET } }), { now: () => NOW }).close();
     const signerDarwin = { unlock: vi.fn(async () => {}), presence: vi.fn(async () => true), sign: vi.fn() };
     const openPassDarwin = vi.fn(async () => ({ ok: true, passphrase: pass }));
     const srvDarwin = createServer({ home: dirDarwin, rpc: { readContract: async () => 1_000_000n }, select: async () => ({ code: 'not_found' }),
       signer: signerDarwin, openPassphrase: openPassDarwin, now: () => NOW });
-    expect(await srvDarwin.startUnlock()).toBe(true);
+    expect('startUnlock' in srvDarwin).toBe(false);
     expect(openPassDarwin).not.toHaveBeenCalled();
-    expect(signerDarwin.unlock).toHaveBeenCalledWith();
+    expect(signerDarwin.unlock).not.toHaveBeenCalled();
     await srvDarwin.close();
 
-    // File keystore: startUnlock returns null & NEVER pops passphrase; wallet_status / frozen / expired NEVER pop passphrase.
+    // File keystore: NEVER pops passphrase on startup / wallet_status / frozen / expired.
     const dir = home();
     let clock = NOW;
     const ledger = seed(payDir(dir), policy({ mainWallet: null, keychain: fileItem }), { now: () => clock });
@@ -679,7 +686,6 @@ describe('Provisional AD-405: live curated catalog, client admission, targetOf &
     await Promise.all([srv.connect(serverSide), client.connect(clientSide)]);
 
     // 1. Startup & wallet_status never trigger openPassphrase.
-    expect(srv.startUnlock()).toBeNull();
     expect(await call(client, 'wallet_status')).toMatchObject({ address: WALLET });
     expect(openPassphrase).not.toHaveBeenCalled();
 
@@ -739,6 +745,8 @@ describe('Provisional AD-405: live curated catalog, client admission, targetOf &
     const p1 = client.callTool({ name: 'buy_service', arguments: { ...fixture.reference, input: { url: result.url } } }, undefined, { signal: acConcurrent.signal }).catch(e => ({ aborted: true, e }));
     const p2 = call(client, 'buy_service', { ...fixture.reference, input: { url: `${result.url}?two=1` } });
     await vi.waitFor(() => expect(openPassphrase).toHaveBeenCalledTimes(8));
+    // Give concurrent caller 2 a moment to register onto the shared unlock promise before caller 1 aborts.
+    await new Promise(r => setTimeout(r, 40));
     // Caller 1 aborts, but caller 2 is still waiting so shared prompt MUST NOT abort!
     acConcurrent.abort();
     expect(await p1).toMatchObject({ aborted: true });
@@ -877,7 +885,6 @@ describe('Provisional AD-405: live curated catalog, client admission, targetOf &
       now: () => NOW,
     });
     await Promise.all([srv.connect(serverSide), client.connect(clientSide)]);
-    expect(srv.startUnlock()).toBeNull();
     expect(openPassphrase).not.toHaveBeenCalled();
     const unavailable = await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } });
     expect(unavailable).toMatchObject({ code: 'approval_unavailable', decision: { by: 'human', codes: ['new_seller_or_terms'] } });
@@ -1019,16 +1026,19 @@ describe('Provisional AD-405: live curated catalog, client admission, targetOf &
       now: () => NOW,
     });
     await Promise.all([srv.connect(serverSide), client.connect(clientSide)]);
-    // 1. Startup unlock denied -> returns false.
-    expect(await srv.startUnlock()).toBe(false);
-    expect(unlockCalls).toBe(1);
-
-    // 2. Frozen wallet buy_service and wallet_status trigger 0 extra unlock attempts.
+    // 1. Startup triggers 0 unlock calls; frozen wallet buy_service and wallet_status trigger 0 unlock attempts.
+    expect(unlockCalls).toBe(0);
     ledger.setFrozen(WALLET, true);
     expect(await call(client, 'wallet_status')).toMatchObject({ frozen: true });
     expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: `${result.url}?frozen=1` } })).toMatchObject({ code: 'wallet_frozen' });
-    expect(unlockCalls).toBe(1);
+    expect(unlockCalls).toBe(0);
     ledger.setFrozen(WALLET, false);
+
+    // 2. First buy_service hits initial OS refusal -> returns wallet_locked cleanly; preserved signer codes surface verbatim!
+    expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: `${result.url}?denied=1` } })).toMatchObject({ code: 'wallet_locked' });
+    expect(unlockCalls).toBe(1);
+    signer.unlock.mockRejectedValueOnce(Object.assign(new Error('keychain down'), { code: 'keychain_unavailable' }));
+    expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: `${result.url}?kc=1` } })).toMatchObject({ code: 'keychain_unavailable' });
 
     // 3. Two concurrent buy_service calls share ONE single OS keystore retry unlock (deduped) and both deliver.
     const p1 = call(client, 'buy_service', { ...fixture.reference, input: { url: `${result.url}?os=1` } });
@@ -1049,7 +1059,7 @@ describe('Provisional AD-405: live curated catalog, client admission, targetOf &
 
     ledger.close();
     await srv.close();
-  });
+  }, 15_000);
 
   it('clears cached unlock on idle signerClient exit so retrying the same input succeeds without reconciliation_required (#258 3/3 HIGH)', async () => {
     const dir = home();
@@ -1115,46 +1125,45 @@ describe('Provisional AD-405: live curated catalog, client admission, targetOf &
     });
     await Promise.all([srv.connect(serverSide), client.connect(clientSide)]);
 
-    // 1. Startup unlock spawns and unlocks proc1.
-    expect(await srv.startUnlock()).toBe(true);
+    // 1. First buy_service lazily spawns and unlocks proc1.
+    const firstBuy = await call(client, 'buy_service', { ...fixture.reference, input: { url: `${result.url}?idle-exit=0` } });
+    expect(firstBuy).toMatchObject({ state: 'delivered', payment: 'canonical' });
     expect(procs).toHaveLength(1);
     expect(unlocksPerProc[0]).toBe(1);
 
-    // 2. proc1 dies while idle BEFORE any buy_service call.
+    // 2. proc1 dies while idle BEFORE the next buy_service call.
     procs[0].emit('exit', 1, null);
 
-    // 3. Next buy_service detects the disconnect BEFORE prepare/pay, respawns & unlocks proc2, and delivers cleanly with 1 signature!
+    // 3. Next buy_service detects the disconnect BEFORE prepare/pay, respawns & unlocks proc2, and delivers cleanly with 1 new signature!
     const sameInput = { url: `${result.url}?idle-exit=1` };
     const bought = await call(client, 'buy_service', { ...fixture.reference, input: sameInput });
     expect(bought).toMatchObject({ state: 'delivered', payment: 'canonical' });
     expect(procs).toHaveLength(2);
     expect(unlocksPerProc[1]).toBe(1);
-    expect(signCalls).toBe(1);
+    expect(signCalls).toBe(2);
 
     signer.close();
     ledger.close();
     await srv.close();
-  });
+  }, 15_000);
 
-  it('does not prompt OS keychain on startUnlock when wallet is already frozen or outside its policy validity window (#258 astra #5)', async () => {
-    // 1. Pre-frozen wallet -> startUnlock returns null with 0 signer.unlock calls.
+  it('never prompts OS keychain on startup, wallet_status, frozen wallet, or expired policy window (Provisional AD-410 Q4)', async () => {
     const frozenDir = home();
     const frozenLedger = seed(payDir(frozenDir), policy(), { now: () => NOW });
     frozenLedger.setFrozen(WALLET, true);
     frozenLedger.close();
     const frozenSigner = { unlock: vi.fn(async () => {}), sign: vi.fn(), presence: vi.fn() };
     const frozenSrv = createServer({ home: frozenDir, signer: frozenSigner, now: () => NOW });
-    expect(frozenSrv.startUnlock()).toBeNull();
+    expect('startUnlock' in frozenSrv).toBe(false);
     expect(frozenSigner.unlock).not.toHaveBeenCalled();
     await frozenSrv.close();
 
-    // 2. Pre-expired wallet -> startUnlock returns null with 0 signer.unlock calls.
     const expiredDir = home();
     const p = policy();
     seed(payDir(expiredDir), p, { now: () => NOW }).close();
     const expiredSigner = { unlock: vi.fn(async () => {}), sign: vi.fn(), presence: vi.fn() };
     const expiredSrv = createServer({ home: expiredDir, signer: expiredSigner, now: () => p.validUntilMs });
-    expect(expiredSrv.startUnlock()).toBeNull();
+    expect('startUnlock' in expiredSrv).toBe(false);
     expect(expiredSigner.unlock).not.toHaveBeenCalled();
     await expiredSrv.close();
   });

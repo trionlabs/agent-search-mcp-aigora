@@ -446,4 +446,18 @@ describe('openNodeHumanPassphrase', () => {
       expect(unlockCalls).toHaveLength(1);
     });
   });
+
+  it('removes dead openNodeRejectedPurchaseReview export and unregisters abort listener on close', async () => {
+    const mod = await import('../src/directNodeReviewServer.js');
+    expect('openNodeRejectedPurchaseReview' in mod).toBe(false);
+    const ac = new AbortController();
+    const addSpy = vi.spyOn(ac.signal, 'addEventListener');
+    const removeSpy = vi.spyOn(ac.signal, 'removeEventListener');
+    const x = await open({ signal: ac.signal });
+    const { actionId } = await (await x.call('/review', { headers: x.auth })).json();
+    await x.decide({ actionId, displayHash: hash, choice: 'approve' });
+    expect(await x.outcome).toBe('approve');
+    expect(addSpy).toHaveBeenCalledWith('abort', expect.any(Function), { once: true });
+    expect(removeSpy).toHaveBeenCalledWith('abort', expect.any(Function));
+  });
 });

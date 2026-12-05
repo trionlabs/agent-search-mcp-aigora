@@ -3,7 +3,7 @@
 // Wallet create and close wait on owner decisions.
 import inspector from 'node:inspector';
 
-const GUARDED = new Set(['serve', 'signer', 'wallet', 'unfreeze', 'caps']);
+const GUARDED = new Set(['serve', 'signer', 'wallet', 'unfreeze', 'caps', 'retire', 'sweep']);
 const [command] = process.argv.slice(2);
 const hasNodeOptions = String(process.env.NODE_OPTIONS ?? '').trim().length > 0;
 const hasUnexpectedExecArgv = process.execArgv.some(arg => arg !== '--disable-sigusr1');
@@ -22,7 +22,7 @@ if (command === 'serve') {
   const { payDir, resolvePayHome } = await import('../src/ledger.js');
   const { createSigner, runSigner } = await import('../src/signer.js');
   await runSigner(createSigner({ dir: payDir(resolvePayHome(process.env)), env: process.env }));
-} else if (['status', 'log', 'freeze', 'unfreeze', 'caps', 'wallet'].includes(command)) {
+} else if (['status', 'log', 'freeze', 'unfreeze', 'caps', 'wallet', 'retire', 'sweep'].includes(command)) {
   const { payDir, resolvePayHome } = await import('../src/ledger.js');
   process.exitCode = await (await import('../src/cli.js'))[command]({
     dir: payDir(resolvePayHome(process.env)),
@@ -30,6 +30,6 @@ if (command === 'serve') {
     argv: process.argv.slice(3),
   });
 } else {
-  process.stderr.write('usage: aigora-pay serve | signer | status | log | freeze | unfreeze | caps | wallet create\n');
+  process.stderr.write('usage: aigora-pay serve | signer | status | log | freeze | unfreeze | caps | wallet create|retire|sweep\n');
   process.exitCode = 2;
 }

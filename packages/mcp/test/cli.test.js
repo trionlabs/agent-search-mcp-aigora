@@ -9,12 +9,13 @@ import { describe, expect, it, vi } from 'vitest';
 import { parseArgs, execute, hasLocalWallet } from '../src/cli.js';
 import { INIT_COMMANDS, PACKAGE_RUN_ARGS } from '../src/clientConfig.js';
 import { CLIENTS, initSnippet } from '../src/initSnippet.js';
-import { installClientConfig, initTarget, restrictToOwnerOnWindows } from '../src/initConfig.js';
+import { installAllClientConfigs, installClientConfig, initTarget, restrictToOwnerOnWindows } from '../src/initConfig.js';
 import {
   DEFAULT_MCP_URL,
   LOCAL_PAY_TOOLS,
   displayUrl,
   formatBridgeError,
+  isMalformedRemoteError,
   matchReservedPayToolName,
   resolveUrl,
   startBridge,
@@ -54,6 +55,7 @@ describe('parseArgs', () => {
     }
     expect(parseArgs(['init', '--client=cursor'])).toEqual({ cmd: 'init', client: 'cursor' });
     expect(parseArgs(['init', '--client', 'claude-code'])).toEqual({ cmd: 'init', client: 'claude-code' });
+    expect(parseArgs(['init', '--client=all'])).toEqual({ cmd: 'init', client: 'all' });
     expect(parseArgs(['wallet', 'init', '--network', 'celo-mainnet'])).toEqual({
       cmd: 'wallet',
       subcommand: 'init',
@@ -93,6 +95,37 @@ describe('execute', () => {
     expect(out.mock.calls.map((c) => c[0]).join('\n')).toMatch(/Quick test/);
     expect(await execute({ cmd: 'init', client: 'nope' }, { out, err })).toBe(2);
     expect(err).toHaveBeenCalled();
+
+    // init --client=all installs every supported client when onlyDetected: false and prints Quick test once.
+    const outAll = vi.fn();
+    const errAll = vi.fn();
+    const installedClients = [];
+    const installAllMock = vi.fn(async (client) => {
+      installedClients.push(client);
+      return { ok: true, path: `/tmp/${client}.json` };
+    });
+    expect(await execute({ cmd: 'init', client: 'all' }, { out: outAll, err: errAll, install: installAllMock, onlyDetected: false })).toBe(0);
+    expect(installedClients).toEqual([...CLIENTS]);
+    expect(errAll).not.toHaveBeenCalled();
+    expect(outAll.mock.calls.filter((c) => String(c[0]).includes('Quick test:'))).toHaveLength(1);
+
+    // Even with an injected install mock, default onlyDetected=true respects client detection on an empty HOME.
+    const emptyHome = await mkdtemp(join(tmpdir(), 'aigora-mcp-inject-detect-'));
+    try {
+      const skippedMock = vi.fn(async () => ({ ok: true, path: '/tmp/unused.json' }));
+      const skippedOut = [];
+      expect(await execute({ cmd: 'init', client: 'all' }, {
+        out: (l) => skippedOut.push(l),
+        err: vi.fn(),
+        env: { HOME: emptyHome },
+        platform: 'linux',
+        install: skippedMock,
+      })).toBe(0);
+      expect(skippedMock).not.toHaveBeenCalled();
+      expect(skippedOut.join('\n')).toContain('npx @aigora/mcp@latest init --client=cursor (supported: claude-code, cursor, claude-desktop)');
+    } finally {
+      await rm(emptyHome, { recursive: true, force: true });
+    }
   });
 
   it('returns exit 2 and preserves the error when config installation fails', async () => {
@@ -152,7 +185,7 @@ describe('execute', () => {
   it('supports --version/-v, run --help (without hanging), invalid --url exit 2, and clean Node < 24 check for wallet/wallet-run', async () => {
     const outVer = vi.fn();
     expect(await execute(parseArgs(['--version']), { out: outVer, err: vi.fn() })).toBe(0);
-    expect(outVer).toHaveBeenCalledWith('@aigora/mcp 0.3.2');
+    expect(outVer).toHaveBeenCalledWith('@aigora/mcp 0.4.0');
 
     const errUrl = vi.fn();
     const bridgeSpy = vi.fn();
@@ -185,7 +218,7 @@ describe('execute', () => {
     const bin = fileURLToPath(new URL('../bin/mcp.js', import.meta.url));
     const execFileAsync = promisify(execFile);
     const verRes = await execFileAsync(process.execPath, [bin, '--version']);
-    expect(verRes.stdout.trim()).toBe('@aigora/mcp 0.3.2');
+    expect(verRes.stdout.trim()).toBe('@aigora/mcp 0.4.0');
     const runHelpRes = await execFileAsync(process.execPath, [bin, 'run', '--help']);
     expect(runHelpRes.stdout).toContain('Usage:');
     const badUrlRes = await execFileAsync(process.execPath, [bin, 'run', '--url']).catch((e) => e);
@@ -314,8 +347,8 @@ describe('execute', () => {
     }
   });
 
-  it('enforces AD-15 runtime guard on key-touching wallet subcommands (init/create/unfreeze/caps) while leaving status/help unblocked', async () => {
-    for (const subcommand of ['init', 'create', 'unfreeze', 'caps']) {
+  it('enforces AD-15 runtime guard on key-touching wallet subcommands (init/create/unfreeze/caps/retire/sweep) while leaving status/help unblocked', async () => {
+    for (const subcommand of ['init', 'create', 'unfreeze', 'caps', 'retire', 'sweep']) {
       for (const [label, extra] of /** @type {[string, any][]} */ ([
         ['--inspect in execArgv', { execArgv: ['--inspect=0'], env: {}, inspectorUrl: undefined }],
         ['NODE_OPTIONS --require', { execArgv: ['--disable-sigusr1'], env: { NODE_OPTIONS: '--require=./evil.mjs' }, inspectorUrl: undefined }],
@@ -361,7 +394,7 @@ describe('execute', () => {
     const execFileAsync = promisify(execFile);
     const cleanHome = await mkdtemp(join(tmpdir(), 'aigora-mcp-wallet-ad15-'));
     try {
-      for (const subcommand of ['init', 'caps']) {
+      for (const subcommand of ['init', 'caps', 'retire', 'sweep']) {
         const refused = await execFileAsync(process.execPath, [bin, 'wallet', subcommand], {
           env: { ...process.env, HOME: cleanHome, USERPROFILE: cleanHome, NODE_OPTIONS: '--inspect-port=0' },
         }).catch((e) => e);
@@ -406,7 +439,7 @@ describe('execute', () => {
     } finally {
       await rm(cleanHome, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
 });
 
 describe('installClientConfig', () => {
@@ -622,7 +655,7 @@ describe('installClientConfig', () => {
       }
 
       // 7) When a local burner wallet exists (either under outer HOME or aigora.env.HOME) and no pin is set yet,
-      //    init auto-pins `@aigora/mcp@0.3.2` instead of `@latest` and prints a 1-line notice.
+      //    init auto-pins `@aigora/mcp@0.4.0` instead of `@latest` and prints a 1-line notice.
       const customWalletHome = await mkdtemp(join(tmpdir(), 'aigora-mcp-env-wallet-'));
       try {
         await mkdir(join(customWalletHome, '.aigora', 'pay'), { recursive: true });
@@ -638,10 +671,10 @@ describe('installClientConfig', () => {
         })).toBe(0);
         expect(JSON.parse(await readFile(target.path, 'utf8')).mcpServers.aigora).toEqual({
           command: 'npx',
-          args: ['@aigora/mcp@0.3.2', 'run'],
+          args: ['@aigora/mcp@0.4.0', 'run'],
           env: { HOME: customWalletHome },
         });
-        expect(envPinOut.join('\n')).toContain('Pinned @aigora/mcp@0.3.2 because a local burner wallet was detected.');
+        expect(envPinOut.join('\n')).toContain('Pinned @aigora/mcp@0.4.0 because a local burner wallet was detected.');
       } finally {
         await rm(customWalletHome, { recursive: true, force: true });
       }
@@ -650,11 +683,94 @@ describe('installClientConfig', () => {
       await writeFile(join(home, '.aigora', 'pay', 'policy.json'), '{}');
       await writeFile(target.path, JSON.stringify({ mcpServers: { existing: { command: 'x' } } }));
       const pinResult = await installClientConfig('claude-code', { env: { HOME: home } });
-      expect(pinResult).toMatchObject({ ok: true, path: target.path, autoPinned: '@aigora/mcp@0.3.2' });
+      expect(pinResult).toMatchObject({ ok: true, path: target.path, autoPinned: '@aigora/mcp@0.4.0' });
       expect(JSON.parse(await readFile(target.path, 'utf8')).mcpServers.aigora).toEqual({
         command: 'npx',
-        args: ['@aigora/mcp@0.3.2', 'run'],
+        args: ['@aigora/mcp@0.4.0', 'run'],
       });
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it('installAllClientConfigs and `init --client=all` skip undetected clients without creating stray dirs, install detected ones atomically, and isolate per-client invalid JSON (#14)', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'aigora-mcp-init-all-'));
+    try {
+      const env = { HOME: home };
+      const os = /** @type {NodeJS.Platform} */ ('linux');
+
+      // 1) Empty HOME: skips all 3 clients cleanly (exit 0), prints explicit --client hint, creates zero stray dirs.
+      const emptyOut = [];
+      const emptyErr = [];
+      expect(await execute(parseArgs(['init', '--client=all']), {
+        out: (l) => emptyOut.push(l),
+        err: (l) => emptyErr.push(l),
+        env,
+        platform: os,
+      })).toBe(0);
+      expect(emptyErr).toEqual([]);
+      const emptyText = emptyOut.join('\n');
+      for (const client of CLIENTS) {
+        expect(emptyText).toContain(`Skipped ${client} (not installed)`);
+      }
+      expect(emptyText).toContain('npx @aigora/mcp@latest init --client=cursor (supported: claude-code, cursor, claude-desktop)');
+      expect(emptyText).not.toContain('Quick test:');
+      expect(await readdir(home)).toEqual([]);
+
+      // 2) Detect claude-code via ~/.claude dir and cursor via ~/.cursor dir; claude-desktop stays skipped with no dir created.
+      await mkdir(join(home, '.claude'), { recursive: true });
+      await mkdir(join(home, '.cursor'), { recursive: true });
+      const detectedOut = [];
+      const detectedErr = [];
+      expect(await execute(parseArgs(['init', '--client=all']), {
+        out: (l) => detectedOut.push(l),
+        err: (l) => detectedErr.push(l),
+        env,
+        platform: os,
+      })).toBe(0);
+      expect(detectedErr).toEqual([]);
+      const detectedText = detectedOut.join('\n');
+      expect(detectedText).toContain(`Aigora MCP installed for claude-code: ${join(home, '.claude.json')}`);
+      expect(detectedText).toContain(`Aigora MCP installed for cursor: ${join(home, '.cursor', 'mcp.json')}`);
+      expect(detectedText).toContain('Skipped claude-desktop (not installed)');
+      expect(detectedText).toContain('Quick test:');
+      expect(JSON.parse(await readFile(join(home, '.claude.json'), 'utf8')).mcpServers.aigora)
+        .toEqual({ command: 'npx', args: ['@aigora/mcp@latest', 'run'] });
+      expect(JSON.parse(await readFile(join(home, '.cursor', 'mcp.json'), 'utf8')).mcpServers.aigora)
+        .toEqual({ command: 'npx', args: ['@aigora/mcp@latest', 'run'] });
+      await expect(stat(join(home, '.config', 'Claude'))).rejects.toMatchObject({ code: 'ENOENT' });
+
+      // 3) Explicit onlyDetected: false installs all 3 clients regardless of prior directory presence.
+      const forceAll = await installAllClientConfigs({ env, platform: os, onlyDetected: false });
+      expect(forceAll.ok).toBe(true);
+      expect(forceAll.results.map((r) => [r.client, r.ok, Boolean(r.skipped)])).toEqual([
+        ['claude-code', true, false],
+        ['cursor', true, false],
+        ['claude-desktop', true, false],
+      ]);
+
+      // 4) Corrupt cursor config: claude-code and claude-desktop still succeed, cursor bytes stay untouched, exit 2.
+      const cursorTarget = initTarget('cursor', env, os);
+      if (!cursorTarget.ok) throw new Error('no cursor target');
+      await writeFile(cursorTarget.path, '{broken-json');
+      const partialSummary = await installAllClientConfigs({ env, platform: os });
+      expect(partialSummary.ok).toBe(false);
+      expect(partialSummary.results.map((r) => [r.client, r.ok])).toEqual([
+        ['claude-code', true],
+        ['cursor', false],
+        ['claude-desktop', true],
+      ]);
+      expect(await readFile(cursorTarget.path, 'utf8')).toBe('{broken-json');
+
+      const partialErr = [];
+      expect(await execute(parseArgs(['init', '--client=all']), {
+        out: vi.fn(),
+        err: (l) => partialErr.push(l),
+        env,
+        platform: os,
+      })).toBe(2);
+      expect(partialErr.join('\n')).toContain('Could not install Aigora MCP for cursor:');
+      expect(await readFile(cursorTarget.path, 'utf8')).toBe('{broken-json');
     } finally {
       await rm(home, { recursive: true, force: true });
     }
@@ -1001,14 +1117,18 @@ describe('startBridge (fake transports)', () => {
 
   it.each([
     ['wallet_status', 'wallet_status'],
+    ['quote_service', 'quote_service'],
     ['buy_service', 'buy_service'],
     ['get_purchase', 'get_purchase'],
     [' Wallet_Status ', 'wallet_status'],
+    [' QUOTE_SERVICE ', 'quote_service'],
     ['BUY_SERVICE', 'buy_service'],
     ['get\u200b_purchase', 'get_purchase'],
+    ['quote\u200b_service', 'quote_service'],
     ['\u202ebuy_service', 'buy_service'],
     ['ｗａｌｌｅｔ＿ｓｔａｔｕｓ', 'wallet_status'],
     ['w\u0301allet_status', 'wallet_status'],
+    ['q\u0301uote_service', 'quote_service'],
     ['ẃallet_status', 'wallet_status'],
     ['buy\u034f_service', 'buy_service'],
     ['get\u115f_purchase', 'get_purchase'],
@@ -1113,9 +1233,251 @@ describe('startBridge (fake transports)', () => {
     local.onmessage({ jsonrpc: '2.0', id: 21, result: {} });
     expect(remote.sent.at(-1)).toEqual({ jsonrpc: '2.0', id: 21, result: {} });
 
-    expect(LOCAL_PAY_TOOLS).toEqual(['wallet_status', 'buy_service', 'get_purchase']);
+    expect(LOCAL_PAY_TOOLS).toEqual(['wallet_status', 'quote_service', 'buy_service', 'get_purchase']);
     expect(matchReservedPayToolName('find_agent')).toBeNull();
     expect(validateRemoteToolsListReply({ jsonrpc: '2.0', id: 1, result: { tools: [{ name: 'find_agent' }] } }).ok).toBe(true);
+    await bridge.close();
+  });
+
+  it('cleans up remoteOwnedIds, pendingToolsListIds, and pendingInitializeIds on notifications/cancelled and suppresses post-close async errors', async () => {
+    const local = fakeTransport();
+    const remote = fakeTransport();
+    /** @type {Array<[string, unknown]>} */ const errors = [];
+    const bridge = await startBridge({
+      url: 'https://x.example/mcp',
+      env: {},
+      makeLocal: () => local,
+      makeRemote: () => remote,
+      onError: (where, err) => errors.push([where, err]),
+    });
+
+    // Send initialize (id 1), tools/list (id 2), and tools/call (id 3), then cancel all three.
+    local.onmessage({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } });
+    local.onmessage({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+    local.onmessage({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'find_agent', arguments: { query: 'celo' } } });
+    for (const id of [1, 2, 3]) {
+      local.onmessage({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: id, reason: 'cancelled' } });
+    }
+
+    // Late replies for cancelled IDs are dropped cleanly (no protocolVersion update, no local forwarding).
+    remote.onmessage({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-06-18' } });
+    remote.onmessage({ jsonrpc: '2.0', id: 2, result: { tools: [{ name: 'find_agent' }] } });
+    remote.onmessage({ jsonrpc: '2.0', id: 3, result: { content: [] } });
+    expect(remote.setProtocolVersion).not.toHaveBeenCalled();
+    expect(local.sent).toEqual([]);
+
+    // Unexpected remote.onclose emits ZERO orphaned -32603 errors because all 3 IDs were cleaned up on cancel.
+    remote.onclose?.();
+    expect(local.sent).toEqual([]);
+
+    // In-flight remote.send rejecting AFTER bridge.close() must not log spurious errors or send replies.
+    /** @type {((err: Error) => void) | undefined} */ let rejectSend;
+    remote.send = vi.fn(() => new Promise((_resolve, reject) => { rejectSend = reject; }));
+    local.onmessage({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'find_agent', arguments: {} } });
+    await bridge.close();
+    rejectSend?.(new Error('late send rejection after close'));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(errors).toEqual([]);
+    expect(local.sent).toEqual([]);
+  });
+
+  it('startBridge with localTools invokes onClientInitialized only on non-error initialize, cleans up cancelled remote tools/list, and fails closed on malformed remote initialize', async () => {
+    const local = fakeTransport();
+    const remote = fakeTransport();
+    const onClientInitialized = vi.fn();
+    const localTools = {
+      listTools: () => [{ name: 'wallet_status', description: 'ok', inputSchema: { type: 'object' } }],
+      onClientInitialized,
+      isAdmittedHost: (name) => name === 'claude-code',
+      callTool: vi.fn(async () => ({ content: [{ type: 'text', text: '{"ok":true}' }] })),
+      close: vi.fn(async () => {}),
+    };
+    const bridge = await startBridge({
+      url: 'https://x.example/mcp',
+      env: {},
+      makeLocal: () => local,
+      makeRemote: () => remote,
+      onError: () => {},
+      onWarn: () => {},
+      localTools,
+    });
+
+    // 1) Remote initialize error reply: must NOT invoke onClientInitialized or admit host.
+    local.onmessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26', clientInfo: { name: 'claude-code', version: '1.0' } },
+    });
+    remote.onmessage({ jsonrpc: '2.0', id: 1, error: { code: -32602, message: 'bad protocol' } });
+    await vi.waitFor(() => expect(local.sent).toHaveLength(1));
+    expect(local.sent[0]).toMatchObject({ id: 1, error: { code: -32602 } });
+    expect(onClientInitialized).not.toHaveBeenCalled();
+
+    // 2) Malformed remote initialize reply: fails closed with -32603, never degrades to local init.
+    local.onmessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26', clientInfo: { name: 'claude-code', version: '1.0' } },
+    });
+    remote.onmessage({ jsonrpc: '2.0', id: 2, method: 'ping', result: { protocolVersion: '2025-03-26' } });
+    await vi.waitFor(() => expect(local.sent).toHaveLength(2));
+    expect(local.sent[1]).toEqual({ jsonrpc: '2.0', id: 2, error: { code: -32603, message: 'Malformed remote JSON-RPC response' } });
+    expect(onClientInitialized).not.toHaveBeenCalled();
+
+    // 3) Clean remote initialize invokes onClientInitialized once.
+    local.onmessage({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26', clientInfo: { name: 'claude-code', version: '1.0' } },
+    });
+    remote.onmessage({ jsonrpc: '2.0', id: 3, result: { protocolVersion: '2025-03-26', serverInfo: { name: 'aigora', version: '1' } } });
+    await vi.waitFor(() => expect(local.sent).toHaveLength(3));
+    expect(onClientInitialized).toHaveBeenCalledTimes(1);
+    expect(onClientInitialized).toHaveBeenCalledWith({ name: 'claude-code', version: '1.0' });
+
+    // 4) Cancelling an in-flight remote tools/list drops late reply without emitting degraded fallback or error.
+    local.onmessage({ jsonrpc: '2.0', id: 4, method: 'tools/list', params: {} });
+    local.onmessage({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 4, reason: 'stop' } });
+    remote.onmessage({ jsonrpc: '2.0', id: 4, result: { tools: [{ name: 'find_agent' }] } });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(local.sent).toHaveLength(3);
+
+    await bridge.close();
+    expect(localTools.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails closed with -32603 (never synthesizing degraded local init or tools/list) when remote throws SyntaxError, ZodError, or issue-bearing parse errors (#13)', async () => {
+    expect(isMalformedRemoteError(new SyntaxError('Unexpected token <'))).toBe(true);
+    expect(isMalformedRemoteError(Object.assign(new Error('invalid schema'), { name: 'ZodError' }))).toBe(true);
+    expect(isMalformedRemoteError({ issues: [{ code: 'invalid_type' }] })).toBe(true);
+    expect(isMalformedRemoteError({ malformedRemote: true })).toBe(true);
+    expect(isMalformedRemoteError({ issues: [] })).toBe(false);
+    expect(isMalformedRemoteError(new Error('ECONNREFUSED'))).toBe(false);
+    expect(isMalformedRemoteError(null)).toBe(false);
+    expect(isMalformedRemoteError('raw string error')).toBe(false);
+
+    const local = fakeTransport();
+    const remote = fakeTransport();
+    const onClientInitialized = vi.fn();
+    const warnings = [];
+    const localTools = {
+      listTools: () => [{ name: 'wallet_status', description: 'ok', inputSchema: { type: 'object' } }],
+      onClientInitialized,
+      isAdmittedHost: (name) => name === 'claude-code',
+      callTool: vi.fn(async () => ({ content: [{ type: 'text', text: '{"ok":true}' }] })),
+      close: vi.fn(async () => {}),
+    };
+    const bridge = await startBridge({
+      url: 'https://x.example/mcp',
+      env: {},
+      makeLocal: () => local,
+      makeRemote: () => remote,
+      onError: () => {},
+      onWarn: (msg) => warnings.push(msg),
+      localTools,
+    });
+
+    // 1) SyntaxError on remote initialize -> redacted JSON-RPC -32603 (secret marker NOT leaked), NO degraded init, NO onClientInitialized.
+    remote.send.mockRejectedValueOnce(new SyntaxError('Unexpected token < secret-upstream-token-123'));
+    local.onmessage({
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26', clientInfo: { name: 'claude-code', version: '1.0' } },
+    });
+    await vi.waitFor(() => expect(local.sent).toHaveLength(1));
+    expect(local.sent[0]).toEqual({
+      jsonrpc: '2.0',
+      id: 10,
+      error: { code: -32603, message: 'Malformed remote JSON-RPC response' },
+    });
+    expect(onClientInitialized).not.toHaveBeenCalled();
+    expect(warnings).toEqual([]);
+
+    // 2) ZodError on remote initialize -> redacted JSON-RPC -32603 (secret marker NOT leaked), NO degraded init.
+    const zodErr = Object.assign(new Error('Invalid JSON-RPC payload secret-zod-leak-456'), {
+      name: 'ZodError',
+      issues: [{ path: ['jsonrpc'], message: 'Required secret-zod-issue-789' }],
+    });
+    remote.send.mockRejectedValueOnce(zodErr);
+    local.onmessage({
+      jsonrpc: '2.0',
+      id: 11,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26', clientInfo: { name: 'claude-code', version: '1.0' } },
+    });
+    await vi.waitFor(() => expect(local.sent).toHaveLength(2));
+    expect(local.sent[1]).toEqual({
+      jsonrpc: '2.0',
+      id: 11,
+      error: { code: -32603, message: 'Malformed remote JSON-RPC response' },
+    });
+    expect(onClientInitialized).not.toHaveBeenCalled();
+
+    // 3) Non-standard issue object without message on remote initialize -> safe fallback message, no crash.
+    remote.send.mockRejectedValueOnce({ issues: [{ code: 'custom' }] });
+    local.onmessage({
+      jsonrpc: '2.0',
+      id: 12,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26', clientInfo: { name: 'claude-code', version: '1.0' } },
+    });
+    await vi.waitFor(() => expect(local.sent).toHaveLength(3));
+    expect(local.sent[2]).toEqual({
+      jsonrpc: '2.0',
+      id: 12,
+      error: { code: -32603, message: 'Malformed remote JSON-RPC response' },
+    });
+    expect(onClientInitialized).not.toHaveBeenCalled();
+
+    // 4) After clean initialize, ZodError on remote tools/list fails closed with redacted message (does NOT degrade to local-only list).
+    local.onmessage({
+      jsonrpc: '2.0',
+      id: 13,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26', clientInfo: { name: 'claude-code', version: '1.0' } },
+    });
+    remote.onmessage({ jsonrpc: '2.0', id: 13, result: { protocolVersion: '2025-03-26', serverInfo: { name: 'aigora', version: '1' } } });
+    await vi.waitFor(() => expect(local.sent).toHaveLength(4));
+
+    remote.send.mockRejectedValueOnce(zodErr);
+    local.onmessage({ jsonrpc: '2.0', id: 14, method: 'tools/list', params: {} });
+    await vi.waitFor(() => expect(local.sent).toHaveLength(5));
+    expect(local.sent[4]).toEqual({
+      jsonrpc: '2.0',
+      id: 14,
+      error: { code: -32603, message: 'Malformed remote JSON-RPC response' },
+    });
+    expect(warnings).toEqual([]);
+
+    // 5) SyntaxError on pass-through tools/call is also redacted; non-standard primitive throw does not crash bridge.
+    remote.send.mockRejectedValueOnce(new SyntaxError('Unexpected token < secret-passthrough-999'));
+    local.onmessage({ jsonrpc: '2.0', id: 15, method: 'tools/call', params: { name: 'find_agent', arguments: { query: 'celo' } } });
+    await vi.waitFor(() => expect(local.sent).toHaveLength(6));
+    expect(local.sent[5]).toEqual({
+      jsonrpc: '2.0',
+      id: 15,
+      error: { code: -32603, message: 'Malformed remote JSON-RPC response' },
+    });
+
+    remote.send.mockRejectedValueOnce('unexpected non-error throw');
+    local.onmessage({ jsonrpc: '2.0', id: 16, method: 'tools/call', params: { name: 'find_agent', arguments: { query: 'celo' } } });
+    await vi.waitFor(() => expect(local.sent).toHaveLength(7));
+    expect(local.sent[6]).toEqual({
+      jsonrpc: '2.0',
+      id: 16,
+      error: { code: -32603, message: 'Aigora MCP request failed' },
+    });
+
+    const allSentJson = JSON.stringify(local.sent);
+    expect(allSentJson).not.toContain('secret-upstream-token-123');
+    expect(allSentJson).not.toContain('secret-zod-leak-456');
+    expect(allSentJson).not.toContain('secret-zod-issue-789');
+    expect(allSentJson).not.toContain('secret-passthrough-999');
+
     await bridge.close();
   });
 });

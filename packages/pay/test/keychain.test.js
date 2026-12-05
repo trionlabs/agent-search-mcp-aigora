@@ -376,4 +376,20 @@ describe('deterministic backend encoding in item.service (env-drift immunity)', 
     const lockedStore = createKeyStore({ platform: 'linux', dir, secretToolBin: lockedBin, hasCommand: () => true });
     await expect(lockedStore.read(item)).rejects.toMatchObject({ code: 'wallet_locked' });
   });
+
+  it('Must-Fix #1: survives child.stdin EPIPE when an OS keychain helper exits before reading stdin', async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'aigora-epipe-')));
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const item = { service: serviceName('secret-tool', '1234567890abcdef'), account: WALLET };
+    // Exit immediately without reading stdin so writing a large payload triggers EPIPE on child.stdin.
+    const quickExitBin = fakeScript(`process.exit(1);`).bin;
+    const store = createKeyStore({ backend: 'secret-tool', platform: 'linux', dir, secretToolBin: quickExitBin, hasCommand: () => true });
+    await expect(store.run(['store'], 'x'.repeat(256 * 1024))).rejects.toThrow();
+    // File keystore remove() cleanly deletes the 0600 file.
+    const fileItem = { service: serviceName('file', '1234567890abcdef'), account: WALLET };
+    const fileStore = createKeyStore({ backend: 'file', dir, askPassphrase: async () => PASS });
+    await fileStore.add(fileItem, TEST_KEY, { passphrase: PASS });
+    expect(await fileStore.remove(fileItem)).toBe(true);
+    await expect(fileStore.read(fileItem, { passphrase: PASS })).rejects.toMatchObject({ code: 'wallet_not_set_up' });
+  });
 });

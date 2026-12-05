@@ -56,23 +56,24 @@ export function readPolicy(bytes) {
   } catch { return { code: 'policy_invalid' }; }
 }
 
-/** The bytes of a gated `caps` change (Story 3.4). v1 caps may only go down, the burst may only tighten,
- * and a renewal starts the window now (which restarts the total and seller approvals). wallet,
- * mainWallet, network, chainId, walletEpoch and keychain always come from `base`. Throws caps_refused. */
+/** The bytes of a gated `caps` change (Story 3.4 + Provisional AD-410 Q4). Caps may be raised or lowered
+ * within the v1 hard ceilings (`$0.10`/`$1`/`$5`, `1..7` days, burst within `5/60s`), and a renewal starts
+ * the window now (which restarts the total and seller approvals). wallet, mainWallet, network, chainId,
+ * walletEpoch and keychain always come from `base`. Throws caps_refused. */
 export function nextPolicy(base, changes, now) {
   const refuse = () => fail('caps_refused'), next = structuredClone(base);
   for (const [name, key] of [['perCall', 'perCallAtomic'], ['daily', 'dailyAtomic'], ['total', 'totalAtomic']]) {
     if (changes[name] === undefined) continue;
     const atomic = listedPriceAtomic(changes[name]);
-    if (atomic === null || money(atomic) > money(base.caps[key])) refuse();
+    if (atomic === null || money(atomic) > money(CAPS[key])) refuse();
     next.caps[key] = atomic;
   }
   if (changes.burstCount !== undefined) {
-    if (!int(changes.burstCount, 1, base.burst.count)) refuse();
+    if (!int(changes.burstCount, 1, BURST.count)) refuse();
     next.burst.count = changes.burstCount;
   }
   if (changes.burstWindowSeconds !== undefined) {
-    if (!int(changes.burstWindowSeconds, base.burst.windowSeconds, 86_400)) refuse();
+    if (!int(changes.burstWindowSeconds, BURST.windowSeconds, 86_400)) refuse();
     next.burst.windowSeconds = changes.burstWindowSeconds;
   }
   if (changes.renew === true) next.validFromMs = now;
@@ -128,8 +129,8 @@ const qualified = (profiles, c, context) => Array.isArray(profiles) && profiles.
   p.operationId === c.service && p.serviceVersion === c.version && p.path === c.path
   && (matchPinned(p, c, context?.selfAgent) || matchLiveCatalog(p, c, context)));
 
-/** Rows S1–S3: shared by decide() and the signer's last-mile recheck. */
-export function walletStop(policy, snapshot, row, payment) {
+/** Rows S1–S3: shared by decide(), decideTier2(), and the signer's last-mile recheck. */
+function walletStop(policy, snapshot, row, payment) {
   if (policy.code === 'wallet_not_set_up' || snapshot.lifecycle !== 'wallet_created') return 'wallet_not_set_up';
   if (policy.code) return policy.code;
   if (policy.sha256 !== snapshot.policySha256) return 'policy_untrusted';
@@ -180,6 +181,80 @@ export function decide({ policy, snapshot, row, kind, details = undefined, quote
   return { result: asks.length ? 'ask' : 'auto', codes: asks, wallet: p.wallet, fingerprint: print, amount: String(amount),
     alias: context.alias, binding: c };
 }
+
+/** Provisional AD-410 Tier 2 decision table: admits any valid HTTPS Celo USDC standard x402 v1/v2 quote
+ * under burner caps/burst/maxAmountUsdc, ALWAYS returning `result: 'ask'` (never `'auto'`, never saved to approvals). */
+export function decideTier2({ policy, snapshot, row, quote, maxAmountAtomic = undefined, sellerLabel = undefined, serviceLabel = undefined, now }) {
+  const stop = (code, extra = {}) => ({ result: 'stop', code, ...extra });
+  const s123 = walletStop(policy, snapshot, row, true);
+  if (s123) return stop(s123);
+  const p = policy.value;
+  const asks = [];
+  if (now < p.validFromMs || now >= p.validUntilMs) {
+    if (String(ON_WINDOW_END) !== 'ask') return stop('policy_expired');
+    asks.push('policy_expired');
+  }
+  if (!quote || typeof quote !== 'object') return stop('challenge_invalid');
+  if (quote.chainId !== row.chainId) return stop('network_mismatch');
+  if (String(quote.asset ?? '').toLowerCase() !== String(row.usdc).toLowerCase()) return stop('unsupported_network');
+  const payTo = typeof quote.payTo === 'string' ? quote.payTo.toLowerCase() : '';
+  if (!ADDRESS.test(payTo)) return stop('challenge_invalid');
+  if (payTo === p.wallet) return stop('self_purchase');
+  const amount = maybe(String(quote.amount ?? ''));
+  if (amount === null || amount <= 0n) return stop('challenge_invalid');
+  if (maxAmountAtomic !== undefined) {
+    const ceiling = maybe(String(maxAmountAtomic));
+    if (ceiling === null || ceiling <= 0n) return stop('invalid_input');
+    if (amount > ceiling) return stop('price_exceeds_max');
+  }
+  if (money(snapshot.spentDayAtomic) + amount > money(p.caps.dailyAtomic)) return stop('daily_cap_reached');
+  if (money(snapshot.spentTotalAtomic) + amount > money(p.caps.totalAtomic)) return stop('total_cap_reached');
+  if (snapshot.burstCount >= p.burst.count) return stop('burst_frozen', { freeze: { wallet: p.wallet, actor: 'burst' } });
+  let parsedUrl;
+  try { parsedUrl = new URL(String(quote.resourceUrl)); } catch { return stop('unsafe_target'); }
+  const binding = {
+    tier: 'standard_x402',
+    agentId: sellerLabel || parsedUrl.origin,
+    service: serviceLabel || parsedUrl.pathname || '/',
+    version: `x402-v${quote.protocolVersion}`,
+    origin: parsedUrl.origin,
+    path: parsedUrl.pathname || '/',
+    resourceUrl: parsedUrl.href,
+    chainId: quote.chainId,
+    asset: String(quote.asset),
+    payTo,
+    payeeAssociation: 'standard_x402',
+    amount: String(amount),
+    maxTimeoutSeconds: quote.maxTimeoutSeconds,
+    protocolVersion: quote.protocolVersion,
+  };
+  const print = sha256(JSON.stringify(sorted({
+    tier: 'standard_x402',
+    chainId: binding.chainId,
+    asset: binding.asset.toLowerCase(),
+    payTo: binding.payTo,
+    amount: binding.amount,
+    resourceUrl: binding.resourceUrl,
+    protocolVersion: binding.protocolVersion,
+  })));
+  asks.push('standard_x402');
+  if (amount > money(p.caps.perCallAtomic)) asks.push('over_per_call_cap');
+  return {
+    result: 'ask',
+    codes: asks,
+    wallet: p.wallet,
+    fingerprint: print,
+    amount: String(amount),
+    alias: 'standard_x402',
+    binding,
+  };
+}
+
+/** Ledger callback for Tier 2 standard x402 evaluation inside a single ledger transaction. */
+export const evaluateTier2 = input => ({ policyBytes, snapshot, now }) => {
+  const policy = readPolicy(policyBytes);
+  return decideTier2({ ...input, policy, now, snapshot: snapshot(query(policy.value, undefined, now)) });
+};
 
 const query = (p, context, now) => ({
   wallet: p?.wallet ?? '', chainId: p?.chainId ?? 0, seller: context?.candidate?.agentId ?? '', alias: context?.alias ?? '',

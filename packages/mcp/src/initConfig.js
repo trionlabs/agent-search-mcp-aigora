@@ -5,7 +5,7 @@ import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { homedir, platform } from 'node:os';
 import { dirname, join, win32 } from 'node:path';
 import { promisify } from 'node:util';
-import { SERVER_ENTRY } from './clientConfig.js';
+import { CLIENTS, SERVER_ENTRY } from './clientConfig.js';
 import pkg from '../package.json' with { type: 'json' };
 
 const PINNED_PACKAGE_ARG = /^@aigora\/mcp@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
@@ -223,5 +223,69 @@ export async function installClientConfig(client, opts = {}) {
     path: target.path,
     ...(preserved ? { preserved } : {}),
     ...(autoPinned ? { autoPinned } : {}),
+  };
+}
+
+/**
+ * Return true when an existing config file or parent app directory indicates `client` is installed.
+ * @param {string} client
+ * @param {string} targetPath
+ * @param {string} home
+ * @returns {boolean}
+ */
+function isClientDetected(client, targetPath, home) {
+  if (client === 'claude-code') {
+    return existsSync(targetPath) || existsSync(join(home, '.claude'));
+  }
+  return existsSync(targetPath) || existsSync(dirname(targetPath));
+}
+
+/**
+ * Atomically install or merge the `aigora` entry for every supported client in `CLIENTS`.
+ * By default (`onlyDetected ?? true`), skips clients that are not detected on disk so
+ * `--client=all` never creates stray config directories for uninstalled apps. Each client config
+ * is updated independently so invalid JSON or a hosted HTTP/SSE entry on one client never modifies
+ * that file or blocks installing healthy sibling clients.
+ * @param {{ env?: NodeJS.ProcessEnv, platform?: NodeJS.Platform, restrictToOwner?: (path: string) => Promise<unknown>, hasLocalWallet?: (env: NodeJS.ProcessEnv) => boolean, install?: typeof installClientConfig, onlyDetected?: boolean }} [opts]
+ */
+export async function installAllClientConfigs(opts = {}) {
+  const env = opts.env ?? process.env;
+  const installOne = opts.install ?? installClientConfig;
+  const onlyDetected = opts.onlyDetected ?? true;
+  const home = env.HOME || env.USERPROFILE || '';
+  /** @type {Array<Record<string, any>>} */
+  const results = [];
+  for (const client of CLIENTS) {
+    try {
+      if (onlyDetected) {
+        const target = initTarget(client, env, opts.platform);
+        if (!target.ok) {
+          results.push({ client, ...target });
+          continue;
+        }
+        if (!isClientDetected(client, target.path, home)) {
+          results.push({
+            client,
+            ok: true,
+            skipped: true,
+            reason: 'client_not_detected',
+            path: target.path,
+          });
+          continue;
+        }
+      }
+      const result = await installOne(client, opts);
+      results.push({ client, ...result });
+    } catch (error) {
+      results.push({
+        client,
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  return {
+    ok: results.every((entry) => entry.ok),
+    results,
   };
 }

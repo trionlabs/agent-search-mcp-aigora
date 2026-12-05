@@ -74,7 +74,7 @@ describe('stdio ⇄ streamable-http round-trip against local fixture MCP server'
       jsonrpc: '2.0',
       id: 1,
       method: 'initialize',
-      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'roundtrip-test', version: '0.3.2' } },
+      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'roundtrip-test', version: '0.4.0' } },
     });
     const init = await replyFor(bridge, 1);
     expect(init.result?.serverInfo?.name).toBeTruthy();
@@ -85,6 +85,7 @@ describe('stdio ⇄ streamable-http round-trip against local fixture MCP server'
     const names = (tools.result?.tools ?? []).map((t) => t.name);
     expect(names).toEqual(['find_agent']);
     expect(names).not.toContain('wallet_status');
+    expect(names).not.toContain('quote_service');
 
     rpc(bridge, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'find_agent', arguments: { query: 'x' } } });
     const call = await replyFor(bridge, 3);
@@ -97,7 +98,7 @@ describe('stdio ⇄ streamable-http round-trip against local fixture MCP server'
     expect(bridgeErr.join('').trim().split('\n')).toEqual([`[aigora-mcp] bridging stdio ⇄ ${fixture.url}`]);
   }, 30_000);
 
-  it('multiplexes local wallet_status/buy_service/get_purchase with remote tools when a local wallet exists', async () => {
+  it('multiplexes local wallet_status/quote_service/buy_service/get_purchase with remote tools when a local wallet exists', async () => {
     const walletHome = mkdtempSync(path.join(tmpdir(), 'aigora-mcp-roundtrip-wallet-'));
     tempHomes.push(walletHome);
     const { runWalletCli } = await import(new URL('../dist/wallet-cli.js', import.meta.url).href);
@@ -144,7 +145,7 @@ describe('stdio ⇄ streamable-http round-trip against local fixture MCP server'
       jsonrpc: '2.0',
       id: 1,
       method: 'initialize',
-      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'claude-code', version: '0.3.2' } },
+      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'claude-code', version: '0.4.0' } },
     });
     const init = await replyFor(muxBridge, 1);
     expect(init.result?.serverInfo?.name).toBeTruthy();
@@ -155,6 +156,7 @@ describe('stdio ⇄ streamable-http round-trip against local fixture MCP server'
     const names = (tools.result?.tools ?? []).map((t) => t.name);
     expect(names).toContain('find_agent');
     expect(names).toContain('wallet_status');
+    expect(names).toContain('quote_service');
     expect(names).toContain('buy_service');
     expect(names).toContain('get_purchase');
 
