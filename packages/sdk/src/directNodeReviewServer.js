@@ -239,18 +239,27 @@ function decisionPage(nonce) {
     const approvedText = typeof shown.approved === 'string' ? clean(shown.approved) : 'Decision recorded — you can close this tab.';
     const rejectedText = typeof shown.rejected === 'string' ? clean(shown.rejected) : 'Rejected — you can close this tab.';
     const unavailableText = typeof shown.unavailable === 'string' ? clean(shown.unavailable) : 'Approval unavailable — you can close this tab.';
+    let sent = false;
     buttons.forEach((button, index) => {
       const choice = index === 0 ? 'reject' : 'approve';
       button.textContent = clean(shown[choice]);
       button.disabled = false;
       button.addEventListener('click', () => {
+        if (sent) return;
+        sent = true;
         buttons.forEach(other => { other.disabled = true; });
-        fetch('/decide', {method: 'POST', credentials: 'omit', headers: {...headers, 'content-type': 'application/json'},
+        fetch('/decide', {method: 'POST', keepalive: true, credentials: 'omit', headers: {...headers, 'content-type': 'application/json'},
           body: JSON.stringify({actionId: review.actionId, displayHash: review.displayHash, choice})}).then(r => {
             status.textContent = r.ok ? (choice === 'approve' ? approvedText : rejectedText) : unavailableText;
           }).catch(() => { status.textContent = unavailableText; });
       }, {once: true});
     });
+    window.addEventListener('pagehide', () => {
+      if (sent) return;
+      sent = true;
+      fetch('/decide', {method: 'POST', keepalive: true, credentials: 'omit', headers: {...headers, 'content-type': 'application/json'},
+        body: JSON.stringify({actionId: review.actionId, displayHash: review.displayHash, choice: 'reject'})}).catch(() => {});
+    }, {once: true});
   }).catch(() => { status.textContent = 'Approval unavailable — you can close this tab.'; });
 })();
 </script></html>`;

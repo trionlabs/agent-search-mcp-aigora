@@ -336,3 +336,47 @@ it('directBuyer.observe() enforces optional payTo/recipient receipt consistency 
     }
   }
 });
+
+it('cancels unused response bodies on non-402 challenge errors and mismatched x-request-id paid responses', async () => {
+  const non402Cancel = vi.fn(async () => {});
+  const buyer1 = constructor()(options({
+    fetchImpl: async () => /** @type {any} */ ({
+      status: 500,
+      headers: new Headers(),
+      body: { cancel: non402Cancel },
+    }),
+  }));
+  await expect(prepare(buyer1)).rejects.toThrow('challenge_unavailable');
+  expect(non402Cancel).toHaveBeenCalledTimes(1);
+
+  const badHeaderCancel = vi.fn(async () => {});
+  const buyer2 = constructor()(options({
+    fetchImpl: async () => /** @type {any} */ ({
+      status: 402,
+      headers: new Headers({ 'payment-required': 'not-valid-base64-json' }),
+      body: { cancel: badHeaderCancel },
+    }),
+  }));
+  await expect(prepare(buyer2)).rejects.toThrow('challenge_invalid');
+  expect(badHeaderCancel).toHaveBeenCalledTimes(1);
+
+  const mismatchCancel = vi.fn(async () => {});
+  const store = storage();
+  const buyer3 = constructor()(options({
+    bindings: { selected: sellerBinding },
+    storage: store,
+    getOwner: () => sellerOwner,
+    fetchImpl: async (_url, init) => {
+      if (!init.headers['payment-signature']) return paymentRequired(sellerChallenge(sellerBinding));
+      return /** @type {any} */ ({
+        status: 200,
+        headers: new Headers({ 'x-request-id': 'other-purchase' }),
+        body: { cancel: mismatchCancel },
+      });
+    },
+  }));
+  await buyer3.prepare({ purchaseId: 'purchase-cancel', serviceKey: 'selected', input });
+  const paid = await buyer3.pay('purchase-cancel', { signer: account });
+  expect(paid).toMatchObject({ state: 'recoverable_error', payment: 'unknown', error: 'invalid_response' });
+  expect(mismatchCancel).toHaveBeenCalledTimes(1);
+});

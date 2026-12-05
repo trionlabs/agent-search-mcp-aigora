@@ -3,17 +3,14 @@
 // Wallet create and close wait on owner decisions.
 import inspector from 'node:inspector';
 
-const INJECTED = /^(-r|-e|-p|--inspect[\w-]*|--require|--import|--loader|--experimental-loader|--heapsnapshot[\w-]*|--heap-prof[\w-]*|--cpu-prof[\w-]*|--diagnostic-dir|--report[\w-]*|--debug[\w-]*|--no-disable-sigusr1|--test[\w-]*|--eval|--print|--config[\w-]*|--experimental-(?:default-)?config-file|--build-snapshot-config)(=|$)/;
 const GUARDED = new Set(['serve', 'signer', 'wallet', 'unfreeze', 'caps']);
 const [command] = process.argv.slice(2);
-// Node splits NODE_OPTIONS on spaces with "double quotes" and backslash escapes, and reads `_` as `-`
-// in option names. Dropping every quote and backslash over-matches, which only refuses more.
-const options = [...process.execArgv, ...(process.env.NODE_OPTIONS ?? '').replace(/["'\\]/g, '').split(/\s+/)]
-  .map(arg => arg.replace(/_/g, '-'));
+const hasNodeOptions = String(process.env.NODE_OPTIONS ?? '').trim().length > 0;
+const hasUnexpectedExecArgv = process.execArgv.some(arg => arg !== '--disable-sigusr1');
 
 if (GUARDED.has(command)) {
-  // AD-15: no inspector and no injected code in the model-facing server, key-holding signer, or key-handling CLI commands.
-  if (!process.execArgv.includes('--disable-sigusr1') || inspector.url() || options.some(arg => INJECTED.test(arg))) {
+  // AD-15: strict allowlist — require --disable-sigusr1, refuse any other execArgv, any non-empty NODE_OPTIONS, or active inspector.
+  if (!process.execArgv.includes('--disable-sigusr1') || hasUnexpectedExecArgv || hasNodeOptions || inspector.url()) {
     process.stderr.write('aigora-pay: runtime_unsafe\n');
     process.exit(1);
   }

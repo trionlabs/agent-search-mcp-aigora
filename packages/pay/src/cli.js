@@ -90,28 +90,35 @@ async function ask(question) {
   try { return await reader.question(question); } finally { reader.close(); }
 }
 
-/** Masked TTY passphrase entry; never echoes characters, decodes streaming UTF-8, skips ANSI CSI escape sequences, and refuses non-raw streams. */
-function askSecret(question) {
+/** Masked TTY passphrase entry; never echoes characters, decodes streaming UTF-8, skips ANSI CSI escape sequences,
+ * rejects cleanly on EOF/close, and refuses non-raw streams. */
+export function askSecret(question, input = process.stdin, errOut = process.stderr) {
   return new Promise((resolve, reject) => {
-    if (!process.stdin.isTTY || typeof process.stdin.setRawMode !== 'function') {
+    if (!input?.isTTY || typeof input.setRawMode !== 'function') {
       reject(Object.assign(new Error('not_a_terminal'), { code: 'not_a_terminal' }));
       return;
     }
-    process.stderr.write(question);
-    const wasRaw = process.stdin.isRaw;
-    process.stdin.setRawMode(true);
-    process.stdin.resume();
+    errOut.write(question);
+    const wasRaw = input.isRaw;
+    input.setRawMode(true);
+    input.resume();
     const decoder = new StringDecoder('utf8');
     const chars = [];
     let escState = 0; // 0 = normal, 1 = saw ESC, 2 = inside CSI sequence
+    let settled = false;
     const finish = (err, value = '') => {
-      process.stdin.off('data', onData);
-      try { process.stdin.setRawMode(wasRaw); } catch {}
-      process.stdin.pause();
-      process.stderr.write('\n');
+      if (settled) return;
+      settled = true;
+      input.off('data', onData);
+      input.off('end', onEof);
+      input.off('close', onEof);
+      try { input.setRawMode(wasRaw); } catch {}
+      input.pause();
+      errOut.write('\n');
       chars.fill('');
       if (err) reject(err); else resolve(value);
     };
+    const onEof = () => finish(Object.assign(new Error('not_acknowledged'), { code: 'not_acknowledged' }));
     const onData = chunk => {
       const text = Buffer.isBuffer(chunk) ? decoder.write(chunk) : String(chunk);
       for (const ch of text) {
@@ -132,7 +139,9 @@ function askSecret(question) {
         else if (ch >= ' ') chars.push(ch);
       }
     };
-    process.stdin.on('data', onData);
+    input.on('data', onData);
+    input.once('end', onEof);
+    input.once('close', onEof);
   });
 }
 
@@ -155,8 +164,10 @@ const terminal = (env, dir = payDir(), store) => ({
 });
 
 const printer = out => value => out.write(`${JSON.stringify(value)}\n`);
-/** Run `work(ledger, wallet)` on the current wallet, after the gate when `io` is given. */
-async function onWallet({ dir, out, now, env = undefined, io, before = () => null }, work) {
+/** Run `work(ledger, wallet)` on the current wallet, after the gate when `io` is given.
+ * @param {{ dir: string, out: any, now: () => number, env?: Record<string, string | undefined>, io?: any, before?: (wallet: string) => string | null }} opts
+ * @param {(ledger: any, wallet: string, print: (value: any) => void) => number} work */
+async function onWallet({ dir, out, now, env = undefined, io = undefined, before = _wallet => null }, work) {
   const print = printer(out);
   let ledger;
   try { ledger = openLedger(dir, { now, env }); } catch (error) { print({ code: error.code ?? 'wallet_unavailable' }); return 1; }
@@ -176,6 +187,7 @@ export function unfreeze({ dir = payDir(), out = process.stdout, now = Date.now,
   return onWallet({ dir, out, now, env, io }, (ledger, wallet, print) => { print({ frozen: false, changed: ledger.setFrozen(wallet, false) }); return 0; });
 }
 
+/** @type {import('node:util').ParseArgsOptionsConfig} */
 const CAPS_FLAGS = { 'per-call': { type: 'string' }, daily: { type: 'string' }, total: { type: 'string' }, days: { type: 'string' },
   'burst-count': { type: 'string' }, 'burst-window': { type: 'string' }, renew: { type: 'boolean' } };
 const count = value => value === undefined ? undefined : /^\d{1,9}$/.test(value) ? Number(value) : NaN;
@@ -229,6 +241,7 @@ function keychainOps(keyStore, address) {
   };
 }
 
+/** @type {import('node:util').ParseArgsOptionsConfig} */
 const WALLET_FLAGS = { client: { type: 'string' }, network: { type: 'string' }, keystore: { type: 'string' },
   service: { type: 'string' }, account: { type: 'string' }, oa: { type: 'string' } };
 const run = promisify(execFile);
@@ -258,10 +271,12 @@ export async function wallet({ argv = [], dir = payDir(), out = process.stdout, 
     [action] = parsed.positionals; flags = parsed.values;
     if (parsed.positionals.length !== 1 || action !== 'create' || typeof flags.client !== 'string'
       || flags.service !== undefined || flags.account !== undefined || flags.oa !== undefined
-      || (flags.keystore !== undefined && !['auto', 'file'].includes(flags.keystore))) throw new Error();
+      || (flags.network !== undefined && typeof flags.network !== 'string')
+      || (flags.keystore !== undefined && (typeof flags.keystore !== 'string' || !['auto', 'file'].includes(flags.keystore)))) throw new Error();
   } catch { print({ code: 'usage' }); return 2; }
 
-  const row = ROWS[flags.network ?? MAINNET.name];
+  const networkName = typeof flags.network === 'string' ? flags.network : MAINNET.name;
+  const row = ROWS[networkName];
   if (!row || (flags.network !== undefined && flags.network !== ROW.name && flags.network !== MAINNET.name)) {
     print({ code: 'network_unsupported' }); return 1;
   }
@@ -476,13 +491,16 @@ export function log({ dir = payDir(), out = process.stdout, env = undefined } = 
   let ledger;
   try { ledger = openLedger(dir, { env }); }
   catch (error) {
-    if (error.code !== 'wallet_not_set_up') throw error;
-    out.write('wallet_not_set_up\n');
-    return 0;
+    if (error?.code === 'wallet_not_set_up') {
+      out.write('wallet_not_set_up\n');
+      return 0;
+    }
+    printer(out)({ code: error?.code ?? 'wallet_unavailable' });
+    return 1;
   }
   try {
     for (const p of ledger.payments()) {
-      const reasons = JSON.parse(p.reasons);
+      const reasons = JSON.parse(String(p.reasons));
       out.write(`${['payment', iso(p.created_at), p.seller, p.service, usdc(p.amount), p.payee_association, p.decided_by,
         reasons.length ? reasons.join(',') : '-', p.purchase_id, p.status, p.outcome ?? '-'].join('\t')}\n`);
     }

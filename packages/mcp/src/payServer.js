@@ -12,7 +12,14 @@ import { createNodeDirectDocumentReader } from '../../sdk/src/directNode.js';
 import { MAINNET, ROW, publicClient } from '../../pay/src/chain.js';
 import { CLIENTS as PAY_CLIENTS, REFUSED_CLIENTS as PAY_REFUSED_CLIENTS } from '../../pay/src/config.js';
 import { payDir, resolvePayHome } from '../../pay/src/ledger.js';
-import { createSelection, createServer, scrubSignerEnv, signerClient } from '../../pay/src/server.js';
+import {
+  apiKeyForRow as payApiKeyForRow,
+  createSelection,
+  createServer,
+  scrubSignerEnv,
+  signerClient,
+  validApiKey,
+} from '../../pay/src/server.js';
 import {
   LOCAL_PAY_TOOLS,
   formatBridgeError,
@@ -31,12 +38,6 @@ const TARGET_BOUND_TOOLS = new Set(['buy_service', 'get_purchase']);
 const VALID_CLIENT_REQUEST_ID = /^[\w.-]{1,64}$/;
 const INTERNAL_PAY_PREFIX = '__aigora_pay_';
 const PAY_CANCELLED = Symbol('pay_cancelled');
-
-function validApiKey(raw) {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  return trimmed.length > 0 && trimmed.length <= 512 && /^[A-Za-z0-9_-]+$/.test(trimmed) ? trimmed : null;
-}
 
 function isValidClientRequestId(id) {
   if (typeof id === 'number') return Number.isFinite(id) && VALID_CLIENT_REQUEST_ID.test(String(id));
@@ -65,29 +66,54 @@ function defaultSignerCommand() {
   return [process.execPath, '--disable-sigusr1', fileURLToPath(new URL('../dist/pay-signer.js', import.meta.url))];
 }
 
-/** Return `apiKey` only when `bridgeUrl` shares the exact origin of `row.mcpUrl` (never send a Mainnet key to RC or vice versa). */
+/**
+ * Return `apiKey` only when `bridgeUrl` shares the exact origin of `row.mcpUrl`
+ * (never send a Mainnet key to RC or vice versa).
+ * @param {{ name?: string, mcpUrl?: string } | null | undefined} row
+ * @param {unknown} apiKey
+ * @param {URL | string | null | undefined} bridgeUrl
+ * @returns {string | null}
+ */
 export function apiKeyForRow(row, apiKey, bridgeUrl) {
-  const key = validApiKey(apiKey);
-  if (!key || !row?.mcpUrl || !bridgeUrl) return null;
-  try {
-    const rowOrigin = new URL(row.mcpUrl).origin;
-    const targetOrigin = bridgeUrl instanceof URL ? bridgeUrl.origin : new URL(bridgeUrl).origin;
-    return rowOrigin === targetOrigin ? key : null;
-  } catch {
-    return null;
-  }
+  if (!bridgeUrl) return null;
+  const targetUrl = bridgeUrl instanceof URL
+    ? bridgeUrl.href
+    : typeof bridgeUrl === 'string'
+      ? bridgeUrl.trim()
+      : '';
+  if (!targetUrl) return null;
+  return payApiKeyForRow(/** @type {any} */ (row), /** @type {any} */ (apiKey), targetUrl);
 }
 
-/** Row discovery MCP client (get_agent_profile only). Sends AIGORA_API_KEY Bearer header ONLY to `row.mcpUrl`. */
+/**
+ * Row discovery MCP client (`get_agent_profile` only). Sends `AIGORA_API_KEY` Bearer header ONLY to `row.mcpUrl`.
+ * @param {{ mcpUrl: string }} [row]
+ * @param {string | null} [apiKey]
+ * @param {(url: URL, options?: { requestInit?: { headers: { authorization: string } } }) => any} [createTransport]
+ */
 export function rowMcp(row = ROW, apiKey = null, createTransport = (url, options) => new StreamableHTTPClientTransport(url, options)) {
+  /** @type {Promise<Client> | undefined} */
   let connected;
+  let closed = false;
+  /** @type {Promise<void> | undefined} */
+  let closePromise;
   const key = validApiKey(apiKey);
   const requestInit = key ? { headers: { authorization: `Bearer ${key}` } } : undefined;
   return {
+    /**
+     * @param {any} params
+     * @param {any} [schema]
+     * @param {any} [options]
+     */
     async callTool(params, schema, options) {
+      if (closed) throw new Error('row MCP client closed');
       connected ??= (async () => {
         const client = new Client({ name: 'aigora-mcp', version: PACKAGE_VERSION });
         await client.connect(createTransport(new URL(row.mcpUrl), requestInit ? { requestInit } : undefined));
+        if (closed) {
+          await client.close().catch(() => {});
+          throw new Error('row MCP client closed');
+        }
         return client;
       })().catch((error) => {
         connected = undefined;
@@ -95,20 +121,38 @@ export function rowMcp(row = ROW, apiKey = null, createTransport = (url, options
       });
       return (await connected).callTool(params, schema, options);
     },
+    close() {
+      closed = true;
+      closePromise ??= (async () => {
+        const pending = connected;
+        connected = undefined;
+        if (!pending) return;
+        const client = await pending.catch(() => null);
+        if (client) await client.close().catch(() => {});
+      })();
+      return closePromise;
+    },
   };
 }
 
+/** @param {Record<string, any>} [opts] */
 function createDefaultPayServer(opts = {}) {
   const env = opts.env ?? process.env;
   const home = opts.home ?? resolvePayHome(env);
   const dir = payDir(home);
   const apiKey = opts.apiKey === undefined ? validApiKey(env.AIGORA_API_KEY) : validApiKey(opts.apiKey);
   const bridgeUrl = opts.bridgeUrl ?? null;
-  const makeRowMcp = (row) => rowMcp(
-    row,
-    apiKeyForRow(row, apiKey, bridgeUrl),
-    opts.createRowMcpTransport,
-  );
+  /** @type {Array<{ close: () => Promise<void> }>} */
+  const rowMcps = [];
+  const makeRowMcp = (row) => {
+    const client = rowMcp(
+      row,
+      apiKeyForRow(row, apiKey, bridgeUrl),
+      opts.createRowMcpTransport,
+    );
+    rowMcps.push(client);
+    return client;
+  };
   const readPublicDocument = opts.readPublicDocument ?? createNodeDirectDocumentReader();
   const rpc = opts.rpc ?? publicClient(ROW);
   const select = opts.select ?? createSelection({ row: ROW, mcp: makeRowMcp(ROW), rpc, readPublicDocument, liveCatalog: true });
@@ -142,12 +186,13 @@ function createDefaultPayServer(opts = {}) {
       : {}),
     ...(opts.submitReceiptFeedback ? { submitReceiptFeedback: opts.submitReceiptFeedback } : {}),
   });
-  return { server, signer };
+  return { server, signer, rowMcps };
 }
 
 /**
  * Start the multiplexed stdio <-> (remote HTTP + local in-memory pay server) bridge.
  * Rejects any remote `tools/list` response containing local payment tool names.
+ * @param {Record<string, any>} [opts]
  */
 export async function startPayBridge(opts = {}) {
   const env = opts.env ?? process.env;
@@ -164,9 +209,13 @@ export async function startPayBridge(opts = {}) {
   const remote = opts.makeRemote ? opts.makeRemote(url, requestInit) : new StreamableHTTPClientTransport(url, { requestInit });
 
   const [payServerTransport, payClientTransport] = InMemoryTransport.createLinkedPair();
-  const { server: payServer, signer } = opts.makePayServer
+  const payBundle = opts.makePayServer
     ? opts.makePayServer()
     : createDefaultPayServer({ ...opts, env, apiKey, bridgeUrl: url });
+  const { server: payServer, signer } = payBundle;
+  /** @type {Array<{ close: () => Promise<void> }>} */
+  const rowMcps = Array.isArray(payBundle.rowMcps) ? payBundle.rowMcps : [];
+  const closeRowMcps = () => rowMcps.map((client) => client.close().catch(() => {}));
 
   let paySeq = 0;
   const payPending = new Map();
@@ -208,7 +257,8 @@ export async function startPayBridge(opts = {}) {
     };
   }
 
-  function sendToPay(method, params, clientId, { preserveClientId = false } = {}) {
+  /** @param {string} method @param {any} params @param {any} [clientId] @param {{ preserveClientId?: boolean }} [callOpts] */
+  function sendToPay(method, params, clientId = undefined, { preserveClientId = false } = {}) {
     const id = preserveClientId ? clientId : `${INTERNAL_PAY_PREFIX}${++paySeq}`;
     // targetOf(requestId) in packages/pay coerces String(requestId), so 1 and "1" share one disclosure target.
     const targetKey = preserveClientId ? String(id) : null;
@@ -393,6 +443,10 @@ export async function startPayBridge(opts = {}) {
         sendToRemotePending(msg),
         sendToPay('initialize', msg.params ?? {}),
       ]).then(([remoteReply]) => {
+        const version = remoteReply?.error === undefined ? remoteReply?.result?.protocolVersion : undefined;
+        if (typeof version === 'string' && version.length > 0) {
+          remote.setProtocolVersion?.(version);
+        }
         if (hostAdmitted) payServer.startUnlock?.();
         local.send(remoteReply).catch((err) => onError('local send', err));
       }).catch((err) => {
@@ -512,16 +566,34 @@ export async function startPayBridge(opts = {}) {
 
   let resolveClosed;
   const closed = new Promise((r) => { resolveClosed = r; });
-  const shutdown = () => {
+  const abortInFlightPay = () => {
+    if (payAbortControllers instanceof Map) {
+      for (const controller of payAbortControllers.values()) {
+        controller.abort('bridge closed');
+      }
+    }
+  };
+  /** @type {Promise<void> | null} */
+  let shutdownPromise = null;
+  const shutdown = (fromLocalOnclose = false) => {
+    if (shutdownPromise) return shutdownPromise;
     closing = true;
+    abortInFlightPay();
     failPending(new Error('bridge closed'));
     signer?.close?.();
-    payServer.close().catch(() => {});
-    payClientTransport.close().catch(() => {});
-    remote.close().catch(() => {});
-    resolveClosed();
+    shutdownPromise = (async () => {
+      await Promise.allSettled([
+        ...(fromLocalOnclose ? [] : [Promise.resolve().then(() => local.close())]),
+        Promise.resolve().then(() => remote.close()),
+        Promise.resolve().then(() => payClientTransport.close()),
+        Promise.resolve().then(() => payServer.close()),
+        ...closeRowMcps(),
+      ]);
+      resolveClosed();
+    })();
+    return shutdownPromise;
   };
-  local.onclose = shutdown;
+  local.onclose = () => { void shutdown(true); };
 
   try {
     await payServer.connect(payServerTransport);
@@ -530,20 +602,15 @@ export async function startPayBridge(opts = {}) {
     await local.start();
   } catch (error) {
     closing = true;
+    abortInFlightPay();
     signer?.close?.();
-    await Promise.allSettled([local.close(), remote.close(), payClientTransport.close(), payServer.close()]);
+    await Promise.allSettled([local.close(), remote.close(), payClientTransport.close(), payServer.close(), ...closeRowMcps()]);
     throw new Error(`Could not start the Aigora MCP bridge: ${formatBridgeError(error)}`);
   }
   if (!opts.makeLocal) process.stdin.once('end', () => { local.close().catch(() => {}); });
 
   return {
     closed,
-    close: async () => {
-      closing = true;
-      failPending(new Error('bridge closed'));
-      signer?.close?.();
-      await Promise.allSettled([local.close(), remote.close(), payClientTransport.close(), payServer.close()]);
-      resolveClosed();
-    },
+    close: () => shutdown(false),
   };
 }

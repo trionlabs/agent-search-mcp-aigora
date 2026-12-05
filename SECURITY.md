@@ -5,17 +5,18 @@ Please report a vulnerability privately through this repository's **Security →
 
 Supported version: the latest published `@aigora/mcp`.
 
-`AIGORA_API_KEY` is read from the environment and sent only as a Bearer header to the configured MCP URL (default `https://mcp.aigora.org/mcp`), which must
+`AIGORA_API_KEY` (bounded to `<= 512` chars) is read from the environment and sent only as a Bearer header to the configured MCP URL (default `https://mcp.aigora.org/mcp`), which must
 be `https://` unless it is localhost. In wallet mode, per-row discovery calls (`apiKeyForRow`) forward `AIGORA_API_KEY` only when the bridge origin exactly matches the target row's `mcpUrl` (never leaking a Mainnet key to Sepolia RC or vice versa). When a request fails in transport (network, HTTP status, startup), the bridge's own diagnostics and error replies carry
 a fixed message and, when known, the HTTP status, never the upstream or transport error text. Error responses that the
 MCP server itself returns in JSON-RPC pass through the bridge unchanged. `init` rewrites
 your client config file owner-only (`0600` on macOS and Linux; on Windows the new file's inherited ACL entries are
-removed with `icacls` before anything is written, and `init` fails if that does not succeed). It never adds a key, but
-keeps an `aigora.env` (including a key) that you configured yourself. A URL with a username or password is refused.
+removed with `icacls` before anything is written, and `init` fails if that does not succeed). It never adds a key, preserves
+any existing `aigora.env` (including a key you configured yourself), custom `--url` override, and pinned `@aigora/mcp@x.y.z`
+spec, and fails closed on malformed `aigora.args` or `--url` values. A URL with a username or password is refused.
 
 ## Opt-in local burner wallet (`@aigora/mcp wallet`)
 
-When you explicitly opt in via `npx @aigora/mcp@0.3.0 wallet init` from an interactive local terminal, `@aigora/mcp` creates
+When you explicitly opt in via `npx @aigora/mcp@0.3.1 wallet init` from an interactive local terminal, `@aigora/mcp` creates
 a dedicated petty-cash burner EOA (`<= 5 USDC` total window cap, `<= 1 USDC/24h` rolling daily cap, `<= 0.10 USDC/call`
 automatic-payment threshold — higher single calls within the daily/total caps require explicit human browser approval;
 `wallet caps --renew` starts a new window; `0 CELO` gas) stored in your OS keystore (`macOS Keychain`, Linux
@@ -25,22 +26,27 @@ Linux setup verifies durable local filesystem support before generating a key.
 **Process, protocol & trust boundaries:**
 - During setup (`wallet init`), the interactive CLI generates the key, writes it to the keystore, and verifies key derivation.
 - At runtime (`run`), private key bytes live only inside the isolated `pay-signer` child process (scrubbed env allowlist,
-  AD-15 runtime isolation refusing debugger/preload/config-file flags; the signer binds `valid_before` and commits local
-  spend-cap reservations in SQLite, while the parent `server.js` enforces the union of `inFlightRows` against on-chain
-  USDC balance to prevent concurrent funding TOCTOU races; the signer makes no network calls, though no OS-level network
-  sandbox is applied). When using `--keystore file`, the parent server defers unlocking until the first
-  `buy_service` call (never opening a tab on `initialize`), collects the passphrase over a one-shot `127.0.0.1` loopback
-  page (cancelling cleanly via `pagehide` beacon on tab close and allowing retries), and forwards it to the signer over stdio.
+  AD-15 strict allowlist runtime isolation rejecting ANY non-empty `NODE_OPTIONS` — clear it with
+  `"env": { "NODE_OPTIONS": "" }` if exported by your shell/IDE — and any `execArgv` other than `--disable-sigusr1`;
+  the signer binds `valid_before`, processes IPC lines sequentially, and verifies both active policy window and
+  `policy_sha256` inside `markSigned`'s `BEGIN IMMEDIATE` SQLite transaction, while the parent `server.js` enforces the
+  union of `inFlightRows` against on-chain USDC balance to prevent concurrent funding TOCTOU races; the signer makes no
+  network calls, though no OS-level network sandbox is applied). Both `--keystore file` (lazy unlock on first
+  `buy_service`, never opening a tab on `initialize`) and OS keystores (macOS Keychain, Linux `secret-tool`, Windows
+  DPAPI) retry cleanly on subsequent `buy_service` calls after a startup refusal, cancel, timeout, or signer restart
+  (zero popups on `wallet_status`/frozen/expired).
 - Keys never leave the local machine and never reach the remote MCP server. Local payment tool names (`wallet_status`,
   `buy_service`, `get_purchase`) are reserved in **both walletless and wallet modes**: remote `tools/list` replies
-  attempting to shadow them (including paginated pages or case/whitespace/NFKC/control/bidi tricks) are hard-rejected,
-  and `tools/call` for reserved names is never forwarded to remote.
+  attempting to shadow them (including paginated pages or case/whitespace/NFKC/combining-mark/Default_Ignorable/control/bidi
+  tricks) are hard-rejected, and `tools/call` for reserved names is never forwarded to remote. Negotiated MCP
+  `protocolVersion` is propagated to `StreamableHTTPClientTransport` on `initialize`.
 - Target-bound `buy_service` / `get_purchase` calls enforce strict client JSON-RPC `msg.id` validation, block concurrent
   duplicate or number-vs-string (`1` vs `"1"`) ID collisions (`activeTargetIds`), track cancelled calls until settlement
   (`PAY_CANCELLED`, including numeric `id: 0`), scope private delivery disclosure to the explicit `disclose({ purchaseId })`,
   and bound chain RPC checks to `3s` with a distinct `rpc_unavailable` refusal code.
 - Local browser approval and passphrase screens render seller/provider fields inside isolated `<dl>/<bdi>` rows with
-  control/bidi sanitization and invoke absolute Linux `/usr/bin` or `/bin` paths for `xdg-open` and `secret-tool`.
+  control/bidi sanitization, send `Referrer-Policy`/`Cross-Origin-*` headers, cancel immediately via `pagehide` beacon on
+  tab close, and invoke absolute Linux `/usr/bin` or `/bin` paths for `xdg-open` and `secret-tool`.
   Loopback URLs (`http://127.0.0.1:<port>/#<capability>`) assume a single-user desktop environment because the URL is
   passed to the OS browser launcher in argv; on shared multi-user Linux hosts, use `--keystore file` so every approval
   also requires your passphrase.
@@ -50,9 +56,10 @@ Linux setup verifies durable local filesystem support before generating a key.
   and `redirect: 'error'`. Remote `https://mcp.aigora.org/mcp` is trusted for the `self_agent_identity` profile
   projection returned by `get_agent_profile`.
 - Published `@aigora/mcp` tarballs carry zero runtime npm dependencies and single-copy verified bundles with exact
-  versions in `dist/THIRD_PARTY_LICENSES.txt`; CI and release workflows enforce `npm audit --audit-level=high` across
-  all three workspace packages (`packages/{sdk,pay,mcp}`) and release verification checks `npm audit --audit-level=low`
-  (`0` vulnerabilities).
+  versions in `dist/THIRD_PARTY_LICENSES.txt`; all three workspace packages (`packages/{sdk,pay,mcp}`) pass 100%
+  `checkJs` typechecking (`npm run typecheck`), CI and release workflows enforce `npm audit --audit-level=high` plus
+  `packages/mcp/dist` drift guards, release verification checks `npm audit --audit-level=low` (`0` vulnerabilities), and
+  `0.3.1+` release readback unconditionally requires `slsa.dev/provenance`.
 
 Please include exact OS, Node version, and repro steps when reporting any keystore, signer-isolation, spend-cap,
 plugin-distribution, or bridge vulnerability via GitHub private vulnerability reporting.

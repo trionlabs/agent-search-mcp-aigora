@@ -9,7 +9,7 @@
   "description": "Open-source workspace for @aigora/mcp, @aigora/pay, @aigora/sdk and the Aigora native plugin distribution.",
   "scripts": {
     "build": "npm --prefix packages/mcp run build",
-    "typecheck": "npm --prefix packages/mcp run typecheck && npm --prefix packages/sdk run typecheck",
+    "typecheck": "npm --prefix packages/mcp run typecheck && npm --prefix packages/pay run typecheck && npm --prefix packages/sdk run typecheck",
     "test:sdk": "npm --prefix packages/sdk test",
     "test:pay": "npm --prefix packages/pay test",
     "test:mcp": "npm --prefix packages/mcp test",

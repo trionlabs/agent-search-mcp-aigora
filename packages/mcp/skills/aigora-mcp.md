@@ -20,9 +20,10 @@ Use this skill to work with Aigora's 13 remote MCP tools and 3 opt-in local burn
 - Update your own agent's metadata (`update_agent_intent`): show `human_summary` + `changes`, get explicit approval, then the owner runs `sign_command` with their own keystore (`--account <name>`); never ask for or paste a key
 
 **Opt-in local burner payment tools (3 — only on `claude-code`, `codex`, `openclaw`; `cursor`, `claude-desktop`, and `claude-ai` stay read/intent-only):**
-- Set up an isolated `<= 5 USDC` petty-cash burner wallet interactively via `npx @aigora/mcp@0.3.0 wallet init [--client claude-code|codex|openclaw] [--network celo-mainnet|celo-sepolia-rc] [--keystore auto|file]` (no wallet export or sweep command — fund only what you are willing to spend)
+- Set up an isolated `<= 5 USDC` petty-cash burner wallet interactively via `npx @aigora/mcp@0.3.1 wallet init [--client claude-code|codex|openclaw] [--network celo-mainnet|celo-sepolia-rc] [--keystore auto|file]` (no wallet export or sweep command — fund only what you are willing to spend)
 - Check burner balance, caps, and status (`wallet_status`)
 - Pay for reviewed x402 services with local human review (`buy_service`; with `--keystore file`, passphrase unlock opens lazily on first payment)
 - Recover paid results and receipts (`get_purchase`)
+- If wallet mode fails with `runtime_unsafe`, clear inherited `NODE_OPTIONS` on the `aigora` MCP server entry (`"env": { "NODE_OPTIONS": "" }`) or run `wallet` commands with `NODE_OPTIONS=`
 
 Always confirm with the user before TX-intent tools; never ask for or handle main-wallet keys.

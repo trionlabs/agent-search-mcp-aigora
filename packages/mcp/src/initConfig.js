@@ -6,6 +6,76 @@ import { dirname, join, win32 } from 'node:path';
 import { platform } from 'node:os';
 import { SERVER_ENTRY } from './clientConfig.js';
 
+const PINNED_PACKAGE_ARG = /^@aigora\/mcp@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
+/**
+ * Validate an explicit `--url` value from an existing `aigora` entry. Refuses malformed, empty,
+ * flag-like, control-character, or non-http(s) URLs so `init` never silently drops `--url` and
+ * redirects an existing `env.AIGORA_API_KEY` to the default production host.
+ * @param {unknown} raw
+ * @param {string} configPath
+ * @returns {string}
+ */
+function validatePreservedUrl(raw, configPath) {
+  if (typeof raw !== 'string') {
+    throw new Error(`Refusing to replace malformed aigora --url in ${configPath}`);
+  }
+  const candidate = raw.trim();
+  if (candidate.length === 0 || candidate.startsWith('-') || /[\0\r\n]/.test(candidate)) {
+    throw new Error(`Refusing to replace malformed aigora --url in ${configPath}`);
+  }
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error(`Refusing to replace malformed aigora --url in ${configPath}`);
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error(`Refusing to replace malformed aigora --url in ${configPath}`);
+  }
+  return candidate;
+}
+
+/**
+ * Extract an already-pinned `@aigora/mcp@x.y.z` package spec and/or custom `--url` override from an
+ * existing `aigora` entry so re-running `init` never downgrades a wallet user's version pin to
+ * `@latest` or strips a custom `--url` while carrying over `env.AIGORA_API_KEY`.
+ * Handles launcher delimiters before `run` (e.g. `npm exec -- @aigora/mcp@0.3.1 run --url ...`)
+ * and fails closed on malformed/missing `--url` values.
+ * @param {readonly string[] | undefined} args
+ * @param {string} configPath
+ * @returns {{ pinnedPackage: string | null, customUrl: string | null }}
+ */
+function extractPreservedArgs(args, configPath) {
+  if (!Array.isArray(args)) return { pinnedPackage: null, customUrl: null };
+  let pinnedPackage = null;
+  let customUrl = null;
+  let sawRun = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--') {
+      if (sawRun) break;
+      continue;
+    }
+    if (!sawRun && arg === 'run') {
+      sawRun = true;
+      continue;
+    }
+    const pkgCandidate = arg.startsWith('--package=') ? arg.slice('--package='.length) : arg;
+    if (pinnedPackage === null && PINNED_PACKAGE_ARG.test(pkgCandidate)) {
+      pinnedPackage = pkgCandidate;
+      continue;
+    }
+    if (arg === '--url') {
+      customUrl = validatePreservedUrl(args[i + 1], configPath);
+      i += 1;
+    } else if (arg.startsWith('--url=')) {
+      customUrl = validatePreservedUrl(arg.slice('--url='.length), configPath);
+    }
+  }
+  return { pinnedPackage, customUrl };
+}
+
 /** Resolve the canonical config file + root key for a supported MCP client. */
 export function initTarget(client, env = process.env, os = platform()) {
   const home = env.HOME || env.USERPROFILE;
@@ -84,7 +154,20 @@ export async function installClientConfig(client, opts = {}) {
   if (userEnv !== undefined && (!userEnv || Array.isArray(userEnv) || typeof userEnv !== 'object')) {
     throw new Error(`Refusing to replace non-object aigora.env in ${target.path}`);
   }
-  const entry = { ...SERVER_ENTRY, ...(userEnv === undefined ? {} : { env: userEnv }) };
+  if (existing?.args !== undefined && (!Array.isArray(existing.args) || !existing.args.every((item) => typeof item === 'string'))) {
+    throw new Error(`Refusing to replace invalid aigora.args in ${target.path}`);
+  }
+  const { pinnedPackage, customUrl } = extractPreservedArgs(existing?.args, target.path);
+  const args = [
+    pinnedPackage ?? SERVER_ENTRY.args[0],
+    ...SERVER_ENTRY.args.slice(1),
+    ...(customUrl ? ['--url', customUrl] : []),
+  ];
+  const entry = {
+    command: SERVER_ENTRY.command,
+    args,
+    ...(userEnv === undefined ? {} : { env: userEnv }),
+  };
   const next = {
     ...config,
     [target.rootKey]: { ...(current || {}), aigora: entry },
@@ -107,5 +190,11 @@ export async function installClientConfig(client, opts = {}) {
     await rm(temp, { force: true });
     throw error;
   }
-  return { ok: true, path: target.path };
+  const preserved = pinnedPackage || customUrl
+    ? {
+        ...(pinnedPackage ? { package: pinnedPackage } : {}),
+        ...(customUrl ? { url: customUrl } : {}),
+      }
+    : undefined;
+  return preserved ? { ok: true, path: target.path, preserved } : { ok: true, path: target.path };
 }

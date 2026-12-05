@@ -1,3 +1,41 @@
+# @aigora/mcp 0.3.1 — comprehensive security & UX hardening
+
+Patch release building on `0.3.0` (custom-domain default `https://mcp.aigora.org/mcp` unchanged per `PRD M6.12`)
+with zero runtime npm dependencies, zero `npm audit` vulnerabilities, single-copy third-party bundling, full
+`tsc --noEmit` typechecking across 100% of `packages/mcp/src/*.js` and `packages/pay/src/*.js`, and
+`src/clientConfig.js`, `release/0.1.0.json`..`0.3.0.json`, and `apps/web` parity preserved untouched:
+
+- **`init` preservation of custom `--url` & pinned `@aigora/mcp@x.y.z` (`src/initConfig.js`):** re-running
+  `init` now preserves any existing custom `--url` override and pinned `@aigora/mcp@x.y.z` package spec
+  alongside `aigora.env` (including `npm exec -- ...` launcher forms, never downgrading a wallet user's
+  version pin back to `@latest` or stripping a staging/Sepolia `--url` while carrying over `AIGORA_API_KEY`),
+  and fails closed on malformed `aigora.args` or malformed/missing `--url` values;
+- **AD-15 strict allowlist runtime guard (`src/runtimeGuard.js`, `packages/pay/bin/aigora-pay.js`):** replaces
+  the bypassable denylist regex with a strict allowlist rejecting ANY non-empty `NODE_OPTIONS` (closing Node 24
+  `NODE_OPTIONS` flags such as `--openssl-config` and `--snapshot-blob`; `NODE_USE_ENV_PROXY` and proxy env
+  vars are stripped independently by `scrubSignerEnv`) and any `execArgv` other than `--disable-sigusr1`, with
+  a clear `"env": { "NODE_OPTIONS": "" }` recovery hint on stderr and in docs;
+- **MCP protocol version propagation, Unicode anti-shadowing & API key bounds (`src/bridge.js`,
+  `src/payServer.js`):** propagates negotiated `protocolVersion` via `remote.setProtocolVersion` on `initialize`
+  in both walletless and wallet-enabled bridges, strips Unicode combining marks (`\p{Mn}`) and
+  `Default_Ignorable_Code_Point` in `matchReservedPayToolName`, enforces the `<= 512`-char limit on
+  `AIGORA_API_KEY`, reuses `validApiKey`/`apiKeyForRow` from `packages/pay/src/server.js`, and shares one
+  idempotent shutdown promise so stdio EOF waits for `payServer.close()`, active abort controllers, `remote.close()`,
+  and cached `rowMcp` clients to settle before exiting;
+- **Sepolia RC `--url` guidance (`src/walletCli.js`):** `wallet init --network celo-sepolia-rc` now includes
+  `--url https://aigora-rc-mcp-vfl5n4ujkq-ey.a.run.app/mcp` in printed Claude Code, Codex, and OpenClaw `run`
+  next-step commands and updates version pins to `@aigora/mcp@0.3.1`;
+- **Underlying `@aigora/pay` & `@aigora/sdk` security/UX hardenings bundled in `dist/`:** retryable OS keystore
+  unlock (clearing transient unlock failures cleanly), durable `markSigned` policy window + `policy_sha256`
+  verification, `decisionPage` `pagehide` cancel beacon + `referrer-policy`/`cross-origin` headers, hardened
+  `signerClient` / `runSigner` line-JSON IPC bounds & shutdown cleanup, and full `tsc --noEmit` checkJs coverage.
+
+`release/0.3.1.json` qualifies this Node 24 tarball: its SHA-256, npm integrity, file allowlist, `< 3 MB`
+unpacked size, `dependencies: {}`, and the default MCP URL (`https://mcp.aigora.org/mcp`) the bundle connects
+to. `npm run verify:release` fails if any of them changes.
+
+---
+
 # @aigora/mcp 0.3.0 — custom-domain default MCP endpoint (`https://mcp.aigora.org/mcp`)
 
 Minor release building on the unpublished `0.2.2` source-hardening checkpoint (`Provisional AD-408` P4 lifted)

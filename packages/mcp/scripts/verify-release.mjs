@@ -55,7 +55,7 @@ try {
   const paths = pack.files.map((file) => file.path).sort();
   equal(paths, EXPECTED_FILES, 'tarball allowlist');
   assert(pack.name === '@aigora/mcp', 'package name');
-  assert(pack.version === '0.3.0', 'release version 0.3.0');
+  assert(pack.version === '0.3.1', 'release version 0.3.1');
   assert(pack.unpackedSize < MAX_PACKAGE_BYTES, 'tarball unpacked size < 3 MB');
 
   const tarball = join(temp, pack.filename);

@@ -14,8 +14,8 @@ import { createSelection, createServer, reasonText, signerClient } from '../src/
 import { RPC_TIMEOUT_MS, ROW, publicClient, usdcBalance } from '../src/chain.js';
 import { createSigner } from '../src/signer.js';
 import { payDir } from '../src/ledger.js';
-import { fingerprint } from '../src/policy.js';
-import { ALIAS, AGENT_DOC_ID, NOW, PROFILES, SERVICE_DOC_ID, TEST_KEY, WALLET, candidate, policy, seed } from './helpers/fixtures.js';
+import { evaluate, fingerprint } from '../src/policy.js';
+import { ALIAS, AGENT_DOC_ID, NOW, PROFILES, SERVICE_DOC_ID, TEST_KEY, WALLET, bytes, candidate, context, policy, record, seed } from './helpers/fixtures.js';
 import { seller } from './helpers/seller.js';
 import { challenge, delivered, paymentRequired, result, sellerResponse } from '../../sdk/test/helpers/direct.fixtures.js';
 
@@ -428,6 +428,140 @@ describe('Story 4.4: buy with one call', () => {
       await server.close();
     }
   });
+  it('still aborts numeric JSON-RPC id 0 via inFlightAborts when private SDK _requestHandlerAbortControllers is unavailable', async () => {
+    const x = await harness();
+    let releaseProfile;
+    let enteredProfile;
+    const profileEntered = new Promise(r => { enteredProfile = r; });
+    const profileGate = new Promise(r => { releaseProfile = r; });
+    const realCallTool = x.fixture.mcp.callTool;
+    let calls = 0;
+    x.fixture.mcp.callTool = async (...args) => {
+      calls += 1;
+      if (calls === 1) {
+        enteredProfile();
+        await profileGate;
+      }
+      return realCallTool(...args);
+    };
+    const [serverSide, rawClientSide] = InMemoryTransport.createLinkedPair();
+    const replies = [];
+    rawClientSide.onmessage = msg => replies.push(msg);
+    const server = createServer({
+      home: x.home,
+      rpc: x.fixture.rpc,
+      now: () => x.clock,
+      select: createSelection({ mcp: x.fixture.mcp, rpc: x.fixture.rpc, readPublicDocument: x.fixture.readPublicDocument, profiles: PROFILES, now: () => x.clock }),
+      fetchImpl: x.fetchImpl,
+      signer: x.signer,
+      profiles: PROFILES,
+    });
+    await Promise.all([server.connect(serverSide), rawClientSide.start()]);
+    try {
+      await rawClientSide.send({
+        jsonrpc: '2.0',
+        id: 'init-no-sdk-map',
+        method: 'initialize',
+        params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'claude-code', version: '0' } },
+      });
+      await vi.waitFor(() => expect(replies.some(m => m.id === 'init-no-sdk-map')).toBe(true));
+      await rawClientSide.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+      await server.startUnlock();
+
+      // Simulate an MCP SDK upgrade that renames or removes private _requestHandlerAbortControllers.
+      const savedMap = server.server._requestHandlerAbortControllers;
+      await rawClientSide.send({
+        jsonrpc: '2.0',
+        id: 0,
+        method: 'tools/call',
+        params: { name: 'buy_service', arguments: { agentDocId: AGENT_DOC_ID, serviceDocId: SERVICE_DOC_ID, input: INPUT } },
+      });
+      await profileEntered;
+      server.server._requestHandlerAbortControllers = undefined;
+      await rawClientSide.send({
+        jsonrpc: '2.0',
+        method: 'notifications/cancelled',
+        params: { requestId: 0, reason: 'cancelled without sdk private map' },
+      });
+      server.server._requestHandlerAbortControllers = savedMap;
+      releaseProfile();
+      await vi.waitFor(() => expect(replies.some(m => m.id === 0)).toBe(true));
+      const reply0 = JSON.parse(replies.find(m => m.id === 0).result.content[0].text);
+      expect(reply0.code).toBe('request_aborted');
+      expect(x.signer.sign).not.toHaveBeenCalled();
+      expect(x.signatures()).toBe(0);
+    } finally {
+      await server.close();
+    }
+  });
+  it('allows retrying an incomplete purchase at the exact daily/total cap boundary when its own orphan approved row remains in the ledger', async () => {
+    const x = await harness();
+    // Tighten daily/total cap to exactly one 0.05 USDC call.
+    x.ledger.writePolicy({
+      wallet: WALLET,
+      bytes: bytes(policy({ caps: { perCallAtomic: '50000', dailyAtomic: '50000', totalAtomic: '50000' } })),
+    });
+    // First attempt prepares the quote, then fails before paying (e.g. funding unavailable), leaving an unpaid prepared record.
+    x.fixture.registration.balanceOf = 0n;
+    const first = await x.buy();
+    expect(first).toMatchObject({ code: 'funding_unavailable' });
+    expect(first.purchaseId).toBeTruthy();
+    // Simulate a crash that left an orphan `approved` reservation row in SQLite for this exact purchaseId.
+    const orphanNonce = `0x${'a'.repeat(64)}`;
+    const { rowId } = x.ledger.reserve(
+      evaluate({ row: ROW, kind: 'payment', context: context({ alias: ALIAS, candidate: candidate() }), profiles: PROFILES }),
+      record({ human: false, purchaseId: first.purchaseId, nonce: orphanNonce }),
+    );
+    expect(rowId).toBeGreaterThan(0);
+    // Fund the wallet and retry the exact same purchase: dry-run excludes retryPurchaseId's own approved row and succeeds!
+    x.fixture.registration.balanceOf = 1_000_000n;
+    const retried = await x.buy();
+    expect(retried).toMatchObject({ purchaseId: first.purchaseId, state: 'delivered', payment: 'canonical' });
+    expect(x.signatures()).toBe(1);
+  });
+  it('refuses stale browser approval when policy is tightened while approval page is open (#258 astra #1)', async () => {
+    const x = await harness({ approved: false });
+    x.choices.push('approve');
+    // Tighten per-call cap to 0.01 USDC while the first-seller approval page is open (after openDecision displays the old policy).
+    const origPresence = x.signer.presence.getMockImplementation();
+    x.signer.presence.mockImplementationOnce(async () => {
+      x.ledger.writePolicy({
+        wallet: WALLET,
+        bytes: bytes(policy({ caps: { perCallAtomic: '10000', dailyAtomic: '1000000', totalAtomic: '5000000' } })),
+      });
+      return origPresence ? origPresence() : true;
+    });
+    const out = await x.buy();
+    expect(out).toMatchObject({ code: 'policy_changed', decision: { by: 'human', codes: ['new_seller_or_terms'] } });
+    expect(x.signer.sign).not.toHaveBeenCalled();
+    expect(x.signatures()).toBe(0);
+    expect(x.rows()).toEqual([]);
+  });
+  it('rejects mid-flow policy change before signer invocation via checkConsentCurrent without stranding the same purchase in reconciliation_required (#258 astra #4)', async () => {
+    const x = await harness();
+    // Tighten policy during checkFunding (balanceOf RPC) right BEFORE signer.sign is invoked.
+    const realRead = x.fixture.rpc.readContract;
+    let tightened = false;
+    x.fixture.rpc.readContract = async call => {
+      if (call.functionName === 'balanceOf' && !tightened) {
+        tightened = true;
+        x.ledger.writePolicy({
+          wallet: WALLET,
+          bytes: bytes(policy({ caps: { perCallAtomic: '50000', dailyAtomic: '500000', totalAtomic: '2500000' } })),
+        });
+      }
+      return realRead(call);
+    };
+    const first = await x.buy();
+    expect(first).toMatchObject({ code: 'policy_changed' });
+    expect(x.signer.sign).not.toHaveBeenCalled();
+    expect(x.signatures()).toBe(0);
+    expect(x.rows().filter(r => r.status !== 'released')).toEqual([]);
+    // Retrying the EXACT SAME input succeeds cleanly with 1 signature (NOT stranded in reconciliation_required!).
+    const second = await x.buy();
+    expect(second).toMatchObject({ purchaseId: first.purchaseId, state: 'delivered', payment: 'canonical' });
+    expect(x.signatures()).toBe(1);
+  });
   it('reuses the same purchase on a retry: one purchase, one signature', async () => {
     const x = await harness();
     const first = await x.buy(), second = await x.buy();
@@ -740,14 +874,27 @@ describe('Keychain reads follow the approved Q4 text: at program open and at eac
     expect(x.keyReads.mock.calls.length - before).toBe(0);
     expect(x.signer.unlock).toHaveBeenCalledTimes(1);
   });
-  it('(c) refuses with wallet_locked after a denied start unlock, and reads nothing during the buy', async () => {
+  it('(c) retries OS keystore unlock on subsequent buy_service after a denied start unlock (Owner Q4 amendment), refuses wallet_locked when retry is also denied, and caches once allowed', async () => {
     const x = await harness({ startDenied: true });
     expect(await x.started).toBe(false);
-    const before = x.keyReads.mock.calls.length;
+    // Wallet status never triggers an unlock prompt.
+    const beforeStatus = x.keyReads.mock.calls.length;
+    const statusRes = JSON.parse((await x.client.callTool({ name: 'wallet_status', arguments: {} })).content[0].text);
+    expect(statusRes).toMatchObject({ address: WALLET });
+    expect(x.keyReads.mock.calls.length - beforeStatus).toBe(0);
+    // If retry is also denied, returns wallet_locked and signs/pays nothing.
+    x.keyReads.mockRejectedValueOnce(Object.assign(new Error('denied again'), { code: 'wallet_locked' }));
     expect(await x.buy(OTHER)).toEqual({ code: 'wallet_locked' });
-    expect(x.keyReads.mock.calls.length - before).toBe(0);
     expect(x.signer.sign).not.toHaveBeenCalled();
     expect(x.sellerCalls).toEqual([]);
+    // Once allowed on the next buy_service, unlocks once, caches, and delivers without restarting the server.
+    const beforeAllow = x.keyReads.mock.calls.length;
+    expect(await x.buy()).toMatchObject({ state: 'delivered', decision: { by: 'policy', codes: [] } });
+    expect(x.keyReads.mock.calls.length - beforeAllow).toBe(1);
+    // Subsequent auto buy reuses the cached unlock with 0 additional key reads.
+    const beforeCached = x.keyReads.mock.calls.length;
+    expect(await x.buy(OTHER)).toMatchObject({ state: 'delivered', decision: { by: 'policy', codes: [] } });
+    expect(x.keyReads.mock.calls.length - beforeCached).toBe(0);
   });
   it('(d) reads the key exactly once more after an Onayla on an ask row: the presence check', async () => {
     const x = await harness({ approved: false });

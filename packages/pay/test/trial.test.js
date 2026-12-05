@@ -152,9 +152,9 @@ describe('the signer on the Mainnet row', () => {
     const nonce = `0x${'5'.repeat(64)}`;
     const db = new DatabaseSync(join(dir, 'ledger.sqlite'));
     db.prepare(`INSERT INTO payments (wallet, chain_id, purchase_id, intent_digest, nonce, valid_before, seller, service_doc_id, input_sha256,
-      service_key, pay_to, payee_association, amount_atomic, terms_hash, fingerprint, binding_json, decided_by, reasons, status, created_at, updated_at)
-      VALUES (?, 42220, 'p', 'd', ?, '1', 's', 'sd', 'i', 'k', ?, 'registered_agent_wallet', 10000, 't', 'f', '{}', 'policy', '[]', 'approved', ?, ?)`)
-      .run(WALLET, nonce, EXTRACT_V2.payTo.toLowerCase(), NOW, NOW);
+      service_key, pay_to, payee_association, amount_atomic, terms_hash, fingerprint, binding_json, decided_by, reasons, status, policy_sha256, created_at, updated_at)
+      VALUES (?, 42220, 'p', 'd', ?, '1', 's', 'sd', 'i', 'k', ?, 'registered_agent_wallet', 10000, 't', 'f', '{}', 'policy', '[]', 'approved', ?, ?, ?)`)
+      .run(WALLET, nonce, EXTRACT_V2.payTo.toLowerCase(), sha(bytes(MAINNET_POLICY)), NOW, NOW);
     db.close();
     const signer = createSigner({ dir, keyStore: { read: async () => TEST_KEY }, now: () => NOW, rows: ROWS });
     await signer.unlock();

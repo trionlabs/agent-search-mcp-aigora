@@ -3,7 +3,7 @@
 // profiles.json is append-only and lists only reviewed operations with their qualified providers;
 // it stays empty until the trial seller (T2) is reviewed.
 import { execFile, spawn } from 'node:child_process';
-import { randomUUID, webcrypto } from 'node:crypto';
+import { createHash, randomUUID, webcrypto } from 'node:crypto';
 import dns from 'node:dns/promises';
 import { accessSync, constants as fsConstants, existsSync, statSync } from 'node:fs';
 import https from 'node:https';
@@ -37,11 +37,12 @@ import { z } from 'zod';
 import { LEGACY_ROWS, MAINNET, ROW, ROWS, publicClient, registrationReader, usdcBalance } from './chain.js';
 import { CLIENTS, REFUSED_CLIENTS } from './config.js';
 import { openLedger, payDir, resolvePayHome } from './ledger.js';
-import { alias, evaluate, fingerprint, inputDigest, listedPriceAtomic, readPolicy, usdc, walletView, withBalance } from './policy.js';
+import { alias, evaluate, fingerprint, inputDigest, listedPriceAtomic, readPolicy, recheck, usdc, walletView, withBalance } from './policy.js';
 import PROFILES from './profiles.json' with { type: 'json' };
 
-const text = value => ({ content: [{ type: 'text', text: JSON.stringify(value) }] });
+const text = value => ({ content: [{ type: /** @type {'text'} */ ('text'), text: JSON.stringify(value) }] });
 const pathOf = url => { try { return new URL(url).pathname; } catch { return null; } };
+const policyHash = bytes => bytes ? createHash('sha256').update(bytes).digest('hex') : null;
 
 /** Address, network, balance, caps, spend, frozen state and window; never a path, URL, key or row. Creates nothing. */
 async function walletStatus({ home, depsFor, now, env, signal = undefined }) {
@@ -291,8 +292,11 @@ export function parseReceiptFeedbackUrl(raw) {
 }
 
 /** DNS-pinned HTTPS POST for AD-406 Layer A receipt feedback: resolves DNS once, rejects any private IP,
- * pins the socket lookup, disables proxy env / redirects, enforces signal timeout, and drains/destroys body. */
-export async function postPinnedReceiptFeedback(endpointUrl, payload, { signal, dnsLookup = dns.lookup, httpsRequest = https.request } = {}) {
+ * pins the socket lookup, disables proxy env / redirects, enforces signal timeout, and drains/destroys body.
+ * @param {string} endpointUrl
+ * @param {unknown} payload
+ * @param {{ signal?: AbortSignal, dnsLookup?: any, httpsRequest?: any }} [opts] */
+export async function postPinnedReceiptFeedback(endpointUrl, payload, { signal = undefined, dnsLookup = dns.lookup, httpsRequest = https.request } = {}) {
   const safeUrl = parseReceiptFeedbackUrl(endpointUrl);
   if (!safeUrl) throw new Error('feedback_unsafe_target');
   const parsed = new URL(safeUrl);
@@ -333,7 +337,7 @@ export async function postPinnedReceiptFeedback(endpointUrl, payload, { signal, 
     if (signal?.aborted) { finish(new Error('feedback_aborted')); return; }
     signal?.addEventListener('abort', onAbort, { once: true });
     try {
-      req = httpsRequest(parsed, {
+      req = httpsRequest(parsed, /** @type {any} */ ({
         method: 'POST',
         agent: false,
         proxyEnv: {},
@@ -346,7 +350,7 @@ export async function postPinnedReceiptFeedback(endpointUrl, payload, { signal, 
           'content-length': String(bodyBytes.length),
           'accept-encoding': 'identity',
         },
-      }, (res) => {
+      }), (res) => {
         const statusCode = Number(res?.statusCode ?? 0);
         res?.once?.('error', () => {});
         res?.resume?.();
@@ -404,7 +408,7 @@ function applyLayerBFeedbackPrompt(status, amountAtomic, context) {
   }
 }
 
-function validApiKey(raw) {
+export function validApiKey(raw) {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   return trimmed.length > 0 && trimmed.length <= 512 && /^[A-Za-z0-9_-]+$/.test(trimmed) ? trimmed : null;
@@ -419,12 +423,27 @@ export function createServer({ home = undefined, rpc = undefined, now = Date.now
   const effectiveFetch = fetchImpl ?? globalThis.fetch;
   const dir = payDir(home);
   const feedbackEndpoint = parseReceiptFeedbackUrl(receiptFeedbackUrl);
-  const server = new McpServer({ name: 'aigora-pay', version: '0.0.0' });
-  // Work around @modelcontextprotocol/sdk Protocol._oncancel treating numeric JSON-RPC id 0 as falsy (`if (!requestId)`).
+  const server = /** @type {McpServer & { startUnlock: () => Promise<boolean> | null, isAdmittedHost: () => boolean, waitForFeedback: () => Promise<Array<{ status: string }>> }} */ (new McpServer({ name: 'aigora-pay', version: '0.0.0' }));
+  const inFlightAborts = new Map();
+  function withInFlightAbort(requestId, sdkSignal, work) {
+    if (requestId === undefined || requestId === null) return work(sdkSignal);
+    const local = new AbortController();
+    const prev = inFlightAborts.get(requestId);
+    if (prev) prev.abort();
+    inFlightAborts.set(requestId, local);
+    const combined = sdkSignal ? AbortSignal.any([sdkSignal, local.signal]) : local.signal;
+    return Promise.resolve().then(() => work(combined)).finally(() => {
+      if (inFlightAborts.get(requestId) === local) inFlightAborts.delete(requestId);
+    });
+  }
+  // Work around @modelcontextprotocol/sdk Protocol._oncancel treating numeric JSON-RPC id 0 as falsy (`if (!requestId)`),
+  // and maintain our own inFlightAborts Map so cancellation never depends solely on private SDK internals.
   server.server.setNotificationHandler(CancelledNotificationSchema, notification => {
     const reqId = notification.params?.requestId;
     if (reqId === undefined || reqId === null) return;
-    server.server._requestHandlerAbortControllers?.get(reqId)?.abort(notification.params?.reason);
+    inFlightAborts.get(reqId)?.abort(notification.params?.reason);
+    const sdkControllers = /** @type {any} */ (server.server)._requestHandlerAbortControllers;
+    if (sdkControllers instanceof Map) sdkControllers.get(reqId)?.abort(notification.params?.reason);
   });
   const processUuid = randomUUID();
   const pendingFeedback = new Set();
@@ -535,7 +554,8 @@ export function createServer({ home = undefined, rpc = undefined, now = Date.now
         signal,
       });
       if (!entered?.ok || typeof entered.passphrase !== 'string') {
-        return signal?.aborted ? 'request_aborted' : entered?.code === 'unavailable' ? 'approval_unavailable' : 'presence_denied';
+        const isUnavailable = entered?.ok === false && entered.code === 'unavailable';
+        return signal?.aborted ? 'request_aborted' : isUnavailable ? 'approval_unavailable' : 'presence_denied';
       }
       try {
         if (await signer.presence(entered.passphrase).catch(() => false) !== true) return 'presence_denied';
@@ -578,19 +598,49 @@ export function createServer({ home = undefined, rpc = undefined, now = Date.now
               alias: context.alias, fingerprint: fingerprint(context.candidate) });
             return true;
           }
-          // A one-shot pre-approval from the page counts only for exactly what was shown.
+          // A one-shot pre-approval from the page counts only for exactly what was shown, including the exact policy bytes.
           const pre = context.preApproval;
           delete context.preApproval;
-          const human = !!pre && pre.purchaseId === details.purchaseId && pre.fingerprint === fingerprint(context.candidate)
+          const currentPolicySha256 = policyHash(ledger.policyBytes());
+          const human = !!pre && !!currentPolicySha256 && pre.policySha256 === currentPolicySha256
+            && pre.purchaseId === details.purchaseId && pre.fingerprint === fingerprint(context.candidate)
             && pre.amount === details.terms.amount && pre.payTo === details.terms.payTo
             && pre.payeeAssociation === details.payeeAssociation && pre.inputSha256 === context.inputSha256;
-          const { decision, rowId } = ledger.reserve(evaluate({ row: context.row, kind: 'payment', context, profiles, details }), {
+          const { decision, rowId, policySha256 } = ledger.reserve(evaluate({ row: context.row, kind: 'payment', context, profiles, details }), {
             purchaseId: details.purchaseId, intentDigest: context.intentDigest, nonce: details.nonce, validBefore: details.validBefore,
             serviceDocId: context.reference.serviceDocId, inputSha256: context.inputSha256, termsHash: details.termsHash, human });
           context.decision = verdict(decision, decision.result === 'ask');
           if (rowId === undefined) return false;
+          context.reservedPolicySha256 = policySha256;
           context.rowIds.push(rowId);
           context.rowId = rowId;
+          return true;
+        },
+        /** Final pre-signature check before directContinuation sets invoked=true:
+         * re-verifies S1-S3 (not frozen), active window, reserved policy_sha256, and live unlocked signer generation
+         * so a mid-flow policy edit/freeze/expiry/signer-exit fails cleanly without stranding in reconciliation_required. */
+        async checkConsentCurrent() {
+          if (context.signal?.aborted) { context.decision = ABORTED; return false; }
+          const checked = ledger.check(recheck(ROWS));
+          if (checked.result === 'stop') {
+            context.decision = { code: checked.code, by: 'policy', codes: [checked.code] };
+            return false;
+          }
+          if (!context.reservedPolicySha256 || checked.policySha256 !== context.reservedPolicySha256) {
+            context.decision = { code: 'policy_changed', by: 'policy', codes: ['policy_changed'] };
+            return false;
+          }
+          const currentPolicy = readPolicy(ledger.policyBytes()).value;
+          if (!currentPolicy) {
+            context.decision = { code: 'wallet_not_set_up', by: 'policy', codes: ['wallet_not_set_up'] };
+            return false;
+          }
+          const ready = isFileKeystore(currentPolicy.keychain?.service)
+            ? isFileUnlocked(currentPolicy) : isOsUnlocked(currentPolicy);
+          if (!ready) {
+            context.decision = { code: 'wallet_locked', by: 'policy', codes: ['wallet_locked'] };
+            return false;
+          }
           return true;
         },
         createSigner: async ({ owner }) => ({
@@ -599,7 +649,10 @@ export function createServer({ home = undefined, rpc = undefined, now = Date.now
             aborted(context);
             try { return await signer.sign(data, context.rowId); }
             catch (error) {
-              if (error?.code === 'wallet_locked') fileUnlocked = null;
+              if (error?.code === 'wallet_locked' || error?.code === 'signer_unavailable') {
+                fileUnlocked = null;
+                osUnlocked = null;
+              }
               throw error;
             }
           },
@@ -651,9 +704,10 @@ export function createServer({ home = undefined, rpc = undefined, now = Date.now
         inputSha256: context.inputSha256, alias: selected.alias, service: selected.candidate.service, version: selected.candidate.version })) {
         return { code: 'purchase_exists' };
       }
-      const dry = ledger.check(evaluate({ row, kind: 'payment', context, profiles }));
+      const retryPurchaseId = !args.repeat && !existing.error && typeof existing.purchaseId === 'string' ? existing.purchaseId : '';
+      const dry = ledger.check(evaluate({ row, kind: 'payment', context, profiles }), retryPurchaseId);
       if (dry.result === 'stop') return refusal(verdict(dry));
-      // From here this call may pay. Non-file OS keystores unlocked at program open; file keystores unlock lazily & retryably (P3).
+      // From here this call may pay. OS keystores retry unlock on demand after startup refusal/restart; file keystores unlock lazily & retryably (P3).
       const lockErr = await ensureKeyReady(policy, signal);
       if (lockErr) return { code: lockErr };
       if (args.repeat) {
@@ -669,10 +723,16 @@ export function createServer({ home = undefined, rpc = undefined, now = Date.now
       const quoted = ledger.check(evaluate({ row, kind: 'payment', context, profiles, quote: status.terms }), status.purchaseId);
       if (quoted.result === 'stop') return refusal(verdict(quoted), status.purchaseId);
       if (quoted.result === 'ask') {
+        const shownPolicySha256 = policyHash(ledger.policyBytes());
+        if (!shownPolicySha256) return { purchaseId: status.purchaseId, code: 'policy_untrusted' };
         const refused = await askHuman(ledger, context, quoted.codes, status.terms.amount, status.terms.expiresAt * 1000, signal);
         if (refused) return { purchaseId: status.purchaseId, code: refused, decision: { by: 'human', codes: quoted.codes } };
+        if (policyHash(ledger.policyBytes()) !== shownPolicySha256) {
+          return { purchaseId: status.purchaseId, code: 'policy_changed', decision: { by: 'human', codes: quoted.codes } };
+        }
         context.preApproval = { purchaseId: status.purchaseId, fingerprint: fingerprint(context.candidate), amount: status.terms.amount,
-          payTo: context.candidate.payTo, payeeAssociation: context.candidate.payeeAssociation, inputSha256: context.inputSha256 };
+          payTo: context.candidate.payTo, payeeAssociation: context.candidate.payeeAssociation, inputSha256: context.inputSha256,
+          policySha256: shownPolicySha256 };
       }
       if (signal?.aborted) return { purchaseId: status.purchaseId, code: 'request_aborted' };
       const payStartedAt = now();
@@ -778,7 +838,9 @@ export function createServer({ home = undefined, rpc = undefined, now = Date.now
     description: 'Status of the local payment wallet. Read-only.',
     inputSchema: z.strictObject({}),
     annotations: { readOnlyHint: true },
-  }, async (_args, extra) => text(allowedHost() ? await walletStatus({ home, depsFor, now, env, signal: extra?.signal }) : { code: 'host_unsupported' }));
+  }, async (_args, extra) => text(allowedHost()
+    ? await withInFlightAbort(extra?.requestId, extra?.signal, signal => walletStatus({ home, depsFor, now, env, signal }))
+    : { code: 'host_unsupported' }));
   server.registerTool('buy_service', {
     description: "Buy one reviewed service from a registered seller on the wallet's network with the local wallet, under its rules. A delivered result comes back once, as untrusted provider data.",
     inputSchema: z.strictObject({
@@ -786,47 +848,109 @@ export function createServer({ home = undefined, rpc = undefined, now = Date.now
       repeat: z.literal(true).optional().describe('Set true only to explicitly buy the same service and input again after a prior finalized purchase.'),
     }),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-  }, async (args, extra) => text(await buy(args, extra.signal, extra.requestId)));
+  }, async (args, extra) => text(await withInFlightAbort(extra?.requestId, extra?.signal, signal => buy(args, signal, extra?.requestId))));
   server.registerTool('get_purchase', {
     description: 'Status of an earlier purchase of the same service and input. Recovers it with no new payment; an unreleased result comes back once, as untrusted provider data.',
     inputSchema: z.strictObject(PURCHASE),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-  }, async (args, extra) => text(await getPurchase(args, extra.signal, extra.requestId)));
-  /** Non-file OS keystores unlock once at program open (Owner Q4). File keystores (--keystore file) stay
-   * lazy on startup (Provisional AD-408 P3) and unlock on the first payable buy_service call with concurrency
-   * deduplication and full retry after cancel, timeout, abort, or wrong passphrase. */
-  let unlocking = null;
+  }, async (args, extra) => text(await withInFlightAbort(extra?.requestId, extra?.signal, signal => getPurchase(args, signal, extra?.requestId))));
+  /** OS keystores unlock at program open AND retry lazily on payable buy_service after a startup denial or signer
+   * restart (Owner Q4 amendment, deduped across concurrent calls, 0 popups on wallet_status/stopped calls).
+   * File keystores (--keystore file) stay lazy on startup (Provisional AD-408 P3) and unlock on the first payable
+   * buy_service call with concurrency deduplication and full retry after cancel, timeout, abort, or wrong passphrase. */
+  let osUnlocked = null;
+  let osUnlockInFlight = null;
   let fileUnlocked = null;
   let fileUnlockInFlight = null;
   const unlockAbort = new AbortController();
+  const signerGen = () => (typeof signer?.generation === 'function' ? signer.generation() : 0);
+  const isOsUnlocked = policy => Boolean(
+    osUnlocked && osUnlocked.wallet === policy.wallet && osUnlocked.epoch === policy.walletEpoch
+    && osUnlocked.generation === signerGen(),
+  );
+  const isFileUnlocked = policy => Boolean(
+    fileUnlocked && fileUnlocked.wallet === policy.wallet && fileUnlocked.epoch === policy.walletEpoch
+    && fileUnlocked.generation === signerGen(),
+  );
+  const unsubscribeSignerDisconnect = signer?.onDisconnect?.(() => {
+    osUnlocked = null;
+    fileUnlocked = null;
+  });
+
+  function startOsUnlock(policy) {
+    if (!policy || isFileKeystore(policy?.keychain?.service)) return null;
+    if (unlockAbort.signal.aborted) return Promise.resolve(false);
+    if (isOsUnlocked(policy)) return Promise.resolve(true);
+    const startGen = signerGen();
+    if (osUnlockInFlight && osUnlockInFlight.wallet === policy.wallet
+      && osUnlockInFlight.epoch === policy.walletEpoch && osUnlockInFlight.generation === startGen) {
+      return osUnlockInFlight.promise;
+    }
+    const entry = { wallet: policy.wallet, epoch: policy.walletEpoch, generation: startGen, promise: null };
+    entry.promise = Promise.resolve()
+      .then(() => signer.unlock())
+      .then(() => {
+        const stillSameGen = signerGen() === startGen;
+        if (!unlockAbort.signal.aborted && stillSameGen) {
+          osUnlocked = { wallet: policy.wallet, epoch: policy.walletEpoch, generation: startGen };
+        }
+        return !unlockAbort.signal.aborted && stillSameGen;
+      }, () => {
+        if (osUnlocked && osUnlocked.wallet === policy.wallet && osUnlocked.epoch === policy.walletEpoch) {
+          osUnlocked = null;
+        }
+        return false;
+      })
+      .finally(() => {
+        if (osUnlockInFlight === entry) osUnlockInFlight = null;
+      });
+    osUnlockInFlight = entry;
+    return entry.promise;
+  }
 
   async function ensureKeyReady(policy, signal) {
     if (!isFileKeystore(policy?.keychain?.service)) {
-      const ok = await (unlocking ?? Promise.resolve(false));
-      return ok ? null : 'wallet_locked';
+      if (signal?.aborted) return 'request_aborted';
+      if (unlockAbort.signal.aborted) return 'wallet_locked';
+      if (isOsUnlocked(policy)) return null;
+      const attempt = startOsUnlock(policy);
+      if (!attempt) return 'wallet_locked';
+      const outcome = await new Promise(resolve => {
+        let done = false;
+        const finish = value => {
+          if (done) return;
+          done = true;
+          signal?.removeEventListener('abort', onAbort);
+          resolve(value);
+        };
+        const onAbort = () => finish('aborted');
+        if (signal?.aborted) { onAbort(); return; }
+        signal?.addEventListener('abort', onAbort, { once: true });
+        attempt.then(v => finish(Boolean(v)), () => finish(false));
+      });
+      if (outcome === 'aborted') return 'request_aborted';
+      return outcome ? null : 'wallet_locked';
     }
     if (signal?.aborted) return 'request_aborted';
     if (unlockAbort.signal.aborted) return 'wallet_locked';
-    if (fileUnlocked && fileUnlocked.wallet === policy.wallet && fileUnlocked.epoch === policy.walletEpoch) {
-      return null;
-    }
+    if (isFileUnlocked(policy)) return null;
     while (fileUnlockInFlight && (
       fileUnlockInFlight.abort.signal.aborted
       || fileUnlockInFlight.wallet !== policy.wallet
       || fileUnlockInFlight.epoch !== policy.walletEpoch
+      || fileUnlockInFlight.generation !== signerGen()
     )) {
       if (!fileUnlockInFlight.abort.signal.aborted) fileUnlockInFlight.abort.abort();
       await fileUnlockInFlight.promise.catch(() => {});
       if (signal?.aborted) return 'request_aborted';
       if (unlockAbort.signal.aborted) return 'wallet_locked';
-      if (fileUnlocked && fileUnlocked.wallet === policy.wallet && fileUnlocked.epoch === policy.walletEpoch) {
-        return null;
-      }
+      if (isFileUnlocked(policy)) return null;
     }
     if (!fileUnlockInFlight) {
       const attemptAbort = new AbortController();
       const combinedSignal = AbortSignal.any([unlockAbort.signal, attemptAbort.signal]);
-      const entry = { wallet: policy.wallet, epoch: policy.walletEpoch, waiters: new Set(), abort: attemptAbort, promise: null };
+      const startGen = signerGen();
+      const entry = { wallet: policy.wallet, epoch: policy.walletEpoch, generation: startGen, waiters: new Set(), abort: attemptAbort, promise: null };
       entry.promise = (async () => {
         let entered = null;
         try {
@@ -837,11 +961,13 @@ export function createServer({ home = undefined, rpc = undefined, now = Date.now
             signal: combinedSignal,
           });
           if (combinedSignal.aborted || !entered?.ok || typeof entered.passphrase !== 'string') return false;
+          const unlockGen = signerGen();
           await signer.unlock(entered.passphrase);
-          if (!unlockAbort.signal.aborted) {
-            fileUnlocked = { wallet: policy.wallet, epoch: policy.walletEpoch };
+          const stillSameGen = signerGen() === unlockGen;
+          if (!unlockAbort.signal.aborted && stillSameGen) {
+            fileUnlocked = { wallet: policy.wallet, epoch: policy.walletEpoch, generation: unlockGen };
           }
-          return !combinedSignal.aborted;
+          return !combinedSignal.aborted && stillSameGen;
         } catch {
           return false;
         } finally {
@@ -881,22 +1007,23 @@ export function createServer({ home = undefined, rpc = undefined, now = Date.now
   }
 
   server.startUnlock = () => {
-    // Preflight: only a set-up wallet with a trusted, readable policy on a known row starts the signer. Any refusal or
-    // error (an unsafe or unreadable file included) is contained here: nothing starts, readiness stays false, and
-    // purchases keep returning their usual code. serve() must never fail before initialize and tools/list.
+    // Preflight: only a set-up, non-frozen, active-window wallet with a trusted, readable policy on a known row
+    // starts the signer. Any refusal or error (an unsafe or unreadable file included) is contained here: nothing
+    // starts, and purchases keep returning their usual code. serve() must never fail before initialize and tools/list.
     let ledger, currentPolicy;
     try {
       ledger = openLedger(dir, { now, env });
-      if (ledger.check(walletView(ROWS)).code) return null;
+      const view = ledger.check(walletView(ROWS));
+      if (view.code || view.frozen) return null;
       currentPolicy = readPolicy(ledger.policyBytes()).value;
+      const at = now();
+      if (!currentPolicy || at < currentPolicy.validFromMs || at >= currentPolicy.validUntilMs) return null;
     } catch { return null; } finally { ledger?.close(); }
     if (isFileKeystore(currentPolicy?.keychain?.service)) {
       // Provisional AD-408 P3: never open a surprise browser passphrase page at MCP client startup.
-      unlocking = null;
       return null;
     }
-    unlocking = Promise.resolve().then(() => signer.unlock()).then(() => true, () => false);
-    return unlocking;
+    return startOsUnlock(currentPolicy);
   };
   server.isAdmittedHost = allowedHost;
   /** Non-MCP lifecycle helper: drains all in-flight background Layer A feedback tasks and returns their settled outcomes. */
@@ -906,30 +1033,72 @@ export function createServer({ home = undefined, rpc = undefined, now = Date.now
   };
   const closeServer = server.close.bind(server);
   server.close = async () => {
+    try { unsubscribeSignerDisconnect?.(); } catch {}
     unlockAbort.abort();
     fileUnlocked = null;
+    osUnlocked = null;
+    for (const controller of inFlightAborts.values()) controller.abort();
+    inFlightAborts.clear();
     feedbackAbort.abort();
     while (pendingFeedback.size > 0) await Promise.allSettled([...pendingFeedback]);
     completedFeedback.length = 0;
+    const activeStore = store;
+    store = undefined;
+    if (activeStore) {
+      try {
+        const opened = await activeStore;
+        await opened?.close?.();
+      } catch { /* ignore store open/close errors during shutdown */ }
+    }
+    await Promise.allSettled([
+      Promise.resolve().then(() => /** @type {any} */ (select)?.close?.()),
+      Promise.resolve().then(() => /** @type {any} */ (mainnet?.select)?.close?.()),
+    ]);
     return closeServer();
   };
   return server;
 }
 
 /** The row's discovery MCP, connected on first use (get_agent_profile only).
- * When a valid AIGORA_API_KEY is provided, sends it as a Bearer header ONLY to `row.mcpUrl`. */
+ * When a valid AIGORA_API_KEY is provided, sends it as a Bearer header ONLY to `row.mcpUrl`.
+ * @param {import('./chain.js').NetworkRow} [row]
+ * @param {string | null} [apiKey]
+ * @param {(url: URL, options?: any) => any} [createTransport] */
 export function rowMcp(row = ROW, apiKey = null, createTransport = (url, options) => new StreamableHTTPClientTransport(url, options)) {
   let connected;
+  let closed = false;
+  let closePromise = null;
   const key = validApiKey(apiKey);
   const requestInit = key ? { headers: { authorization: `Bearer ${key}` } } : undefined;
-  return { async callTool(params, schema, options) {
-    connected ??= (async () => {
-      const client = new Client({ name: 'aigora-pay', version: '0.0.0' });
-      await client.connect(createTransport(new URL(row.mcpUrl), requestInit ? { requestInit } : undefined));
-      return client;
-    })().catch(error => { connected = undefined; throw error; });
-    return (await connected).callTool(params, schema, options);
-  } };
+  return {
+    async callTool(params, schema, options) {
+      if (closed) throw new Error('mcp_closed');
+      connected ??= (async () => {
+        const client = new Client({ name: 'aigora-pay', version: '0.0.0' });
+        await client.connect(createTransport(new URL(row.mcpUrl), requestInit ? { requestInit } : undefined));
+        if (closed) {
+          await client.close?.().catch(() => {});
+          throw new Error('mcp_closed');
+        }
+        return client;
+      })().catch(error => { connected = undefined; throw error; });
+      return (await connected).callTool(params, schema, options);
+    },
+    close() {
+      if (closePromise) return closePromise;
+      closed = true;
+      const pending = connected;
+      connected = undefined;
+      closePromise = (async () => {
+        if (!pending) return;
+        try {
+          const client = await pending;
+          await client?.close?.();
+        } catch { /* ignore failed connect / close errors during shutdown */ }
+      })();
+      return closePromise;
+    },
+  };
 }
 
 /** Scope an AIGORA_API_KEY strictly to the matching deployment origin:
@@ -945,6 +1114,7 @@ export function apiKeyForRow(row, rawApiKey, rawMcpUrl = undefined) {
   return row.name === MAINNET.name ? key : null;
 }
 
+/** @param {{ env?: Record<string, string | undefined> }} [opts] */
 export function serve({ env = {} } = {}) {
   const home = resolvePayHome(env);
   const dir = payDir(home);
@@ -964,18 +1134,41 @@ const SIGNER = [process.execPath, '--disable-sigusr1', fileURLToPath(new URL('..
 /** The pipe to the `aigora-pay signer` child (AD-15): line-JSON, started on first use. The key never
  * enters this process; replies carry a signature or a code. */
 export function signerClient(command = SIGNER, options = {}) {
-  let child = null, sequence = 0;
+  let child = null, rl = null, sequence = 0, generation = 0, closed = false;
   const pending = new Map();
-  const failAll = () => { for (const { reject } of pending.values()) reject(Object.assign(new Error('signer_unavailable'), { code: 'signer_unavailable' })); pending.clear(); child = null; };
+  const disconnectListeners = new Set();
+  const notifyDisconnect = () => {
+    for (const listener of [...disconnectListeners]) {
+      try { listener(generation); } catch {}
+    }
+  };
+  const failAll = (proc = child) => {
+    if (!proc || proc !== child) return;
+    child = null;
+    generation += 1;
+    const activeRl = rl;
+    rl = null;
+    try { activeRl?.close(); } catch {}
+    try { proc.stdin?.end?.(); } catch {}
+    for (const { reject } of pending.values()) {
+      reject(Object.assign(new Error('signer_unavailable'), { code: 'signer_unavailable' }));
+    }
+    pending.clear();
+    notifyDisconnect();
+  };
   function start() {
-    const { env: rawEnv, ...restOptions } = options;
-    child = spawn(command[0], command.slice(1), {
+    const { env: rawEnv, spawnProc = spawn, ...restOptions } = options;
+    const proc = spawnProc(command[0], command.slice(1), {
       stdio: ['pipe', 'pipe', 'inherit'],
       windowsHide: true,
       ...restOptions,
       env: scrubSignerEnv(rawEnv),
     });
-    createInterface({ input: child.stdout }).on('line', line => {
+    child = proc;
+    const reader = createInterface({ input: proc.stdout });
+    rl = reader;
+    reader.on('line', line => {
+      if (proc !== child) return;
       let reply; try { reply = JSON.parse(line); } catch { return; }
       const waiting = pending.get(reply?.id);
       if (!waiting) return;
@@ -983,20 +1176,53 @@ export function signerClient(command = SIGNER, options = {}) {
       if (reply.ok === true) waiting.resolve(reply);
       else waiting.reject(Object.assign(new Error(String(reply.code)), { code: String(reply.code) }));
     });
-    child.on('exit', failAll).on('error', failAll);
+    proc.stdin?.on?.('error', () => failAll(proc));
+    proc.stdout?.on?.('error', () => failAll(proc));
+    proc.on('exit', () => failAll(proc)).on('error', () => failAll(proc));
+    return proc;
   }
   const request = (op, body = {}) => new Promise((resolve, reject) => {
-    if (!child) start();
+    if (closed) {
+      reject(Object.assign(new Error('signer_unavailable'), { code: 'signer_unavailable' }));
+      return;
+    }
+    let proc;
+    try { proc = child ?? start(); }
+    catch { reject(Object.assign(new Error('signer_unavailable'), { code: 'signer_unavailable' })); return; }
     const id = ++sequence;
     pending.set(id, { resolve, reject });
-    child.stdin.write(`${JSON.stringify({ id, op, ...body }, (key, value) => typeof value === 'bigint' ? value.toString() : value)}\n`);
+    const line = `${JSON.stringify({ id, op, ...body }, (key, value) => typeof value === 'bigint' ? value.toString() : value)}\n`;
+    try {
+      if (!proc?.stdin || proc.stdin.destroyed || proc.stdin.writableEnded) {
+        failAll(proc);
+        return;
+      }
+      proc.stdin.write(line, err => { if (err) failAll(proc); });
+    } catch {
+      failAll(proc);
+    }
   });
   return {
     unlock: (passphrase = undefined) => request('unlock', passphrase !== undefined ? { passphrase } : {}).then(() => undefined),
     presence: (passphrase = undefined) => request('presence', passphrase !== undefined ? { passphrase } : {}).then(reply => reply.present === true),
     sign: (typedData, rowId) => request('sign', { typedData, rowId }).then(reply => reply.signature),
     attestReceipt: (typedData, rowId) => request('attestReceipt', { typedData, rowId }).then(reply => reply.signature),
-    close() { child?.stdin.end(); child = null; },
+    generation: () => generation,
+    onDisconnect(listener) {
+      if (typeof listener !== 'function') return () => {};
+      disconnectListeners.add(listener);
+      return () => { disconnectListeners.delete(listener); };
+    },
+    close() {
+      closed = true;
+      const proc = child;
+      if (proc) {
+        failAll(proc);
+      } else {
+        generation += 1;
+        notifyDisconnect();
+      }
+    },
   };
 }
 
@@ -1013,11 +1239,14 @@ async function getAgentProfile(mcp, agentDocId, signal) {
 
 /** Trusted selection (Story 4.2) over host adapters: the row MCP client, a read-only row RPC client
  * and the SDK document reader. Resolves `{agentDocId, serviceDocId}` into the per-call
- * `{alias, candidate, listedPriceAtomic}`, or `{code}`. Provider qualification is decide()'s S9. */
+ * `{alias, candidate, listedPriceAtomic}`, or `{code}`. Provider qualification is decide()'s S9.
+ * @param {{ row?: import('./chain.js').NetworkRow, mcp: any, rpc: any, readPublicDocument: any, profiles?: any[], liveCatalog?: boolean, now?: () => number }} opts */
 export function createSelection({ row = ROW, mcp, rpc, readPublicDocument, profiles = PROFILES, liveCatalog = false, now = Date.now }) {
   const readRegistration = registrationReader(rpc, now, row);
-  return async function select(reference) {
-    let service, unknown = false, seller, selfAgent;
+  async function select(reference) {
+    /** @type {any} */
+    let service;
+    let unknown = false, seller, selfAgent;
     const readProfile = async (agentDocId, { signal }) => {
       const profile = await getAgentProfile(mcp, agentDocId, signal);
       if (!profile || profile.registration_pending === true || profile.listed === false) return null;
@@ -1040,7 +1269,7 @@ export function createSelection({ row = ROW, mcp, rpc, readPublicDocument, profi
     return {
       alias: alias(resolved.serviceKey, reference.agentDocId),
       candidate: resolved.binding,
-      listedPriceAtomic: listedPriceAtomic(service.price_usdc),
+      listedPriceAtomic: listedPriceAtomic(service?.price_usdc),
       seller,
       selfAgent,
       ...(liveCatalog ? {
@@ -1054,7 +1283,9 @@ export function createSelection({ row = ROW, mcp, rpc, readPublicDocument, profi
         },
       } : {}),
     };
-  };
+  }
+  select.close = () => mcp?.close?.();
+  return select;
 }
 
 /** The continuation's `revalidate`: re-resolve this call's reference, keep the context current, compare by alias,

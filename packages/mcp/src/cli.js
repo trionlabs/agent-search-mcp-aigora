@@ -35,7 +35,7 @@ async function ensureSafeRuntime(env, err, io) {
     ? inspectRuntime(execArgv, nodeOptions, /** @type {string | undefined} */ (io.inspectorUrl))
     : inspectRuntime(execArgv, nodeOptions);
   if (runtime.unsafe) {
-    err('aigora-mcp: runtime_unsafe (unset NODE_OPTIONS or disable debugger auto-attach)');
+    err('aigora-mcp: runtime_unsafe (unset NODE_OPTIONS — or set "env": { "NODE_OPTIONS": "" } in your MCP client config — and disable debugger auto-attach)');
     return 1;
   }
   if (runtime.missingDisableSigusr1) {
@@ -116,6 +116,13 @@ export async function execute(parsed, io = {}) {
           return 2;
         }
         out(`Aigora MCP installed for ${snip.client}: ${result.path}`);
+        if (result.preserved?.package || result.preserved?.url) {
+          const kept = [
+            ...(result.preserved.package ? [`version pin ${result.preserved.package}`] : []),
+            ...(result.preserved.url ? [`custom --url ${displayUrl(result.preserved.url)}`] : []),
+          ];
+          out(`Preserved existing ${kept.join(' and ')}.`);
+        }
         out('Quick test: ask your client to list Aigora MCP tools, then call find_agent with a short query.');
       } catch (error) {
         err(error instanceof Error ? error.message : String(error));
