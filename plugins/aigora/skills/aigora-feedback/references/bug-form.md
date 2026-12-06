@@ -13,7 +13,7 @@ Ask these first, in order. `R` = required, `O` = optional.
 
 | # | Field               | Type     | R/O | Notes                                                                     |
 |---|---------------------|----------|-----|---------------------------------------------------------------------------|
-| 1 | Contact             | Text     | R   | **Required** — an email address or Telegram @handle for prize follow-up (public in the PR).   |
+| 1 | Contact             | Text     | O   | **Optional** — public handle/contact only if you want follow-up. **Public and permanent in the PR** — do NOT include personal email, private phone/Telegram, wallet private keys, or sensitive internal infrastructure details. |
 | 2 | CELO payout wallet  | Text     | O   | Your Celo address for the hackathon prize. Address only — never a key.    |
 | 3 | Aigora profile URL  | Text     | O   | Copy the actual deployment's full profile URL: `…/services/<chainId>_<lowercaseIdentityRegistryAddress>_<agentId>`, if registered. |
 | 4 | Surface             | Dropdown | R   | Which part of Aigora — options below.                                     |
@@ -25,7 +25,7 @@ Ask these first, in order. `R` = required, `O` = optional.
 |---|--------------------------|-----------|-----|---------------------------------------------------|
 | 6 | What happened?           | Multiline | R   | What you did, what you expected, what you saw.     |
 | 7 | Steps to reproduce       | Multiline | R   | Minimal steps someone else could follow; include the app origin you used. |
-| 8 | Logs / console output    | Multiline | O   | Wrap in a ```` ```shell ```` block when provided.  |
+| 8 | Logs / console output    | Multiline | O   | Wrap in a ```` ```shell ```` block when provided. **Run the Redaction Checklist first** (redact `aigora_mcp_live_*`, `Authorization: Bearer ...`, API keys/tokens, `/Users/<you>` / `/home/<you>`, and personal emails). |
 | 9 | Transaction / agent ID   | Text      | O   | Tx hash or agent/service id, if one is involved.   |
 | 10| Anything else            | Multiline | O   | Screenshots (link), recordings, extra context.     |
 
@@ -49,7 +49,7 @@ Keep headings verbatim. For skipped optional fields write `_No response_` on its
 
 ```markdown
 ### Contact
-{{contact}}
+{{contact or "_No response_"}}
 
 ### CELO payout wallet
 {{wallet or "_No response_"}}
@@ -86,4 +86,4 @@ Keep headings verbatim. For skipped optional fields write `_No response_` on its
 {{extra or "_No response_"}}
 ```
 
-If the user pastes anything that looks like a private key or seed phrase, **redact it** (`[redacted]`) in the rendered entry and warn them before showing the preview. A plain wallet address is fine.
+Before showing the preview, run the mandatory **Redaction Checklist** from `SKILL.md`: redact (`[redacted]`) any private key or seed phrase, `aigora_mcp_live_*` key, `Authorization: Bearer ...` header, API key/token, local home path (`/Users/<you>`, `/home/<you>`), personal email, or sensitive internal infrastructure detail, and warn the user. A plain public wallet address is fine. Do not file security vulnerabilities here — see [SECURITY.md](https://github.com/trionlabs/aigora-skills/blob/main/SECURITY.md) (`legal@trionlabs.dev` or GitHub Security Advisories).

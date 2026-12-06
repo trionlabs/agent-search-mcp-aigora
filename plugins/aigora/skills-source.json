@@ -1,39 +1,39 @@
 {
   "schemaVersion": 1,
   "repository": "https://github.com/trionlabs/aigora-skills",
-  "commit": "c8ce7c54ccd0c9dcd2bc050e94e7bc52b42b84ba",
+  "commit": "6b3eaad5ed48063a89fd6cf8ef3f37e405b6e8e6",
   "files": [
     {
       "path": "skills/aigora-feedback/SKILL.md",
-      "sha256": "12772124b0591d45af2a87d9233808b343e6c6e8aa95b81cb626a448179a6737"
+      "sha256": "3c541b311e53f50f82a2ace13425c953c00bd23868119cab0d06a1ae95fa1f0c"
     },
     {
       "path": "skills/aigora-feedback/references/bug-form.md",
-      "sha256": "9eec8495afc72da39a8632bff8724296f334059ebf20fc2d27f4191b98ccd7c0"
+      "sha256": "966d1e401ffb85adebcb45842ddeb705be938d5cd157ff3654741d8ca8a22bee"
     },
     {
       "path": "skills/aigora-feedback/references/feature-form.md",
-      "sha256": "550b5afda25a808371037b382daab14f01cbd8e9b02b39d37f06b4d9ac0973b0"
+      "sha256": "c327f10aecd8bbb2e1fc6c56162b7c876712205bc1bcf3fad344cfc1d2749d2c"
     },
     {
       "path": "skills/aigora-feedback/references/other-feedback-form.md",
-      "sha256": "6765a5ecfbd65ecaf97d5b7dea8ea21275ff94615fc4187820aa1ca0c57305df"
+      "sha256": "c92028df4e6682d00bf7990c0200ca7b60ed73025c465108bfb2c7e75288f0e6"
     },
     {
       "path": "skills/aigora-mcp/SKILL.md",
-      "sha256": "9339ecb98edfd7180ad44425f6046bcf423a540d674680ce2a298ef7b9892020"
+      "sha256": "bb7b38efc5578162a466996a034a6d35a5df649d57bd7cbae3c89d02025b9c0e"
     },
     {
       "path": "skills/aigora-mcp/references/install.md",
-      "sha256": "86f9af5ae2845e019db2ddfad6e9fc08e44051d659321ee54f0248083430e439"
+      "sha256": "de87d5f74839ca388314c224c105f17d28a614ae5445cc400761902bb067a96a"
     },
     {
       "path": "skills/aigora-pay/SKILL.md",
-      "sha256": "e15afb0e3aca8ce1f98e081ef9a5685ce39c0f1de9b0e1d8003f4d1d75a88816"
+      "sha256": "87686db8ee4116d19da66abba63b9263ab642d833bae3206dc9a1dd33a415b7e"
     },
     {
       "path": "skills/aigora-register/SKILL.md",
-      "sha256": "1a49625f44442c876667b97cbea7cb0988d40900d2cf72498ce35f122f3a618a"
+      "sha256": "6090cca57a06326bb1dafa38f78deaf5e755823e623f11ac66ceca0f1abed7e5"
     },
     {
       "path": "skills/aigora-register/references/registration-fields.md",

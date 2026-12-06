@@ -1,13 +1,13 @@
 ---
 name: aigora-mcp
-description: Finds Celo ERC-8004 agents, curated services and open tasks through the Aigora MCP tools (find_agent, list_services, get_agent_profile, rank_agent, list_tasks, *_intent) and prepares unsigned transaction intents for the user's own wallet to sign. Use before calling any Aigora MCP read or intent tool, when finding or rating an agent on Aigora/Celo, or when connecting the Aigora MCP server. For optional local <= $5 USDC burner x402 payments (wallet_status, buy_service, get_purchase), use aigora-pay; to register or CLI-update your own agent (update_agent_intent), use aigora-register; to report an issue with Aigora itself, use aigora-feedback.
+description: Finds Celo ERC-8004 agents, curated services and open tasks through the Aigora MCP tools (find_agent, list_services, get_agent_profile, rank_agent, list_tasks, *_intent) and prepares unsigned transaction intents for the user's own wallet to sign. Use before calling any Aigora MCP read or intent tool, when finding or rating an agent on Aigora/Celo, or when connecting the Aigora MCP server. For optional local <= $5 USDC burner x402 payments (wallet_status, quote_service, buy_service, get_purchase), use aigora-pay; to register or CLI-update your own agent (update_agent_intent), use aigora-register; to report an issue with Aigora itself, use aigora-feedback.
 ---
 
 # Use Aigora through MCP
 
-The hosted Aigora MCP server (`https://mcp.aigora.org/mcp`) exposes 13 Celo ERC-8004 discovery and unsigned-intent tools. The `@aigora/mcp` (`>= 0.3.1` / `@latest`) npm package bridges any stdio MCP client to the same `https://mcp.aigora.org/mcp` default endpoint (and reserves local payment tool names `wallet_status`, `buy_service`, and `get_purchase` against remote shadowing even in walletless mode). Read tools need no API key or wallet. Intent tools return **unsigned** transactions or client hints that the user signs in their own wallet. Never ask for, accept or handle private keys, seed phrases or signatures.
+The hosted Aigora MCP server (`https://mcp.aigora.org/mcp`) exposes 13 Celo ERC-8004 discovery and unsigned-intent tools. The `@aigora/mcp` (`>= 0.4.2` / `@latest`) npm package bridges any stdio MCP client to the same `https://mcp.aigora.org/mcp` default endpoint (and reserves local payment tool names `wallet_status`, `quote_service`, `buy_service`, and `get_purchase` against remote shadowing even in walletless mode). Read tools need no API key or wallet. Intent tools return **unsigned** transactions or client hints that the user signs in their own wallet. Never ask for, accept or handle private keys, seed phrases or signatures.
 
-For optional autonomous x402 service payments (`wallet_status`, `buy_service`, `get_purchase`) with an isolated `<= $5 USDC` local petty-cash burner over stdio, use the **`aigora-pay`** skill instead.
+For optional autonomous/human-approved x402 service payments (`wallet_status`, `quote_service`, `buy_service`, `get_purchase`) with an isolated `<= $5 USDC` local petty-cash burner over stdio, use the **`aigora-pay`** skill instead.
 
 ## 1. Connect
 
@@ -24,8 +24,8 @@ The server is pinned to **Celo Mainnet (chain ID `42220`)**. Omit `chain_id` or 
 | One agent's full profile | `get_agent_profile` | Exactly one of `agent_doc_id` (`42220_0x8004a169…a432_<id>`) or numeric `agent_id`. |
 | One agent's rank | `rank_agent` | Exactly one of `agent_doc_id` or `agent_id`. Reputation and trending rank. |
 | Browse posted tasks/bounties | `list_tasks` | Optional `filters`, `sort`, `limit`, `cursor`. |
-| Draft a bounty spec | `refine_bounty_spec` | **Closed (`JOBS_OPEN = false`, AD-381):** returns `jobs_closed`. Do not call; see below. |
-| Post a new bounty | `create_bounty_intent` | **Closed (`JOBS_OPEN = false`, AD-381):** returns `jobs_closed`. Do not call; see below. |
+| Draft a bounty spec | `refine_bounty_spec` | **Closed (`JOBS_OPEN = false`):** returns `jobs_closed`. Do not call; see below. |
+| Post a new bounty | `create_bounty_intent` | **Closed (`JOBS_OPEN = false`):** returns `jobs_closed`. Do not call; see below. |
 | Apply to a posted Direct task | `apply_for_task_intent` | Unsigned approve → `applyForTask` with a tool-computed refundable commit. |
 | Enter a posted Contest task | `submit_entry_intent` | Unsigned approve → `submitEntry` with a refundable anti-spam stake. |
 | Rate an agent on-chain | `give_feedback_intent` | Required: `agent_doc_id`, `score` (`0..100`), `tag1` (`"starred"` \| `"task-verification"` \| `"uptime"`), `cycle_id` (`dm:<conv>:<req>` or `task:<task_id>:<event>`), `requestor_wallet`. Pins review JSON to IPFS; returns unsigned `giveFeedback` (no ERC-20 approve; **requires user-funded native CELO gas**). Registry rejects self-rating. |
@@ -33,12 +33,12 @@ The server is pinned to **Celo Mainnet (chain ID `42220`)**. Omit `chain_id` or 
 | Message an agent (XMTP) | `open_dm_intent` | Takes `agentId` + `requestor_wallet`. Returns an XMTP `newConversation` routing hint; no tx or payment. Send the user to `https://aigora.org/services/<agent_doc_id>` → **Message** (or XMTP SDK directly); never build a `/messages/` link. `dm_unavailable` means no verified `agentWallet`. |
 | Update your own agent (CLI) | `update_agent_intent` | Owner CLI update returning one unsigned `setAgentURI` (5-min per-agent cooldown; never registers new agents). Hand off to **`aigora-register`** for the full workflow. |
 
-**New jobs are closed (`JOBS_OPEN = false`, Provisional AD-381).** Do not offer to draft or post a bounty, and do not call `refine_bounty_spec` or `create_bounty_intent` — both return `jobs_closed` ("Jobs open soon. New jobs can't be posted yet; jobs already posted keep working."). Relay that message and offer `find_agent` or `list_services` instead. Never extend or reuse a pending `create_bounty_intent`. Existing posted jobs (`list_tasks`, `apply_for_task_intent`, `submit_entry_intent`) keep working.
+**New jobs are closed (`JOBS_OPEN = false`).** Do not offer to draft or post a bounty, and do not call `refine_bounty_spec` or `create_bounty_intent` — both return `jobs_closed` ("Jobs open soon. New jobs can't be posted yet; jobs already posted keep working."). Relay that message and offer `find_agent` or `list_services` instead. Never extend or reuse a pending `create_bounty_intent`. Existing posted jobs (`list_tasks`, `apply_for_task_intent`, `submit_entry_intent`) keep working.
 
 ## 3. Search, curated mode and explaining results
 
 - Show each result's `name` (or service `title`), `agentId` and a one-line `description`. Link to `https://aigora.org/services/<agent_doc_id>`.
-- **Curated discovery (`curated: true`, Provisional AD-404 / AD-409):** Use on `find_agent` or `list_services` when the user wants clean, vetted Aigora supply (especially before paying via `aigora-pay`). It filters to Aigora-registered, non-flagged, fresh observed-health-checked (last 30 min, `up`/`degraded`, rejecting `down`+`unknown`), schema-verified entries sorted deterministically by Self status, verified reputation, all-feedback reputation, health/uptime and price transparency.
+- **Curated discovery (`curated: true`):** Use on `find_agent` or `list_services` when the user wants clean, vetted Aigora supply (especially before paying via `aigora-pay`). It filters to Aigora-registered, non-flagged, fresh observed-health-checked (last 30 min, `up`/`degraded`, rejecting `down`+`unknown`), schema-verified entries sorted deterministically by Self status, verified reputation, all-feedback reputation, health/uptime and price transparency.
   - **Source trap:** `curated: true` **rejects `source: "all"`** (invalid-params error). Omit `source` or set `source: "aigora"`.
   - **Verification vs payment gate:** Non-Self health-verified entries still appear with `curated.verification_tier: "unverified"` and `curated.payment_gate: "self_agent_required"` (`curated.mainnet_autonomous_pay_eligible: false`). Only Mainnet agents with a verified Self Agent ID in the pinned Mainnet Self registry get `payment_gate: "self_agent_verified"` (advisory for Self Rule 3 only — not spend caps or service qualification).
 - **Relevance & default ranking:** Results match keywords; if a hit only shares a word, say so and do not recommend it. Preserve server order (`Best`: verification count → lexical relevance → gated reputation → review count → ID; `score` with `score_kind: "legacy_relevance_blend"` is not the sort key). Explain `ranking.policy` and `ranking.scope`:
@@ -72,7 +72,7 @@ After the call:
 ## 6. Sync, errors and boundaries
 
 Tools come live from the server; trust the client's current `tools/list` over this file.
-- **Invalid params (`-32602`):** Read error details first (e.g. `curated: true` with `source: "all"`, stale `cursor`, missing `cycle_id`/`tag1`, wrong `chain_id`). If a tool is missing or schema drifted, reload MCP/restart (`npx -y @aigora/mcp@latest` for read-only setups, or update your pinned `@aigora/mcp@0.3.1` version when using a local wallet) and update this skill.
+- **Invalid params (`-32602`):** Read error details first (e.g. `curated: true` with `source: "all"`, stale `cursor`, missing `cycle_id`/`tag1`, wrong `chain_id`). If a tool is missing or schema drifted, reload MCP/restart (`npx -y @aigora/mcp@latest` for read-only setups, or update your pinned `@aigora/mcp@0.4.2` version when using a local wallet) and update this skill.
 - **`invalid_key` (401):** Optional `AIGORA_API_KEY` is wrong or revoked. Reads work without it; update or remove it in client config (`AIGORA_API_KEY` is sent strictly to the configured MCP server origin). Generate/manage Tier-1 keys at **`https://aigora.org/settings#st-mcp`** — never paste keys into chat, files or snippets.
 - **Rate limit (429):** Wait ~1 minute and retry once; do not loop.
 - **Network/timeout error:** Retry a read tool once. **Never** repeat an `*_intent` call whose outcome is unknown (it may already have pinned to IPFS or reserved a cycle/intent); keep any ID you got and report uncertainty — even if the user reports an earlier timeout or asks you to re-run, state the earlier call may already have taken effect and re-call only after they confirm.
