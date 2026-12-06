@@ -12,10 +12,18 @@ export const MIN_PAGE_TIME = 20_000;
 const atomicOf = sixDecimals => BigInt(sixDecimals.replace('.', ''));
 const UNSAFE_DISPLAY_CHARS = /[\p{Cc}\p{Cf}\u2028\u2029]/gu;
 
-/** Strip control characters, line/paragraph separators, and Unicode bidi/format controls before slicing. */
+/** Strip control characters, line/paragraph separators, and Unicode bidi/format controls before slicing.
+ * Appends `…` whenever truncation occurs so clipped text cannot masquerade as complete. */
 export function sanitizeDisplayText(value, maxLen = 120) {
-  if (typeof value !== 'string') return '';
-  return value.replace(UNSAFE_DISPLAY_CHARS, '').trim().slice(0, maxLen);
+  if (typeof value !== 'string' || maxLen <= 0) return '';
+  const cleaned = value.replace(UNSAFE_DISPLAY_CHARS, '').trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  if (maxLen === 1) return '…';
+  let end = maxLen - 1;
+  if (end > 0 && /[\uD800-\uDBFF]/.test(cleaned[end - 1]) && /[\uDC00-\uDFFF]/.test(cleaned[end] ?? '')) {
+    end -= 1;
+  }
+  return `${cleaned.slice(0, end)}…`;
 }
 
 const REASONS = {
@@ -42,8 +50,7 @@ export function pageDisplay({ context, view, input, requestedAtomic, reasons }) 
   const sellerName = sanitizeDisplayText(context.seller?.name, 120) || sanitizeDisplayText(c.agentId, 160);
   const agentIdStr = sanitizeDisplayText(String(c.registryAgentId), 80);
   const serviceStr = sanitizeDisplayText(c.service, 120);
-  const rawSummary = sanitizeDisplayText(JSON.stringify(input), 200);
-  const summary = rawSummary.length > 80 ? `${rawSummary.slice(0, 79)}…` : rawSummary;
+  const summary = sanitizeDisplayText(JSON.stringify(input), 80);
   const listed = context.listedPriceAtomic;
   return {
     lang: 'en',
@@ -70,7 +77,20 @@ export function pageDisplay({ context, view, input, requestedAtomic, reasons }) 
 
 /** Local Tier 2 Standard x402 payment approval page display (Provisional AD-410):
  * ALWAYS displays the mandatory no-recovery warning banner and never records durable approvals. */
-export function tier2PageDisplay({ row, view, quote, method, body, inputSha256, sellerName = undefined, serviceName = undefined, reasons }) {
+export function tier2PageDisplay({
+  row,
+  view,
+  quote,
+  method,
+  body,
+  headers = undefined,
+  inputSha256,
+  sellerName = undefined,
+  serviceName = undefined,
+  payeeAssociation = 'unverified_direct_url',
+  registration = undefined,
+  reasons,
+}) {
   const remaining = (cap, spent) => {
     const left = atomicOf(cap) - atomicOf(spent);
     return usdc(String(left > 0n ? left : 0n));
@@ -78,10 +98,31 @@ export function tier2PageDisplay({ row, view, quote, method, body, inputSha256, 
   const endpointUrl = quote.requestUrl ?? quote.resourceUrl;
   let parsedUrl;
   try { parsedUrl = new URL(endpointUrl); } catch { parsedUrl = null; }
+  // Never truncate valid DNS hostnames (up to 253 chars); strip control/BiDi chars only so long spoofing labels cannot hide the true registrable domain.
+  const hostLabel = parsedUrl
+    ? parsedUrl.hostname.replace(UNSAFE_DISPLAY_CHARS, '').trim()
+    : sanitizeDisplayText(endpointUrl, 253);
   const originLabel = parsedUrl?.origin ?? endpointUrl;
   const pathLabel = parsedUrl ? `${method} ${parsedUrl.pathname}${parsedUrl.search}` : String(method);
-  const rawSummary = sanitizeDisplayText(body === undefined ? '(empty)' : JSON.stringify(body), 200);
-  const summary = rawSummary.length > 80 ? `${rawSummary.slice(0, 79)}…` : rawSummary;
+  const summary = sanitizeDisplayText(body === undefined ? '(empty)' : JSON.stringify(body), 80);
+  const headerEntries = headers && typeof headers === 'object' && !Array.isArray(headers)
+    ? Object.entries(headers)
+      .map(([k, v]) => [sanitizeDisplayText(String(k).trim().toLowerCase(), 64), sanitizeDisplayText(String(v), 64)])
+      .filter(([k]) => Boolean(k))
+      .sort(([a], [b]) => a.localeCompare(b))
+    : [];
+  const extraHeadersLabel = headerEntries.length > 0
+    ? headerEntries.map(([k, v]) => `${k}: ${v}`).join('; ')
+    : null;
+  const verifiedCatalog = (payeeAssociation === 'registered_agent_wallet' || payeeAssociation === 'registered_owner')
+    && registration && typeof registration === 'object';
+  const baseSellerLabel = sanitizeDisplayText(sellerName || originLabel, 120);
+  const sellerLabel = verifiedCatalog && registration.agentId
+    ? `${baseSellerLabel} (agent #${sanitizeDisplayText(String(registration.agentId), 80)})`
+    : baseSellerLabel;
+  const payeeLabel = verifiedCatalog
+    ? `${sanitizeDisplayText(quote.payTo, 80)} · matches on-chain ${registration.agentWallet ? 'agent wallet' : 'owner'} (block #${sanitizeDisplayText(String(registration.blockNumber ?? ''), 32)})`
+    : `${sanitizeDisplayText(quote.payTo, 80)} · unverified (direct URL)`;
   return {
     lang: 'en',
     title: 'Aigora — payment approval (local)',
@@ -92,16 +133,18 @@ export function tier2PageDisplay({ row, view, quote, method, body, inputSha256, 
     unavailable: 'Approval unavailable — you can close this tab.',
     rows: [
       ['Tier', 'Standard x402 (mandatory human approval — no seller recovery guarantee)'],
+      ['Host', hostLabel],
       ['Endpoint', sanitizeDisplayText(endpointUrl, 200)],
       ...(quote.resourceUrl && quote.resourceUrl !== endpointUrl
         ? [['Challenge resource', sanitizeDisplayText(quote.resourceUrl, 200)]]
         : []),
-      ['Seller', sanitizeDisplayText(sellerName || originLabel, 120)],
+      ['Seller', sellerLabel],
       ['Service', sanitizeDisplayText(serviceName || pathLabel, 120)],
       ['Requested', `${usdc(quote.amount)} USDC (x402 v${quote.protocolVersion})`],
       ['Network', `${sanitizeDisplayText(row.label, 80)} (${row.chainId})`],
       ['Input', `${summary} · SHA-256: ${inputSha256}`],
-      ['Payee address', sanitizeDisplayText(quote.payTo, 80)],
+      ...(extraHeadersLabel ? [[`Extra headers (${headerEntries.length})`, extraHeadersLabel]] : []),
+      ['Payee address', payeeLabel],
       ['Last 24h', `${view.spentLast24h} / ${view.caps.daily} USDC`],
       ['Period', `${view.spentSinceStart} / ${view.caps.total} USDC`],
       ['Remaining', `24h ${remaining(view.caps.daily, view.spentLast24h)} USDC · period ${remaining(view.caps.total, view.spentSinceStart)} USDC`],

@@ -48,7 +48,10 @@ describe('Stories 1.2 and 1.3: pinned pay entries the human runs', () => {
 
 const payDir = () => join(realpathSync(mkdtempSync(join(tmpdir(), 'aigora-cli-'))), '.aigora', 'pay');
 const capture = () => { const out = []; return { out, write: text => out.push(text), text: () => out.join('') }; };
-const rpc = (balance = 1_500_000n) => ({ readContract: async () => balance });
+const rpc = (balance = 1_500_000n, celo = 0n) => ({
+  readContract: async () => balance,
+  getBalance: async () => celo,
+});
 
 describe('Story 2.2: aigora-pay status', () => {
   it('shows the wallet_status fields plus the approved sellers, and no secret', async () => {
@@ -734,17 +737,137 @@ describe('Provisional AD-410 Q3: wallet retire & wallet sweep (AD-10 gated, Main
     expect(await retire({ dir, out: outAgent, now: () => NOW, io: human({ env: { CLAUDECODE: '1' } }), rpc: rpc(0n), keyStore: fileStore })).toBe(1);
     expect(json(outAgent)).toEqual([{ code: 'agent_shell' }]);
 
-    // 2. Non-zero balance refuses without --force and leaves dir intact.
+    // 2. Non-zero USDC balance refuses without --force BEFORE prompt/presence and leaves dir + keystore intact.
+    const blockedPrompt = vi.fn(async code => code);
+    const blockedPresence = vi.fn(async () => true);
     const outNonZero = capture();
-    expect(await wallet({ argv: ['retire'], dir, out: outNonZero, now: () => NOW, io: human(), rpc: rpc(250_000n), keyStore: fileStore })).toBe(1);
-    expect(json(outNonZero)[0]).toMatchObject({ code: 'balance_nonzero', balance: '0.250000' });
+    expect(await wallet({
+      argv: ['retire'], dir, out: outNonZero, now: () => NOW,
+      io: human({ prompt: blockedPrompt, presence: blockedPresence }),
+      rpc: rpc(250_000n, 0n), keyStore: fileStore,
+    })).toBe(1);
+    expect(json(outNonZero)[0]).toMatchObject({ code: 'balance_nonzero', balance: '0.250000', usdcBalance: '0.250000', celoBalance: '0' });
+    expect(blockedPrompt).not.toHaveBeenCalled();
+    expect(blockedPresence).not.toHaveBeenCalled();
     expect(existsSync(dir)).toBe(true);
+    expect(existsSync(join(dir, 'keystore.json'))).toBe(true);
 
-    // 3. Zero balance succeeds: records closed event, removes keystore.json, archives to pay-retired-<timestamp>.
+    // 2b. H1 regression: zero USDC + positive native CELO refuses without --force (honest hint, before prompt/presence) and preserves dir + keystore.json!
+    const outCeloOnly = capture();
+    expect(await wallet({
+      argv: ['retire'], dir, out: outCeloOnly, now: () => NOW,
+      io: human({ prompt: blockedPrompt, presence: blockedPresence }),
+      rpc: rpc(0n, 250_000_000_000_000_000n), keyStore: fileStore,
+    })).toBe(1);
+    expect(json(outCeloOnly)[0]).toMatchObject({
+      code: 'balance_nonzero',
+      balance: '0.000000',
+      usdcBalance: '0.000000',
+      celoBalance: '0.25',
+      celoBalanceWei: '250000000000000000',
+    });
+    expect(json(outCeloOnly)[0].hint).toContain('cannot transfer directly');
+    expect(json(outCeloOnly)[0].hint).toContain('--force');
+    expect(blockedPrompt).not.toHaveBeenCalled();
+    expect(blockedPresence).not.toHaveBeenCalled();
+    expect(existsSync(dir)).toBe(true);
+    expect(existsSync(join(dir, 'keystore.json'))).toBe(true);
+
+    // 2c. H1 regression: both USDC (even <= 0.01 dust) and native CELO positive refuses without dust flag, states honest CELO hint, and preserves keystore.
+    const outBothPos = capture();
+    expect(await wallet({ argv: ['retire'], dir, out: outBothPos, now: () => NOW, io: human(), rpc: rpc(5_000n, 1_000_000_000_000_000n), keyStore: fileStore })).toBe(1);
+    expect(json(outBothPos)[0]).toMatchObject({
+      code: 'balance_nonzero',
+      usdcBalance: '0.005000',
+      celoBalance: '0.001',
+    });
+    expect(json(outBothPos)[0].hint).toContain('cannot transfer native CELO directly');
+    expect(json(outBothPos)[0]).not.toHaveProperty('dust');
+    expect(existsSync(join(dir, 'keystore.json'))).toBe(true);
+
+    // 2d. H1 regression: fail-closed rpc_unavailable BEFORE prompt/presence when native CELO balance read throws, getBalance is absent, USDC read throws,
+    //     or raw eth_getBalance returns malformed non-hex payloads (false, "", null, [], "0x", 0) that viem's getBalance would coerce via BigInt().
+    const outCeloRpcFail = capture();
+    expect(await wallet({
+      argv: ['retire'], dir, out: outCeloRpcFail, now: () => NOW,
+      io: human({ prompt: blockedPrompt, presence: blockedPresence }), keyStore: fileStore,
+      rpc: { readContract: async () => 0n, getBalance: async () => { throw new Error('forno_down'); } },
+    })).toBe(1);
+    expect(json(outCeloRpcFail)[0]).toMatchObject({
+      code: 'rpc_unavailable',
+      usdcBalance: '0.000000',
+      celoBalance: 'unavailable',
+    });
+    expect(blockedPrompt).not.toHaveBeenCalled();
+    expect(blockedPresence).not.toHaveBeenCalled();
+    expect(existsSync(dir)).toBe(true);
+    expect(existsSync(join(dir, 'keystore.json'))).toBe(true);
+
+    for (const malformed of [false, '', null, [], '0x', 0, '0']) {
+      const outMalformed = capture();
+      const rawClient = {
+        readContract: async () => 0n,
+        // Even if viem's getBalance stub would return 0n, nativeBalance MUST validate raw eth_getBalance when client.request exists!
+        getBalance: async () => 0n,
+        request: async ({ method }) => {
+          expect(method).toBe('eth_getBalance');
+          return malformed;
+        },
+      };
+      expect(await wallet({
+        argv: ['retire'], dir, out: outMalformed, now: () => NOW,
+        io: human({ prompt: blockedPrompt, presence: blockedPresence }), keyStore: fileStore,
+        rpc: rawClient,
+      }), `malformed=${JSON.stringify(malformed)}`).toBe(1);
+      expect(json(outMalformed)[0]).toMatchObject({ code: 'rpc_unavailable', usdcBalance: '0.000000', celoBalance: 'unavailable' });
+      expect(existsSync(join(dir, 'keystore.json'))).toBe(true);
+    }
+    expect(blockedPrompt).not.toHaveBeenCalled();
+    expect(blockedPresence).not.toHaveBeenCalled();
+
+    // Valid non-zero raw hex from eth_getBalance blocks retire with exact wei conversion.
+    const outRawCelo = capture();
+    expect(await wallet({
+      argv: ['retire'], dir, out: outRawCelo, now: () => NOW, io: human(), keyStore: fileStore,
+      rpc: { readContract: async () => 0n, request: async () => '0xde0b6b3a7640000' },
+    })).toBe(1);
+    expect(json(outRawCelo)[0]).toMatchObject({
+      code: 'balance_nonzero',
+      usdcBalance: '0.000000',
+      celoBalance: '1',
+      celoBalanceWei: '1000000000000000000',
+    });
+    expect(existsSync(join(dir, 'keystore.json'))).toBe(true);
+
+    const outMissingGetBalance = capture();
+    expect(await wallet({
+      argv: ['retire'], dir, out: outMissingGetBalance, now: () => NOW, io: human(), keyStore: fileStore,
+      rpc: { readContract: async () => 0n },
+    })).toBe(1);
+    expect(json(outMissingGetBalance)[0]).toMatchObject({ code: 'rpc_unavailable', celoBalance: 'unavailable' });
+    expect(existsSync(join(dir, 'keystore.json'))).toBe(true);
+
+    const outUsdcRpcFail = capture();
+    expect(await wallet({
+      argv: ['retire'], dir, out: outUsdcRpcFail, now: () => NOW, io: human(), keyStore: fileStore,
+      rpc: { readContract: async () => { throw new Error('forno_down'); }, getBalance: async () => 0n },
+    })).toBe(1);
+    expect(json(outUsdcRpcFail)[0]).toMatchObject({
+      code: 'rpc_unavailable',
+      usdcBalance: 'unavailable',
+      celoBalance: '0',
+    });
+    expect(existsSync(join(dir, 'keystore.json'))).toBe(true);
+
+    // 3. Zero USDC AND zero CELO (including canonical raw '0x0' from eth_getBalance) succeeds: records closed event, removes keystore.json, archives to pay-retired-<timestamp>.
     const outOk = capture();
-    expect(await wallet({ argv: ['retire'], dir, out: outOk, now: () => NOW, io: human(), rpc: rpc(0n), keyStore: fileStore })).toBe(0);
+    expect(await wallet({
+      argv: ['retire'], dir, out: outOk, now: () => NOW, io: human(),
+      rpc: { readContract: async () => 0n, request: async ({ method }) => (method === 'eth_getBalance' ? '0x0' : null) },
+      keyStore: fileStore,
+    })).toBe(0);
     const retired = json(outOk)[0];
-    expect(retired).toMatchObject({ retired: true, wallet: WALLET, forced: false, keyRemoved: true });
+    expect(retired).toMatchObject({ retired: true, wallet: WALLET, forced: false, keyRemoved: true, usdcBalance: '0.000000', celoBalance: '0' });
     expect(retired.archivedTo).toContain('pay-retired-');
     expect(existsSync(dir)).toBe(false);
     expect(existsSync(retired.archivedTo)).toBe(true);
@@ -755,17 +878,54 @@ describe('Provisional AD-410 Q3: wallet retire & wallet sweep (AD-10 gated, Main
       expect(archivedLedger.events().at(-1)).toMatchObject({ kind: 'closed', actor: 'user', wallet: WALLET });
     } finally { archivedLedger.close(); }
 
-    // 4. --force retires OS keychain wallet even with balance > 0 and prints exact OS deleteCommand.
+    // 4. --force retires OS keychain wallet even with balance > 0, warns before prompt, preserves keystore, and prints exact OS deleteCommand.
     const dir2 = payDir();
     const darwinItem = { service: serviceName('darwin', '8899aabbccddeeff'), account: WALLET };
     seed(dir2, policy({ network: 'celo-mainnet', chainId: 42220, mainWallet: null, keychain: darwinItem }), { now: () => NOW }).close();
     const darwinStore = createKeyStore({ platform: 'darwin', dir: dir2 });
+    const forceOrder = [];
+    const forceWarnings = [];
     const outForce = capture();
-    expect(await retire({ argv: ['--force'], dir: dir2, out: outForce, now: () => NOW, io: human(), rpc: rpc(1_000_000n), keyStore: darwinStore })).toBe(0);
+    expect(await retire({
+      argv: ['--force'], dir: dir2, out: outForce, now: () => NOW,
+      io: human({
+        warn: msg => { forceOrder.push('warn'); forceWarnings.push(msg); },
+        prompt: async code => { forceOrder.push('prompt'); return code; },
+      }),
+      rpc: rpc(1_000_000n, 500_000_000_000_000_000n), keyStore: darwinStore,
+    })).toBe(0);
+    expect(forceOrder).toEqual(['warn', 'prompt']);
+    expect(forceWarnings[0]).toContain('1.000000 USDC');
+    expect(forceWarnings[0]).toContain('0.5 CELO');
     const forced = json(outForce)[0];
-    expect(forced).toMatchObject({ retired: true, forced: true, keyRemoved: false, keystorePreserved: true });
+    expect(forced).toMatchObject({
+      retired: true, forced: true, keyRemoved: false, keystorePreserved: true,
+      warning: 'balance_nonzero', usdcBalance: '1.000000', celoBalance: '0.5',
+    });
     expect(forced.hint).toContain('OS keychain');
     expect(forced.deleteCommand).toBe(`security delete-generic-password -s ${darwinItem.service} -a ${WALLET}`);
+
+    // 4b. --force when RPC is unavailable warns honestly (never claims zero balance!) and preserves file keystore.
+    const dirForceRpcFail = payDir();
+    const fileItemRpcFail = { service: serviceName('file', '9988776655443322'), account: WALLET };
+    seed(dirForceRpcFail, policy({ network: 'celo-mainnet', chainId: 42220, mainWallet: null, keychain: fileItemRpcFail }), { now: () => NOW }).close();
+    const fileStoreRpcFail = createKeyStore({ backend: 'file', dir: dirForceRpcFail, askPassphrase: async () => pass });
+    await fileStoreRpcFail.add(fileItemRpcFail, TEST_KEY, { passphrase: pass });
+    const forceRpcWarnings = [];
+    const outForceRpcFail = capture();
+    expect(await retire({
+      argv: ['--force'], dir: dirForceRpcFail, out: outForceRpcFail, now: () => NOW,
+      io: human({ warn: msg => forceRpcWarnings.push(msg) }),
+      rpc: { readContract: async () => { throw new Error('offline'); }, getBalance: async () => { throw new Error('offline'); } },
+      keyStore: fileStoreRpcFail,
+    })).toBe(0);
+    expect(forceRpcWarnings[0]).toContain('rpc_unavailable');
+    const forcedRpcFail = json(outForceRpcFail)[0];
+    expect(forcedRpcFail).toMatchObject({
+      retired: true, forced: true, keyRemoved: false, keystorePreserved: true,
+      warning: 'balance_unverified', usdcBalance: 'unavailable', celoBalance: 'unavailable',
+    });
+    expect(existsSync(join(forcedRpcFail.archivedTo, 'keystore.json'))).toBe(true);
 
     // 5. Stage 3 Round 2/3 Item 2 & 7: dust (<= $0.01) sets dust: true with backend/gas-mode-agnostic hint;
     //    --force preserves file keystore inside archiveDir with keystorePreserved: true, hint, and archive deleteCommand.
@@ -1038,8 +1198,70 @@ describe('Provisional AD-410 Q3: wallet retire & wallet sweep (AD-10 gated, Main
       }),
       sweepImpl: async () => ({ txHash: sweepTxHash, to: dest, amountAtomic: '100000', feeMode: 'native_celo', status: 'confirmed' }),
     })).toBe(0);
-    expect(order).toEqual(['warn', 'prompt']);
+    expect(order).toEqual(['warn', 'warn', 'prompt']);
     expect(warnings[0]).toContain('0.050000 USDC');
+    expect(warnings[1]).toContain('full USDC balance (minus any USDC fee reserve if paying gas in USDC)');
+    expect(warnings[1]).toContain(ROW.label);
+    expect(warnings[1]).toContain(String(ROW.chainId));
+    expect(warnings[1]).toContain(getAddress(dest));
     expect(json(outInflight)[0].inFlightWarning).toMatchObject({ inFlightAtomic: '50000', inFlightUsdc: '0.050000' });
+
+    // 5f. Strict EIP-55 checksum check on wallet sweep --to (both CLI sweep() and chain sweepUsdc()):
+    //     a single flipped-case hex character on a mixed-case address MUST reject with invalid_destination (never silently re-checksum!).
+    const validChecksumDest = getAddress('0xabcde12345abcde12345abcde12345abcde12345');
+    const badChecksumDest = `${validChecksumDest.slice(0, 2)}${validChecksumDest[2] === validChecksumDest[2].toUpperCase() ? validChecksumDest[2].toLowerCase() : validChecksumDest[2].toUpperCase()}${validChecksumDest.slice(3)}`;
+    expect(badChecksumDest.toLowerCase()).toBe(validChecksumDest.toLowerCase());
+    expect(badChecksumDest).not.toBe(validChecksumDest);
+
+    const badChecksumPrompt = vi.fn(async code => code);
+    const outBadChecksum = capture();
+    expect(await sweep({
+      argv: ['--to', badChecksumDest],
+      dir,
+      out: outBadChecksum,
+      now: () => NOW,
+      keyStore: fakeStore,
+      io: human({ prompt: badChecksumPrompt }),
+      rpc: mainnetZeroCeloRpc,
+    })).toBe(1);
+    expect(json(outBadChecksum)).toEqual([{ code: 'invalid_destination' }]);
+    expect(badChecksumPrompt).not.toHaveBeenCalled();
+
+    await expect(sweepUsdc({ rpc: mainnetZeroCeloRpc, account, to: badChecksumDest, row: MAINNET }))
+      .rejects.toMatchObject({ code: 'invalid_destination' });
+
+    // Valid EIP-55 checksummed mixed-case AND all-lowercase addresses both succeed and echo checksummed recipient, exact amount, and network BEFORE confirmation code prompt.
+    const sweepOrder = [];
+    const sweepWarnings = [];
+    const outSummary = capture();
+    expect(await sweep({
+      argv: ['--to', validChecksumDest, '--amount', '0.75'],
+      dir,
+      out: outSummary,
+      now: () => NOW,
+      keyStore: fakeStore,
+      io: human({
+        warn: msg => { sweepOrder.push('warn'); sweepWarnings.push(msg); },
+        prompt: async code => { sweepOrder.push('prompt'); return code; },
+      }),
+      sweepImpl: async ({ to, amountAtomic }) => ({ txHash: sweepTxHash, to: to.toLowerCase(), amountAtomic, feeMode: 'cip64_usdc', status: 'confirmed' }),
+    })).toBe(0);
+    expect(sweepOrder).toEqual(['warn', 'prompt']);
+    expect(sweepWarnings[0]).toContain('0.750000 USDC');
+    expect(sweepWarnings[0]).toContain('Celo Mainnet');
+    expect(sweepWarnings[0]).toContain('42220');
+    expect(sweepWarnings[0]).toContain(validChecksumDest);
+
+    const outLowerDest = capture();
+    expect(await sweep({
+      argv: ['--to', validChecksumDest.toLowerCase(), '--amount', '0.25'],
+      dir,
+      out: outLowerDest,
+      now: () => NOW,
+      keyStore: fakeStore,
+      io: human(),
+      sweepImpl: async ({ to, amountAtomic }) => ({ txHash: sweepTxHash, to: to.toLowerCase(), amountAtomic, feeMode: 'cip64_usdc', status: 'confirmed' }),
+    })).toBe(0);
+    expect(json(outLowerDest)[0]).toMatchObject({ swept: true, to: validChecksumDest.toLowerCase() });
   });
 });

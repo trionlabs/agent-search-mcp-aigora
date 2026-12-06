@@ -15,7 +15,8 @@
     "./direct/node": "./src/directNode.js",
     "./direct/node/fs": "./src/directNodeFsPolicy.js",
     "./direct/node/store": "./src/directNodeStore.js",
-    "./direct/node/review": "./src/directNodeReviewServer.js"
+    "./direct/node/review": "./src/directNodeReviewServer.js",
+    "./validate": "./src/x402Validate.js"
   },
   "scripts": {
     "test": "vitest run",

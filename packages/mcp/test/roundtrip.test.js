@@ -74,7 +74,7 @@ describe('stdio ⇄ streamable-http round-trip against local fixture MCP server'
       jsonrpc: '2.0',
       id: 1,
       method: 'initialize',
-      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'roundtrip-test', version: '0.4.0' } },
+      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'roundtrip-test', version: '0.4.2' } },
     });
     const init = await replyFor(bridge, 1);
     expect(init.result?.serverInfo?.name).toBeTruthy();
@@ -90,6 +90,18 @@ describe('stdio ⇄ streamable-http round-trip against local fixture MCP server'
     rpc(bridge, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'find_agent', arguments: { query: 'x' } } });
     const call = await replyFor(bridge, 3);
     expect(call).toMatchObject({ id: 3, result: { content: [{ type: 'text', text: 'fixture:x' }] } });
+
+    rpc(bridge, { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'find_agent', arguments: {} } });
+    const invalidCall = await replyFor(bridge, 4);
+    expect(invalidCall).toMatchObject({
+      id: 4,
+      result: { isError: true, content: [{ type: 'text', text: expect.stringContaining('-32602') }] },
+    });
+    expect(invalidCall.result.content[0].text).toContain('query');
+
+    rpc(bridge, { jsonrpc: '2.0', id: 5, method: 'nonexistent/method' });
+    const unknownMethod = await replyFor(bridge, 5);
+    expect(unknownMethod).toMatchObject({ id: 5, error: { code: -32601 } });
 
     await fixture.getArrived;
     bridge.stdin.end();
@@ -145,7 +157,7 @@ describe('stdio ⇄ streamable-http round-trip against local fixture MCP server'
       jsonrpc: '2.0',
       id: 1,
       method: 'initialize',
-      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'claude-code', version: '0.4.0' } },
+      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'claude-code', version: '0.4.2' } },
     });
     const init = await replyFor(muxBridge, 1);
     expect(init.result?.serverInfo?.name).toBeTruthy();
@@ -170,6 +182,18 @@ describe('stdio ⇄ streamable-http round-trip against local fixture MCP server'
     rpc(muxBridge, { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'find_agent', arguments: { query: 'y' } } });
     const remoteCall = await replyFor(muxBridge, 4);
     expect(remoteCall).toMatchObject({ id: 4, result: { content: [{ type: 'text', text: 'fixture:y' }] } });
+
+    rpc(muxBridge, { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'find_agent', arguments: {} } });
+    const invalidRemoteCall = await replyFor(muxBridge, 5);
+    expect(invalidRemoteCall).toMatchObject({
+      id: 5,
+      result: { isError: true, content: [{ type: 'text', text: expect.stringContaining('-32602') }] },
+    });
+    expect(invalidRemoteCall.result.content[0].text).toContain('query');
+
+    rpc(muxBridge, { jsonrpc: '2.0', id: 6, method: 'nonexistent/method' });
+    const unknownRemoteMethod = await replyFor(muxBridge, 6);
+    expect(unknownRemoteMethod).toMatchObject({ id: 6, error: { code: -32601 } });
     expect(stderrChunks.join('')).toContain('with local burner wallet');
   }, 30_000);
 });

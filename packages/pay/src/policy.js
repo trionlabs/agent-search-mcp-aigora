@@ -7,6 +7,7 @@ const fail = code => { throw Object.assign(new Error(code), { code }); };
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const ATOMIC = /^(0|[1-9]\d{0,11})$/;
 const ADDRESS = /^0x[0-9a-f]{40}$/;
+const ZERO_ADDRESS = `0x${'0'.repeat(40)}`;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const POLICY_KEYS = ['version', 'network', 'chainId', 'wallet', 'walletEpoch', 'mainWallet', 'caps', 'validFromMs', 'validUntilMs', 'burst', 'keychain'];
 const CAP_KEYS = ['perCallAtomic', 'dailyAtomic', 'totalAtomic'];
@@ -183,8 +184,21 @@ export function decide({ policy, snapshot, row, kind, details = undefined, quote
 }
 
 /** Provisional AD-410 Tier 2 decision table: admits any valid HTTPS Celo USDC standard x402 v1/v2 quote
- * under burner caps/burst/maxAmountUsdc, ALWAYS returning `result: 'ask'` (never `'auto'`, never saved to approvals). */
-export function decideTier2({ policy, snapshot, row, quote, maxAmountAtomic = undefined, sellerLabel = undefined, serviceLabel = undefined, now }) {
+ * under burner caps/burst/maxAmountUsdc, ALWAYS returning `result: 'ask'` (never `'auto'`, never saved to approvals).
+ * When `expectedPayee` is provided (catalog Tier 2 via on-chain `readRegistration`), fails closed with `payee_mismatch`
+ * before unlock/approval whenever `quote.payTo !== expectedPayee`. */
+export function decideTier2({
+  policy,
+  snapshot,
+  row,
+  quote,
+  maxAmountAtomic = undefined,
+  sellerLabel = undefined,
+  serviceLabel = undefined,
+  expectedPayee = undefined,
+  payeeAssociation = undefined,
+  now,
+}) {
   const stop = (code, extra = {}) => ({ result: 'stop', code, ...extra });
   const s123 = walletStop(policy, snapshot, row, true);
   if (s123) return stop(s123);
@@ -198,7 +212,12 @@ export function decideTier2({ policy, snapshot, row, quote, maxAmountAtomic = un
   if (quote.chainId !== row.chainId) return stop('network_mismatch');
   if (String(quote.asset ?? '').toLowerCase() !== String(row.usdc).toLowerCase()) return stop('unsupported_network');
   const payTo = typeof quote.payTo === 'string' ? quote.payTo.toLowerCase() : '';
-  if (!ADDRESS.test(payTo)) return stop('challenge_invalid');
+  if (!ADDRESS.test(payTo) || payTo === ZERO_ADDRESS) return stop('challenge_invalid');
+  if (expectedPayee !== undefined) {
+    const expected = typeof expectedPayee === 'string' ? expectedPayee.toLowerCase() : '';
+    if (!ADDRESS.test(expected) || expected === ZERO_ADDRESS) return stop('selection_unavailable');
+    if (payTo !== expected) return stop('payee_mismatch');
+  }
   if (payTo === p.wallet) return stop('self_purchase');
   const amount = maybe(String(quote.amount ?? ''));
   if (amount === null || amount <= 0n) return stop('challenge_invalid');
@@ -212,6 +231,9 @@ export function decideTier2({ policy, snapshot, row, quote, maxAmountAtomic = un
   if (snapshot.burstCount >= p.burst.count) return stop('burst_frozen', { freeze: { wallet: p.wallet, actor: 'burst' } });
   let parsedUrl;
   try { parsedUrl = new URL(String(quote.resourceUrl)); } catch { return stop('unsafe_target'); }
+  const resolvedPayeeAssociation = expectedPayee !== undefined
+    ? (payeeAssociation === 'registered_owner' ? 'registered_owner' : 'registered_agent_wallet')
+    : 'unverified_direct_url';
   const binding = {
     tier: 'standard_x402',
     agentId: sellerLabel || parsedUrl.origin,
@@ -223,7 +245,7 @@ export function decideTier2({ policy, snapshot, row, quote, maxAmountAtomic = un
     chainId: quote.chainId,
     asset: String(quote.asset),
     payTo,
-    payeeAssociation: 'standard_x402',
+    payeeAssociation: resolvedPayeeAssociation,
     amount: String(amount),
     maxTimeoutSeconds: quote.maxTimeoutSeconds,
     protocolVersion: quote.protocolVersion,
@@ -233,6 +255,7 @@ export function decideTier2({ policy, snapshot, row, quote, maxAmountAtomic = un
     chainId: binding.chainId,
     asset: binding.asset.toLowerCase(),
     payTo: binding.payTo,
+    payeeAssociation: binding.payeeAssociation,
     amount: binding.amount,
     resourceUrl: binding.resourceUrl,
     protocolVersion: binding.protocolVersion,

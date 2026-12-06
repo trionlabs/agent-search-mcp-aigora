@@ -62,6 +62,10 @@ describe('parseArgs', () => {
       argv: ['init', '--network', 'celo-mainnet'],
     });
     expect(parseArgs(['wallet', 'status'])).toEqual({ cmd: 'wallet', subcommand: 'status', argv: ['status'] });
+    expect(parseArgs(['validate', 'https://seller.example/x402', '--require-browser', '--json'])).toEqual({
+      cmd: 'validate',
+      argv: ['https://seller.example/x402', '--require-browser', '--json'],
+    });
     expect(parseArgs(['frobnicate'])).toEqual({ cmd: 'unknown', given: 'frobnicate' });
   });
 });
@@ -185,7 +189,7 @@ describe('execute', () => {
   it('supports --version/-v, run --help (without hanging), invalid --url exit 2, and clean Node < 24 check for wallet/wallet-run', async () => {
     const outVer = vi.fn();
     expect(await execute(parseArgs(['--version']), { out: outVer, err: vi.fn() })).toBe(0);
-    expect(outVer).toHaveBeenCalledWith('@aigora/mcp 0.4.0');
+    expect(outVer).toHaveBeenCalledWith('@aigora/mcp 0.4.2');
 
     const errUrl = vi.fn();
     const bridgeSpy = vi.fn();
@@ -218,7 +222,7 @@ describe('execute', () => {
     const bin = fileURLToPath(new URL('../bin/mcp.js', import.meta.url));
     const execFileAsync = promisify(execFile);
     const verRes = await execFileAsync(process.execPath, [bin, '--version']);
-    expect(verRes.stdout.trim()).toBe('@aigora/mcp 0.4.0');
+    expect(verRes.stdout.trim()).toBe('@aigora/mcp 0.4.2');
     const runHelpRes = await execFileAsync(process.execPath, [bin, 'run', '--help']);
     expect(runHelpRes.stdout).toContain('Usage:');
     const badUrlRes = await execFileAsync(process.execPath, [bin, 'run', '--url']).catch((e) => e);
@@ -655,7 +659,7 @@ describe('installClientConfig', () => {
       }
 
       // 7) When a local burner wallet exists (either under outer HOME or aigora.env.HOME) and no pin is set yet,
-      //    init auto-pins `@aigora/mcp@0.4.0` instead of `@latest` and prints a 1-line notice.
+      //    init auto-pins `@aigora/mcp@0.4.2` instead of `@latest` and prints a 1-line notice.
       const customWalletHome = await mkdtemp(join(tmpdir(), 'aigora-mcp-env-wallet-'));
       try {
         await mkdir(join(customWalletHome, '.aigora', 'pay'), { recursive: true });
@@ -671,10 +675,10 @@ describe('installClientConfig', () => {
         })).toBe(0);
         expect(JSON.parse(await readFile(target.path, 'utf8')).mcpServers.aigora).toEqual({
           command: 'npx',
-          args: ['@aigora/mcp@0.4.0', 'run'],
+          args: ['@aigora/mcp@0.4.2', 'run'],
           env: { HOME: customWalletHome },
         });
-        expect(envPinOut.join('\n')).toContain('Pinned @aigora/mcp@0.4.0 because a local burner wallet was detected.');
+        expect(envPinOut.join('\n')).toContain('Pinned @aigora/mcp@0.4.2 because a local burner wallet was detected.');
       } finally {
         await rm(customWalletHome, { recursive: true, force: true });
       }
@@ -683,10 +687,10 @@ describe('installClientConfig', () => {
       await writeFile(join(home, '.aigora', 'pay', 'policy.json'), '{}');
       await writeFile(target.path, JSON.stringify({ mcpServers: { existing: { command: 'x' } } }));
       const pinResult = await installClientConfig('claude-code', { env: { HOME: home } });
-      expect(pinResult).toMatchObject({ ok: true, path: target.path, autoPinned: '@aigora/mcp@0.4.0' });
+      expect(pinResult).toMatchObject({ ok: true, path: target.path, autoPinned: '@aigora/mcp@0.4.2' });
       expect(JSON.parse(await readFile(target.path, 'utf8')).mcpServers.aigora).toEqual({
         command: 'npx',
-        args: ['@aigora/mcp@0.4.0', 'run'],
+        args: ['@aigora/mcp@0.4.2', 'run'],
       });
     } finally {
       await rm(home, { recursive: true, force: true });
@@ -1480,4 +1484,132 @@ describe('startBridge (fake transports)', () => {
 
     await bridge.close();
   });
+});
+
+describe('validate CLI subcommand (@aigora/mcp@0.4.1)', () => {
+  const payTo = '0x3333333333333333333333333333333333333333';
+  const targetUrl = 'https://seller.example/v1/extract';
+  const makeChallengeHeader = () => Buffer.from(JSON.stringify({
+    x402Version: 2,
+    resource: { url: targetUrl, description: 'Extract', mimeType: 'application/json' },
+    accepts: [{
+      scheme: 'exact',
+      network: 'eip155:42220',
+      asset: '0xcebA9300f2b948710d2653dD7B07f33A8B32118C',
+      payTo,
+      amount: '10000',
+      maxTimeoutSeconds: 90,
+      extra: { name: 'USDC', version: '2', assetTransferMethod: 'eip3009' },
+    }],
+  }), 'utf8').toString('base64');
+
+  it('returns exit 0 (WARN) without --require-browser, exit 1 (FAIL) with --require-browser, exit 2 on invalid args, and skips AD-15 guard', async () => {
+    const mockNoCors = vi.fn(async (_url, opts) => {
+      if (opts.method === 'OPTIONS') return { status: 405, headers: {} };
+      return { status: 402, headers: { 'payment-required': makeChallengeHeader() }, body: '' };
+    });
+
+    // 1) Default MCP Tier 2 mode: WARN on missing CORS -> exit 0 + createX402Cors hint.
+    const warnOut = [];
+    const warnErr = [];
+    const warnCode = await execute(parseArgs(['validate', targetUrl, '--chain', '42220', '--pay-to', payTo]), {
+      out: (l) => warnOut.push(l),
+      err: (l) => warnErr.push(l),
+      request: mockNoCors,
+      env: { NODE_OPTIONS: '--inspect-port=0' },
+      execArgv: ['--inspect=0'],
+      inspectorUrl: 'ws://127.0.0.1:9229/x',
+    });
+    expect(warnCode).toBe(0);
+    expect(warnErr).toEqual([]);
+    const warnText = warnOut.join('\n');
+    expect(warnText).toContain('[PASS] 1. HTTPS & SSRF safety');
+    expect(warnText).toContain('[WARN] 7. Browser CORS (AD-151)');
+    expect(warnText).toContain("createX402Cors({ allowedOrigins: ['https://aigora.org'] })");
+    expect(warnText).toContain('0.010000 USDC');
+
+    // 2) --require-browser + --json: FAIL on missing CORS -> exit 1 + valid JSON output.
+    const strictOut = [];
+    const strictCode = await execute(parseArgs(['validate', targetUrl, '--require-browser', '--json']), {
+      out: (l) => strictOut.push(l),
+      err: vi.fn(),
+      request: mockNoCors,
+    });
+    expect(strictCode).toBe(1);
+    const strictJson = JSON.parse(strictOut.join('\n'));
+    expect(strictJson).toMatchObject({
+      ok: false,
+      browserCompatible: false,
+      requireBrowser: true,
+      summary: { protocolVersion: 2, chainId: 42220, payTo, amountAtomic: '10000' },
+    });
+    expect(strictJson.checks[6]).toMatchObject({ id: 'browser_cors', status: 'fail', code: 'x402_cors_invalid' });
+
+    // 2b) GET with full CORS passes (0 warnings) but is NOT browser AD-151 compatible -> text verdict must NOT claim browser AD-151 ready!
+    const getOut = [];
+    const getCode = await execute(parseArgs(['validate', targetUrl, '--method', 'GET']), {
+      out: (l) => getOut.push(l),
+      err: vi.fn(),
+      request: async (_url, opts) => {
+        if (opts.method === 'OPTIONS') {
+          return {
+            status: 204,
+            headers: {
+              'access-control-allow-origin': 'https://aigora.org',
+              'access-control-allow-methods': 'GET, OPTIONS',
+              'access-control-allow-headers': 'content-type, x-idempotency-key, payment-signature',
+            },
+          };
+        }
+        return {
+          status: 402,
+          headers: {
+            'access-control-allow-origin': 'https://aigora.org',
+            'access-control-expose-headers': 'payment-required, payment-response',
+            'payment-required': makeChallengeHeader(),
+          },
+          body: '',
+        };
+      },
+    });
+    expect(getCode).toBe(0);
+    expect(getOut.join('\n')).not.toContain('browser AD-151 ready');
+    expect(getOut.join('\n')).toContain('not browser AD-151 compatible');
+
+    // 3) Invalid CLI args -> exit 2 with error on stderr.
+    for (const badArgv of [
+      ['validate'],
+      ['validate', targetUrl, '--method', 'DELETE'],
+      ['validate', targetUrl, '--chain', '1'],
+      ['validate', targetUrl, '--pay-to', '0x0000000000000000000000000000000000000000'],
+      ['validate', targetUrl, '--origin', '*'],
+      ['validate', targetUrl, '--unknown-flag'],
+      ['validate', targetUrl, 'https://extra.example'],
+    ]) {
+      const errLines = [];
+      const code = await execute(parseArgs(badArgv), { out: vi.fn(), err: (l) => errLines.push(l) });
+      expect(code, JSON.stringify(badArgv)).toBe(2);
+      expect(errLines.length, JSON.stringify(badArgv)).toBeGreaterThan(0);
+    }
+
+    // 4) Real bundled CLI: validate --help (exit 0), missing url (exit 2), SSRF blocked (exit 1) — all skip AD-15 even with NODE_OPTIONS set.
+    const bin = fileURLToPath(new URL('../bin/mcp.js', import.meta.url));
+    const execFileAsync = promisify(execFile);
+    const envWithNodeOpts = { ...process.env, NODE_OPTIONS: '--inspect-port=0' };
+
+    const helpRes = await execFileAsync(process.execPath, [bin, 'validate', '--help'], { env: envWithNodeOpts });
+    expect(helpRes.stdout).toContain('npx @aigora/mcp validate <url>');
+    expect(helpRes.stderr).not.toContain('runtime_unsafe');
+
+    const missingRes = await execFileAsync(process.execPath, [bin, 'validate'], { env: envWithNodeOpts }).catch((e) => e);
+    expect(missingRes.code).toBe(2);
+    expect(missingRes.stderr).toContain('Missing <url>');
+
+    const ssrfRes = await execFileAsync(process.execPath, [bin, 'validate', 'https://127.0.0.1/x402', '--json'], { env: envWithNodeOpts }).catch((e) => e);
+    expect(ssrfRes.code).toBe(1);
+    const ssrfJson = JSON.parse(ssrfRes.stdout);
+    expect(ssrfJson.ok).toBe(false);
+    expect(ssrfJson.checks[0]).toMatchObject({ id: 'https_ssrf', status: 'fail', code: 'blocked_host' });
+    expect(ssrfRes.stderr).not.toContain('runtime_unsafe');
+  }, 20_000);
 });

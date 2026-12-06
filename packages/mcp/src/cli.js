@@ -9,6 +9,7 @@ import { CLIENTS, initSnippet } from './initSnippet.js';
 import { hasLocalWallet, installAllClientConfigs, installClientConfig } from './initConfig.js';
 import { displayUrl, resolveUrl, startBridge } from './bridge.js';
 import { inspectRuntime } from './runtimeGuard.js';
+import { runValidateCli } from './validateCli.js';
 import pkg from '../package.json' with { type: 'json' };
 
 export { hasLocalWallet };
@@ -23,6 +24,7 @@ Usage:
   npx @aigora/mcp run [--url <mcp-url>]      stdio ⇄ streamable-http bridge (env: AIGORA_MCP_URL, AIGORA_API_KEY)
   npx @aigora/mcp init --client=<name>       safely merge client config (${CLIENTS.join(' | ')} | all)
   npx @aigora/mcp wallet <subcommand>        manage local <= 5 USDC burner wallet (init|status|log|freeze|unfreeze|caps|retire|sweep)
+  npx @aigora/mcp validate <url> [options]   validate a Celo USDC x402 endpoint (7 checks, read-only)
   npx @aigora/mcp --version                  print package version
   npx @aigora/mcp help
 `;
@@ -110,6 +112,9 @@ export function parseArgs(argv) {
   }
   if (cmd === 'wallet') {
     return { cmd: 'wallet', subcommand: rest[0], argv: rest };
+  }
+  if (cmd === 'validate') {
+    return { cmd: 'validate', argv: rest };
   }
   return { cmd: 'unknown', given: cmd };
 }
@@ -220,6 +225,18 @@ export async function execute(parsed, io = {}) {
         rpc: io.rpc,
         now: io.now,
         ...(io.sweepImpl ? { sweepImpl: io.sweepImpl } : {}),
+      });
+    }
+    case 'validate': {
+      // Pure read-only: zero keys, zero signing, zero spend; deliberately skips AD-10/AD-15 respawn.
+      const runValidate = io.validateCli ?? runValidateCli;
+      return runValidate(parsed.argv ?? [], {
+        out,
+        err,
+        ...(io.validateEndpoint ? { validateEndpoint: io.validateEndpoint } : {}),
+        ...(io.request ? { request: io.request } : {}),
+        ...(io.dnsLookup ? { dnsLookup: io.dnsLookup } : {}),
+        ...(io.timeoutMs ? { timeoutMs: io.timeoutMs } : {}),
       });
     }
     case 'run': {

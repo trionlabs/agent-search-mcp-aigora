@@ -1,6 +1,6 @@
 // Compiled network rows (spine AD-11 + Provisional AD-405). No env var, flag or file can inject an arbitrary chain.
 import { createDirectRegistrationReader } from '@aigora/sdk/direct';
-import { createPublicClient, encodeFunctionData, getAddress, http, keccak256, parseAbi } from 'viem';
+import { createPublicClient, encodeFunctionData, getAddress, http, isAddress, keccak256, parseAbi } from 'viem';
 import { celo } from 'viem/chains';
 
 const erc20 = parseAbi([
@@ -102,6 +102,16 @@ async function raceBounded(work, { signal = undefined, timeoutMs = RPC_TIMEOUT_M
   }
 }
 
+const toUnsignedDecimal = value => {
+  if (typeof value === 'bigint') return value >= 0n ? String(value) : null;
+  if (typeof value === 'string' && /^(?:0|[1-9]\d*|0x[0-9a-fA-F]+)$/.test(value)) {
+    const parsed = BigInt(value);
+    return parsed >= 0n ? String(parsed) : null;
+  }
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return String(value);
+  return null;
+};
+
 /** The wallet's USDC balance at latest as an atomic decimal string, or null when the RPC fails, times out, or is aborted.
  * @param {any} client
  * @param {string} wallet
@@ -112,7 +122,34 @@ export async function usdcBalance(client, wallet, row = ROW, { signal = undefine
   return raceBounded(
     () => Promise.resolve()
       .then(() => client.readContract({ address: row.usdc, abi: erc20, functionName: 'balanceOf', args: [wallet] }))
-      .then(value => String(value), () => null),
+      .then(value => toUnsignedDecimal(value), () => null),
+    { signal, timeoutMs, onTimeout: () => null },
+  );
+}
+
+const HEX_QUANTITY = /^0x[0-9a-fA-F]+$/;
+
+/** The wallet's native CELO balance at latest as a wei decimal string, or null when the RPC fails, times out, or is aborted.
+ * Uses raw `eth_getBalance` when `client.request` is available and accepts ONLY canonical hex quantities so malformed RPC
+ * payloads (`false`, `""`, `[]`, `null`) can never be coerced to `0n` by viem's `getBalance`.
+ * @param {any} client
+ * @param {string} wallet
+ * @param {{ signal?: AbortSignal, timeoutMs?: number }} [opts] */
+export async function nativeBalance(client, wallet, { signal = undefined, timeoutMs = RPC_TIMEOUT_MS } = {}) {
+  if (!client || signal?.aborted) return null;
+  if (typeof client.request === 'function') {
+    return raceBounded(
+      () => Promise.resolve()
+        .then(() => client.request({ method: 'eth_getBalance', params: [wallet, 'latest'] }))
+        .then(raw => (typeof raw === 'string' && HEX_QUANTITY.test(raw) ? String(BigInt(raw)) : null), () => null),
+      { signal, timeoutMs, onTimeout: () => null },
+    );
+  }
+  if (typeof client.getBalance !== 'function') return null;
+  return raceBounded(
+    () => Promise.resolve()
+      .then(() => client.getBalance({ address: wallet }))
+      .then(value => toUnsignedDecimal(value), () => null),
     { signal, timeoutMs, onTimeout: () => null },
   );
 }
@@ -179,8 +216,10 @@ const fail = (code, extra = undefined) => { throw Object.assign(new Error(code),
  */
 export async function sweepUsdc({ rpc, account, to, row = MAINNET, amountAtomic = undefined, signal = undefined }) {
   if (!rpc || !account?.address || typeof account.signTransaction !== 'function') fail('sweep_unavailable');
+  const trimmedTo = typeof to === 'string' ? to.trim() : '';
+  if (!isAddress(trimmedTo)) fail('invalid_destination');
   let recipient;
-  try { recipient = getAddress(to); } catch { fail('invalid_destination'); }
+  try { recipient = getAddress(trimmedTo); } catch { fail('invalid_destination'); }
   if (recipient.toLowerCase() === ZERO_ADDRESS) fail('invalid_destination');
   if (recipient.toLowerCase() === account.address.toLowerCase()) fail('self_sweep');
   if (signal?.aborted) fail('request_aborted');

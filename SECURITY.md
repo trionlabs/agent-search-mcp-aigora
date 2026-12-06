@@ -1,7 +1,7 @@
 # Security policy
 
 Please report a vulnerability privately through this repository's **Security → Report a vulnerability** form
-(GitHub private vulnerability reporting). Do not open a public issue for it.
+(GitHub Security Advisories / private vulnerability reporting) or by emailing **`legal@trionlabs.dev`**. Do not open a public issue for it.
 
 Supported version: the latest published `@aigora/mcp`.
 
@@ -12,17 +12,20 @@ MCP server itself returns in JSON-RPC pass through the bridge unchanged. `init` 
 your client config file owner-only (`0600` on macOS and Linux; on Windows the new file's inherited ACL entries are
 removed with `icacls` before anything is written, and `init` fails if that does not succeed). It never adds a key, preserves
 any existing `aigora.env` (including a key you configured yourself), custom `--url` override, and pinned `@aigora/mcp@x.y.z`
-spec (automatically pinning `@aigora/mcp@0.4.0` when a local wallet exists), supports `init --client=all` across detected
+spec (automatically pinning `@aigora/mcp@0.4.2` when a local wallet exists), supports `init --client=all` across detected
 clients without creating stray directories, refuses to silently overwrite existing hosted
 HTTP/SSE `aigora` entries, and fails closed on malformed `aigora.args` or `--url` values. A URL with a username or password is refused.
 
 ## Opt-in local burner wallet (`@aigora/mcp wallet`)
 
-When you explicitly opt in via `npx -y @aigora/mcp@0.4.0 wallet init` from an interactive local terminal, `@aigora/mcp` creates
+When you explicitly opt in via `npx -y @aigora/mcp@0.4.2 wallet init` from an interactive local terminal, `@aigora/mcp` creates
 a dedicated petty-cash burner EOA (`<= 5 USDC` total window cap, `<= 1 USDC/24h` rolling daily cap, `<= 0.10 USDC/call`
 automatic-payment threshold — higher single calls within the daily/total caps require explicit human browser approval;
-`wallet caps --renew` starts a new window; `--days` bounded `1..7`; `wallet sweep` recovers USDC via native CELO or Mainnet
-CIP-64 USDC fee currency; `wallet retire [--force]` archives and retires the burner; `0 CELO` gas for x402 payments) stored
+`wallet caps --renew` starts a new window; `--days` bounded `1..7`; `wallet sweep` enforces strict EIP-55 checksum validation
+on mixed-case recipients, echoes recipient/amount/network before confirmation, and recovers USDC via native CELO or Mainnet
+CIP-64 USDC fee currency; `wallet retire` verifies BOTH zero USDC and zero native CELO balances via strict `eth_getBalance`
+hex validation before prompting unless `--force`, failing closed on `rpc_unavailable` or `balance_nonzero`, while `--force`
+warns pre-prompt and preserves the keystore intact; `0 CELO` gas for x402 payments) stored
 in your OS keystore (`macOS Keychain`, Linux `/usr/bin/secret-tool` / `/bin/secret-tool`, Windows DPAPI, or an explicit `0600`
 AES-256-GCM + `scrypt` passphrase keystore).
 Storage verification enforces durable local filesystems before key generation and ledger open (macOS `/bin/df -T apfs,hfs` with
@@ -53,11 +56,17 @@ on hot `-journal` recovery).
   Negotiated MCP `protocolVersion` is propagated to `StreamableHTTPClientTransport` on `initialize`. During remote
   `mcp.aigora.org` outages, admitted paying hosts (`hostAdmitted`) degrade gracefully to the local payment tools for
   balance/recovery access while read/intent-only hosts still receive the upstream error.
-- **Two-tier x402 boundary (`Provisional AD-410`):** Tier 1 (`aigora_curated`) supports repeat auto-pay under caps and
-  same-ID recovery; Tier 2 (`standard_x402`) probes via DNS-pinned public HTTPS (refusing private IPs, redirects, and
-  proxy env vars), requires explicit `127.0.0.1` human approval with a no-recovery warning on EVERY call, never
-  auto-pays, never writes to `approvals`, binds the exact request URL into `termsHash`, and reports
-  `payment: "seller_reported"` + `paymentVerified: false`.
+- **Two-tier x402 boundary (`Provisional AD-410`):** Tier 1 (`aigora_curated`) supports repeat auto-pay under caps,
+  same-ID recovery, and `{ signal }` abort propagation across `prepare`/`refreshTerms`/`pay`/`recover`; Tier 2
+  (`standard_x402`) probes via DNS-pinned public HTTPS (refusing private IPs, redirects, and proxy env vars), independently
+  verifies on-chain ERC-8004 `ownerOf`/`tokenURI`/`getAgentWallet` and `tokenURI` endpoint membership for catalog lookups
+  (failing closed with `payee_mismatch` before unlock/approval if `quote.payTo !== (agentWallet ?? owner)`), rejects
+  non-`GET`/`POST` catalog HTTP methods with `invalid_method`, requires explicit `127.0.0.1` human approval with a
+  no-recovery warning, untruncated `Host` row (up to 253 chars), `…` truncation markers, and normalized `Extra headers (N)`
+  (`content-type: application/json` parity on `POST`+body) on EVERY call, never auto-pays, never writes to `approvals`,
+  binds the exact request URL and extra headers into `termsHash`/`inputDigest`, and reports `payment: "seller_reported"`
+  + `paymentVerified: false`. `npx @aigora/mcp validate <url>` runs 7 read-only compatibility checks without keys, signing,
+  or spend (including Origin-bearing 402 `PAYMENT-REQUIRED` consistency checks and strict lowercase `eip155:<chainId>`).
 - Target-bound `buy_service` / `get_purchase` calls enforce strict client JSON-RPC `msg.id` validation, block concurrent
   duplicate or number-vs-string (`1` vs `"1"`) ID collisions (`activeTargetIds`), cancel in-flight calls directly via
   `createPayHost` (including numeric `id: 0` and clean teardown on shutdown), gate `get_purchase` `retryOriginal` strictly
@@ -84,4 +93,4 @@ on hot `-journal` recovery).
   readback (`0.1.0`, `0.1.2`, `0.2.1`, `0.3.0`, and `0.3.1` were published via owner 2FA without provenance).
 
 Please include exact OS, Node version, and repro steps when reporting any keystore, signer-isolation, spend-cap,
-plugin-distribution, or bridge vulnerability via GitHub private vulnerability reporting.
+plugin-distribution, or bridge vulnerability via GitHub Security Advisories or `legal@trionlabs.dev`.
