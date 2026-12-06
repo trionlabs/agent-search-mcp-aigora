@@ -1,3 +1,94 @@
+# @aigora/mcp 0.4.2 — wallet safety, cancellation propagation, Tier 2 consent & validator hardening (`Provisional AD-410` amendment)
+
+Patch release superseding the unpublished `0.4.1` candidate (keeping `release/0.1.0.json`..`0.4.1.json` untouched as
+historical records, default `https://mcp.aigora.org/mcp` unchanged per `PRD M6.12`, zero runtime npm dependencies,
+`BUNDLED_PACKAGES` & `EXPECTED_FILES` unchanged, `< 3 MB` unpacked bundle, 100% `checkJs` across `sdk`/`pay`/`mcp`,
+and `src/clientConfig.js` and `apps/web` parity preserved):
+
+- **Wallet lifecycle safety & sweep confirmation (`packages/pay/src/{cli,chain}.js`):**
+  - Hardens `wallet retire` (non-`--force`) to read BOTH `usdcBalance` AND native CELO balance (`nativeBalance` via raw
+    `eth_getBalance` strict canonical hex validation, falling back to `getBalance` only on minimal test stubs) BEFORE
+    the confirmation code and Keychain presence prompt, with fail-closed `rpc_unavailable` handling, refusing retirement
+    (`balance_nonzero` showing both USDC and native CELO balances with honest CELO hints directing users to `--force`
+    for archive/recovery) unless BOTH `usdcBalance === 0n` AND `celoBalance === 0n` so remaining native CELO keys are
+    never destroyed; `--force` warns honestly before confirmation whenever either balance is non-zero or RPC is
+    unavailable (never claiming zero balance when unchecked) while preserving the keystore;
+  - Enforces strict EIP-55 checksum validation (`isAddress`) on `wallet sweep --to` in both CLI and `sweepUsdc` (failing
+    closed with `invalid_destination` on mistyped mixed-case addresses while still accepting valid checksummed and
+    all-lowercase addresses), and prints the exact checksummed recipient (`to`), amount (`full USDC balance (minus any
+    USDC fee reserve if paying gas in USDC)` or exact USDC), and network/chain ID to stderr BEFORE the confirmation code
+    prompt;
+- **Tier 1 cancellation signal propagation (`packages/pay/src/payHost.js`, `packages/sdk/src/directContinuation.js`):**
+  - Forwards `{ signal }` to `continuation.prepare`, `continuation.refreshTerms`, `continuation.pay`, and
+    `continuation.recover` so aborts cancel in-flight seller probes/refreshes cleanly and an abort arriving during
+    isolated signing preserves signed authority for reconciliation without transmitting a paid POST to the seller;
+- **Tier 2 consent display & request-header binding (`packages/pay/src/{browser,payHost}.js`):**
+  - Adds an explicit untruncated `Host` row (`parsedUrl.hostname`, max 253 chars, control/BiDi stripped only) to the
+    Tier 2 loopback approval page and appends `…` whenever `sanitizeDisplayText` truncates text (surrogate-pair safe);
+  - Includes extra non-forbidden Tier 2 request headers in both `tier2PageDisplay` (`Extra headers (N)` row keeping
+    every header name visible while truncating long individual values with `…`) and Tier 2 `inputDigest`, normalizing
+    caller-supplied `content-type` to `'application/json'` on `POST` calls with a body to match wire headers 100%;
+- **Catalog quote/purchase alignment & validator parity (`packages/pay/src/{payHost,selection}.js`, `packages/sdk/src/x402Validate.js`, `packages/mcp/src/validateCli.js`):**
+  - Aligns `quote_service` with `buy_service` so conflicting non-blank catalog prices surface `wouldRefuse: 'price_mismatch'`
+    instead of falling through to a payable Tier 2 quote (blank catalog prices continue routing to Tier 2), and forwards
+    `args.headers` on catalog Tier 2 fallback probes;
+  - Resolves catalog HTTP `method` from `service.method` or the verified on-chain `tokenURI` entry (`matchedEntry.method`)
+    raw and rejects non-string or unsupported methods (anything other than `GET` or `POST`, e.g. `PUT`) with
+    `invalid_method` before contacting the seller in both `quote_service` and `buy_service`;
+  - Distinguishes missing Tier 1 metadata qualification (`active`/`x402Support` omitted on external `/extract` v2
+    catalog services) from stale registration evidence so valid external services fall back cleanly to verified Tier 2
+    while explicit `active: false`, dirty metadata, owner/wallet drift, and spoofed URLs stay hard-stopped with `stale`;
+  - Validates `PAYMENT-REQUIRED` on the Origin-bearing 402 response in `x402Validate.js` (checking term consistency
+    across `chainId`, `payTo`, and `amount` vs the Origin-free probe and avoiding false negatives on dual v1-MCP /
+    v2-browser endpoints) before setting `browserCompatible: true`, requires exact canonical lowercase
+    `eip155:<chainId>` for x402 v2 (matching `x402Probe.js`), and corrects probe-count docs/help text (up to 2 unsigned
+    probes + 1 `OPTIONS` preflight).
+
+`release/0.4.2.json` qualifies this Node 24 tarball: its SHA-256, npm integrity, file allowlist, `< 3 MB`
+unpacked size, `dependencies: {}`, and the default MCP URL (`https://mcp.aigora.org/mcp`) the bundle connects
+to. `npm run verify:release` fails if any of them changes.
+
+---
+
+# @aigora/mcp 0.4.1 — Tier 2 catalog on-chain `payTo` verification & `validate` 7-check CLI (`Provisional AD-410` amendment)
+
+Patch release superseding the unpublished `0.4.0` candidate (keeping `release/0.4.0.json` untouched as historical
+`candidate`, default `https://mcp.aigora.org/mcp` unchanged per `PRD M6.12`, zero runtime npm dependencies,
+`BUNDLED_PACKAGES` & `EXPECTED_FILES` unchanged, `< 3 MB` unpacked bundle, 100% `checkJs` across `sdk`/`pay`/`mcp`,
+and `src/clientConfig.js`, historical `release/0.1.0.json`..`0.4.0.json`, and `apps/web` parity preserved):
+
+- **Tier 2 catalog on-chain `payTo` & `tokenURI` verification (`packages/pay/src/{selection,policy,payHost,browser}.js`):**
+  - Hardens `select.lookupService` so catalog Tier 2 fallback (`agentDocId` + `serviceDocId`) no longer trusts cached
+    Firestore/MCP profile fields alone: validates `agentDocId` against `row.chainId`/`row.identityRegistry`, rejects
+    `metadata.dirty === true`, runs single-block on-chain `readRegistration` (`ownerOf`/`tokenURI`/`getAgentWallet`)
+    over public Forno RPC, verifies `owner`/`agent_wallet`, fetches `reg.tokenURI` via `readPublicDocument`, verifies
+    `metadata.active !== false` and `service.url` membership in `metadata.services[].endpoint` / legacy
+    `metadata.endpoints[].url` (relaxing blank `version` and HTTP transport names for external ERC-8004 agents), and
+    computes authoritative `expectedPayee = reg.agentWallet ?? reg.owner` (failing closed with `stale` or
+    `selection_unavailable` on mismatch or RPC/document outage);
+  - Compares live 402 `quote.payTo` against `expectedPayee` for catalog Tier 2 calls: `buy_service` hard-fails closed
+    with `{ code: 'payee_mismatch' }` before wallet unlock or approval page on mismatch, and `quote_service` reports
+    `payeeAssociation: 'mismatch'` + `wouldRefuse: 'payee_mismatch'`;
+  - Direct URL calls (`url` + `maxAmountUsdc`, no catalog `reference`) report `payeeAssociation: 'unverified_direct_url'`
+    and display `${quote.payTo} · unverified (direct URL)` on the loopback approval page; verified catalog matches
+    display `${quote.payTo} · matches on-chain ${agentWallet ? 'agent wallet' : 'owner'} (block #${blockNumber})`;
+- **Read-only `npx @aigora/mcp validate <url>` 7-check CLI (`packages/sdk/src/x402Validate.js`, `packages/mcp/src/{validateCli,cli}.js`):**
+  - Adds `validate <url> [--method POST|GET] [--chain 42220|11142220] [--pay-to <0xAddr>] [--origin https://aigora.org] [--require-browser] [--json]`
+    built over a strictly zero-dependency pure Node core (never importing `viem` or `@x402/*` into `dist/cli.js`),
+    skipping AD-10/AD-15 runtime respawn with exit codes `0` (pass/warn), `1` (fail), and `2` (invalid CLI args);
+  - Runs 7 read-only checks (zero keys, zero signing, zero spend): (1) HTTPS & DNS-pinned SSRF safety, (2) reachability
+    & no-redirect within 10 s with bounded headers/body, (3) HTTP 402 status, (4) x402 v2/v1 challenge format
+    (`--require-browser` enforces v2 + exact `resource.url`), (5) single canonical Celo USDC `exact`/`eip3009`
+    requirement, (6) non-zero `payTo` & optional `--pay-to` match, and (7) AD-151 browser CORS (`OPTIONS` preflight +
+    402 `Allow-Origin`/`Expose-Headers` — `WARN` by default with copyable `createX402Cors` hint, `FAIL` with
+    `--require-browser`).
+
+`release/0.4.1.json` qualifies this Node 24 tarball: its SHA-256, npm integrity, file allowlist, `< 3 MB`
+unpacked size, `dependencies: {}`, and the default MCP URL (`https://mcp.aigora.org/mcp`) the bundle connects
+to. `npm run verify:release` fails if any of them changes.
+
+---
+
 # @aigora/mcp 0.4.0 — universal Celo x402 payments, unified host bridge & wallet lifecycle (`Provisional AD-410`)
 
 Minor release bundling all unpublished `0.3.2` cross-OS/recovery hardenings plus `Provisional AD-410` universal

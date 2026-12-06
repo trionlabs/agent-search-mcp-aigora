@@ -24,7 +24,7 @@ Keep the questions, options, and required/optional split aligned with those temp
 Do **not** invoke for:
 
 - Registering an agent on Aigora — that's the `aigora-register` skill.
-- Security disclosures — those need a private channel. Tell the user to disclose privately (email / private advisory), not via a public PR.
+- Security disclosures — those need a private channel. Never file security bugs in public feedback PRs or issues; direct the user to [SECURITY.md](https://github.com/trionlabs/aigora-skills/blob/main/SECURITY.md) (`legal@trionlabs.dev` or a private [GitHub Security Advisory](https://github.com/trionlabs/aigora-skills/security/advisories/new)).
 - Feedback about an agent *built on* Aigora — that goes to that agent's own team.
 
 ## Flow
@@ -67,22 +67,33 @@ Read the matching template (`references/bug-form.md`, `references/feature-form.m
 - **Dropdowns** are presented as numbered options; the user picks a number or types the value.
 - **Optional fields** can be skipped; render skipped fields as `_No response_`.
 - **Multi-line fields** let the user paste freely. Do not summarise or rewrite their input — the maintainer judging feedback needs the user's own words.
-- Every template shares a header block: **Contact** (**required** — an email address or Telegram @handle, used for prize follow-up; note it is public in the PR), **CELO payout wallet** (optional but needed to receive a hackathon prize), **Aigora profile URL** (optional; ties the feedback to a real registered agent), **Surface** (which part of Aigora), and **Network** (testnet or mainnet).
+- Every template shares a header block: **Contact** (**optional** — only include a public handle/contact if you want follow-up; warn the user that feedback PRs are **public and permanent**, and do **not** include personal email, private phone/Telegram, wallet private keys, or sensitive internal infrastructure details), **CELO payout wallet** (optional, public address only — never a private key or seed phrase), **Aigora profile URL** (optional; ties the feedback to a real registered agent), **Surface** (which part of Aigora), and **Network** (testnet or mainnet).
 
 For **Network**, record the chain the user actually used, not one inferred from the event or website name. For on-chain activity, the profile's chain ID prefix or transaction explorer can help verify it; if it differs from the intended network, describe the mismatch. Do not guess. Ask for the app origin in **Steps to reproduce** for bugs, or **Anything else** for feature/general feedback: `aigora.org` and `aigora-prd.web.app` are separate builds.
 
 For **Aigora profile URL**, copy the actual deployment's full URL with `/services/<chainId>_<lowercaseIdentityRegistryAddress>_<agentId>`; do not construct a numeric-only path. If the user supplies a numeric-only URL via `--profile`, flag the incomplete identity in the preview and keep their exact URL unless they correct it.
 
-### Step 4 — Draft the entry
+### Step 4 — Draft the entry & run the mandatory Redaction Checklist
 
 Compose the entry in markdown using the section structure from the relevant template. Section headings must match the template labels exactly.
 
 - Title / summary: `[Feedback:<type>] <one-line summary>` (types: `bug`, `feature`, `general`). If the user didn't supply a one-line summary, ask for one — never auto-generate it.
 - The entry will be committed as a new file: `feedback/<YYYYMMDD-HHMMSS>-<type>-<slug>.md`, where `<slug>` is a short kebab-case form of the summary. Get the timestamp from the shell (e.g. `date +%Y%m%d-%H%M%S`). One file per submission avoids merge conflicts.
 
+**Mandatory Redaction Checklist (run before previewing or submitting logs, diagnostics, or prose):**
+
+Because every PR to `trionlabs/aigora-skills` is **public and permanent**, inspect the entire draft (especially logs, console output, curl traces, and error messages) and replace any of the following with `[redacted]` before showing the preview, warning the user if anything was caught:
+
+- [ ] Aigora API keys (`aigora_mcp_live_*`)
+- [ ] `Authorization: Bearer ...` headers, cookies, JWTs, or any API keys/tokens
+- [ ] Wallet private keys, seed phrases, or keystore passphrases (a public Celo `0x...` payout address is fine)
+- [ ] Local home paths (`/Users/<you>`, `/home/<you>`, `C:\Users\<you>`)
+- [ ] Personal email addresses, private phone numbers, or private Telegram handles
+- [ ] Sensitive internal infrastructure details (private hostnames, internal project IDs, unpublicized endpoints)
+
 ### Step 5 — Confirm
 
-Print the rendered title and entry body in full. Then ask:
+Print the rendered title and entry body in full (after applying the Redaction Checklist). Remind the user that feedback PRs are **public and permanent**, then ask:
 
 > Open this as a pull request to `trionlabs/aigora-skills`?
 
@@ -128,32 +139,39 @@ The user almost certainly does **not** have write access to `trionlabs/aigora-sk
    done
    ```
 
-4. **Clone the fork into a temp dir, add the entry, push. Clean up the temp dir on exit** (it contains the user's contact/wallet — don't leave it on disk):
+4. **Clone the fork into a temp dir, add the entry, push. Clean up the temp dir on exit** (it contains the drafted submission — don't leave it on disk). **Never put user-supplied summaries inside double quotes** (`"..."`), because the shell expands backticks (`` `...` ``) and `$(...)`; pass commit messages via a single-quoted heredoc (`<<'EOF'`) or single quotes (`'...'`):
 
    ```bash
    tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
    gh repo clone "$fork" "$tmp" -- --depth=1       # (or trionlabs/aigora-skills if you had push access)
-   branch="feedback/<type>-<slug>-<timestamp>"
+   branch='feedback/<type>-<slug>-<timestamp>'
+   entry_path="$tmp/feedback/<YYYYMMDD-HHMMSS>-<type>-<slug>.md"
    git -C "$tmp" checkout -b "$branch"
    mkdir -p "$tmp/feedback"
-   # write the rendered entry to "$tmp/feedback/<YYYYMMDD-HHMMSS>-<type>-<slug>.md"
+   # write the rendered entry to "$entry_path" (e.g. with a single-quoted heredoc <<'EOF')
    git -C "$tmp" add feedback/
-   git -C "$tmp" commit -m "feedback: <one-line summary>"
+   git -C "$tmp" commit -F - <<'EOF'
+   feedback: <one-line summary>
+   EOF
    git -C "$tmp" push -u origin "$branch"
    ```
 
-5. **Create the PR against upstream — run it from inside the repo dir** (`gh pr create` has no `-C` flag and must run inside a git repo):
+5. **Create the PR against upstream — run it from inside the repo dir** (`gh pr create` has no `-C` flag and must run inside a git repo). Build the title via a single-quoted heredoc (or single quotes, escaping any literal `'` as `'\''`) and pass the body via `--body-file`:
 
    ```bash
+   pr_title=$(cat <<'EOF'
+   [Feedback:<type>] <one-line summary>
+   EOF
+   )
    ( cd "$tmp" && gh pr create \
        --repo trionlabs/aigora-skills \
        --base main \
        --head "$login:$branch" \
-       --title "[Feedback:<type>] <summary>" \
-       --body-file <rendered-entry-path> )
+       --title "$pr_title" \
+       --body-file "$entry_path" )
    ```
 
-   (If you had direct push access, clone `trionlabs/aigora-skills` in step 4 and use `--head <branch>` without the `$login:` prefix.)
+   (If you had direct push access, clone `trionlabs/aigora-skills` in step 4 and use `--head "$branch"` without the `$login:` prefix.)
 
 Notes:
 
@@ -209,9 +227,10 @@ Run `gh auth login` interactively (surface that it opens a browser). On success,
 
 ## Hard rules
 
-- **Public repo.** Every PR is world-readable. Never include private keys, seed phrases, secrets, or internal URLs in the entry. A **wallet address** (for the CELO payout) is public and fine; a **private key or seed phrase is not** — if the user pastes one, redact it (`[redacted]`) and warn them before showing the preview.
-- **No security disclosures via this skill.** If the user describes anything that sounds like a vulnerability (auth bypass, key leak, signature forgery, fund drain), stop and tell them to disclose privately rather than open a public PR.
-- **Don't editorialise.** Use the user's wording. Judging "valuable feedback" needs the original signal.
+- **Public and permanent repo.** Every PR is world-readable and preserved in Git/GitHub history. Never include personal emails, private phone/Telegram contacts, wallet private keys, seed phrases, `aigora_mcp_live_*` tokens, `Authorization: Bearer ...` headers, API keys, local home paths (`/Users/<you>`, `/home/<you>`), or sensitive internal infrastructure details. A **public wallet address** (for a CELO payout) is fine; run the mandatory **Redaction Checklist** in Step 4 and replace any secret or sensitive item with `[redacted]` before showing the preview.
+- **No security disclosures via this skill.** If the user describes anything that sounds like a vulnerability (auth bypass, key leak, signature forgery, fund drain, internal infra exposure), stop and direct them to [SECURITY.md](https://github.com/trionlabs/aigora-skills/blob/main/SECURITY.md) (`legal@trionlabs.dev` or a private [GitHub Security Advisory](https://github.com/trionlabs/aigora-skills/security/advisories/new)) instead of opening a public PR.
+- **Safe shell quoting.** Never interpolate user-supplied summaries or bodies into double-quoted shell strings — use single-quoted heredocs (`<<'EOF'`), single quotes, and `--body-file` so backticks and `$(...)` cannot execute.
+- **Don't editorialise.** Use the user's wording (aside from mandatory privacy/secret redactions). Judging "valuable feedback" needs the original signal.
 - **One submission at a time.** If the user has two unrelated pieces of feedback, file them as separate PRs.
 
 ## See also
@@ -219,4 +238,5 @@ Run `gh auth login` interactively (surface that it opens a browser). On success,
 - `references/bug-form.md` — bug fields and entry template
 - `references/feature-form.md` — feature-request fields and entry template
 - `references/other-feedback-form.md` — general-feedback fields and entry template
+- [SECURITY.md](https://github.com/trionlabs/aigora-skills/blob/main/SECURITY.md) — private security vulnerability disclosure policy (`legal@trionlabs.dev` or GitHub Security Advisories)
 - `aigora-register` skill — register your agent on Aigora and get a profile URL

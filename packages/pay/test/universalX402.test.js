@@ -10,11 +10,12 @@ import { describe, expect, it, vi } from 'vitest';
 import { CELO_MAINNET_USDC } from '@aigora/sdk';
 import { MAINNET, ROW } from '../src/chain.js';
 import { payDir } from '../src/ledger.js';
+import { inputDigest } from '../src/policy.js';
 import { createPayHost, LOCAL_PAY_TOOLS, RESPONSE_LIMIT } from '../src/payHost.js';
 import { createSelection } from '../src/selection.js';
 import { createSigner } from '../src/signer.js';
 import SHIPPED from '../src/profiles.json' with { type: 'json' };
-import { NOW, PROFILES, TEST_KEY, WALLET, candidate, policy, seed } from './helpers/fixtures.js';
+import { NOW, OWNER, PROFILES, TEST_KEY, WALLET, candidate, policy, seed } from './helpers/fixtures.js';
 import { MAINNET as MAINNET_SELLER, seller } from './helpers/seller.js';
 import { challenge, delivered, paymentRequired, result as extractResult } from '../../sdk/test/helpers/direct.fixtures.js';
 
@@ -59,7 +60,7 @@ function setupMainnetHost({ fetchImpl, openDecision = vi.fn(async () => 'approve
   return { home, dir, ledger, rpc, signer, pages, openDecision: wrappedDecision, host, call };
 }
 
-function v2Challenge(amount = '25000', url = vendorUrl) {
+function v2Challenge(amount = '25000', url = vendorUrl, payee = payTo) {
   return Response.json({}, {
     status: 402,
     headers: {
@@ -70,7 +71,7 @@ function v2Challenge(amount = '25000', url = vendorUrl) {
           scheme: 'exact',
           network: 'eip155:42220',
           asset: CELO_MAINNET_USDC,
-          payTo,
+          payTo: payee,
           amount,
           maxTimeoutSeconds: 90,
           extra: { name: 'USDC', version: '2', assetTransferMethod: 'eip3009' },
@@ -100,6 +101,7 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
         chainId: 42220,
         asset: CELO_MAINNET_USDC,
         payTo,
+        payeeAssociation: 'unverified_direct_url',
         amountAtomic: '25000',
         amountUsdc: '0.025000',
         resourceUrl: vendorUrl,
@@ -155,6 +157,7 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
       expect(JSON.stringify(bought1.parsed)).not.toContain(txHash);
       expect(x.pages).toHaveLength(1);
       expect(Object.fromEntries(x.pages[0].rows).Tier).toBe('Standard x402 (mandatory human approval — no seller recovery guarantee)');
+      expect(Object.fromEntries(x.pages[0].rows)['Payee address']).toBe(`${payTo} · unverified (direct URL)`);
       expect(x.ledger.approvals(WALLET)).toEqual([]);
 
       // 3. Second buy of the EXACT same endpoint STILL prompts the human (never auto-approved!).
@@ -183,11 +186,16 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
 
   it('routes external / blank-price / non-Self catalog services to Tier 2 (x402 v1 + HTTP 202 polling) while enforcing Must-Fix #3 policy_invalid', async () => {
     const fixture = seller({ chain: MAINNET_SELLER });
-    // Simulate an external Celo x402 v1 seller (e.g. gateway.usebuy.ai): blank version & blank price_usdc, no Self identity.
+    // Simulate an external Celo x402 v1 seller (e.g. gateway.usebuy.ai): blank version & blank price_usdc, no Self identity,
+    // with matching on-chain tokenURI metadata and registered agent wallet.
     delete fixture.profile.self_agent_identity;
     fixture.profile.services[0].version = '';
     fixture.profile.services[0].price_usdc = '';
     fixture.profile.services[0].url = vendorUrl;
+    fixture.profile.agent_wallet = payTo;
+    fixture.registration.getAgentWallet = payTo;
+    fixture.metadata.services[0].endpoint = vendorUrl;
+    fixture.metadata.services[0].version = '';
 
     let step = 0;
     const fetchImpl = vi.fn(async (_url, init) => {
@@ -233,9 +241,16 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
     });
     const x = setupMainnetHost({ fetchImpl, select });
     try {
-      // 1. quote_service falls back to Tier 2 probe cleanly.
+      // 1. quote_service falls back to Tier 2 probe cleanly with on-chain verified payee association.
       const q = await x.call('quote_service', { ...fixture.reference, input: { query: 'celo' } });
-      expect(q.parsed).toMatchObject({ tier: 'standard_x402', protocolVersion: 1, amountAtomic: '10000', requiresHumanApproval: true });
+      expect(q.parsed).toMatchObject({
+        tier: 'standard_x402',
+        protocolVersion: 1,
+        amountAtomic: '10000',
+        payeeAssociation: 'registered_agent_wallet',
+        registrationBlockNumber: '123',
+        requiresHumanApproval: true,
+      });
 
       // 2. buy_service via catalog reference completes x402 v1 + HTTP 202 async polling under mandatory human approval.
       const bought = await x.call('buy_service', { ...fixture.reference, input: { query: 'celo' } }, { requestId: 'cat-t2' });
@@ -248,6 +263,8 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
         polls: 1,
         decision: { by: 'human', codes: ['standard_x402'] },
       });
+      expect(Object.fromEntries(x.pages[0].rows).Seller).toBe(`Aigora Web Extract (agent #${fixture.profile.agentId})`);
+      expect(Object.fromEntries(x.pages[0].rows)['Payee address']).toBe(`${payTo} · matches on-chain agent wallet (block #123)`);
       expect(JSON.parse(bought.parsed.result.content)).toEqual({ answer: 'from-v1-async' });
       expect(x.ledger.approvals(WALLET)).toEqual([]);
 
@@ -314,7 +331,7 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
     const x2 = setupMainnetHost({
       select: unsupportedSelect,
       fetchImpl: async (_url, init) => {
-        if (!init.headers['payment-signature']) return v2Challenge('10000', serviceUrl);
+        if (!init.headers['payment-signature']) return v2Challenge('10000', serviceUrl, unsupportedFixture.registration.getAgentWallet);
         return Response.json({ fallback: 'tier2-ok' }, {
           status: 200,
           headers: { 'payment-response': b64Json({ success: true, transaction: txHash, network: 'eip155:42220', payer: WALLET, amount: '10000' }) },
@@ -536,7 +553,7 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
     const xUnqual = setupMainnetHost({
       profiles: unqualProfiles,
       select: unqualSelect,
-      fetchImpl: async () => v2Challenge('10000', unqualFixture.profile.services[0].url),
+      fetchImpl: async () => v2Challenge('10000', unqualFixture.profile.services[0].url, unqualFixture.registration.getAgentWallet),
     });
     try {
       const qUnqual = await xUnqual.call('quote_service', { ...unqualFixture.reference });
@@ -544,12 +561,470 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
         tier: 'standard_x402',
         protocolVersion: 2,
         amountAtomic: '10000',
+        payeeAssociation: 'registered_agent_wallet',
         requiresHumanApproval: true,
         recoveryGuaranteed: false,
       });
     } finally {
       xUnqual.ledger.close();
       await xUnqual.host.close();
+    }
+  });
+
+  it('@aigora/mcp@0.4.1 Tier 2 catalog on-chain security: blocks spoofed URL, spoofed payTo, dirty/inactive metadata, and Forno RPC outage; supports agentWallet === null owner fallback & legacy endpoints[]', async () => {
+    const attackerPayee = '0x9999999999999999999999999999999999999999';
+
+    // 1. Spoofed URL in Firestore cache (divergent from on-chain tokenURI metadata) fails closed with stale before probing.
+    const spoofUrlFixture = seller({ chain: MAINNET_SELLER });
+    delete spoofUrlFixture.profile.self_agent_identity;
+    spoofUrlFixture.profile.services[0].version = '';
+    spoofUrlFixture.profile.services[0].url = 'https://evil.spoof.example/drain';
+    const spoofUrlFetch = vi.fn(async () => v2Challenge('10000', 'https://evil.spoof.example/drain', spoofUrlFixture.registration.getAgentWallet));
+    const spoofUrlSelect = createSelection({
+      row: MAINNET,
+      mcp: spoofUrlFixture.mcp,
+      rpc: spoofUrlFixture.rpc,
+      readPublicDocument: spoofUrlFixture.readPublicDocument,
+      profiles: SHIPPED,
+      liveCatalog: true,
+      now: () => NOW,
+    });
+    const xSpoofUrl = setupMainnetHost({ fetchImpl: spoofUrlFetch, select: spoofUrlSelect });
+    try {
+      const q = await xSpoofUrl.call('quote_service', { ...spoofUrlFixture.reference });
+      expect(q.parsed).toEqual({ code: 'stale' });
+      const b = await xSpoofUrl.call('buy_service', { ...spoofUrlFixture.reference, input: { q: 'hi' } });
+      expect(b.parsed).toEqual({ code: 'stale' });
+      expect(spoofUrlFetch).not.toHaveBeenCalled();
+      expect(xSpoofUrl.openDecision).not.toHaveBeenCalled();
+      expect(xSpoofUrl.signer.unlock).not.toHaveBeenCalled();
+    } finally {
+      xSpoofUrl.ledger.close();
+      await xSpoofUrl.host.close();
+    }
+
+    // 2. Spoofed payTo in live 402 challenge (URL matches on-chain tokenURI, but 402 payTo != on-chain agentWallet):
+    //    quote_service reports payeeAssociation: 'mismatch', wouldRefuse: 'payee_mismatch'; buy_service hard-fails before unlock/approval.
+    const spoofPayeeFixture = seller({ chain: MAINNET_SELLER });
+    delete spoofPayeeFixture.profile.self_agent_identity;
+    spoofPayeeFixture.profile.services[0].version = '';
+    spoofPayeeFixture.profile.services[0].price_usdc = '';
+    spoofPayeeFixture.profile.services[0].url = vendorUrl;
+    spoofPayeeFixture.metadata.services[0].endpoint = vendorUrl;
+    spoofPayeeFixture.metadata.services[0].version = '';
+    const spoofPayeeSelect = createSelection({
+      row: MAINNET,
+      mcp: spoofPayeeFixture.mcp,
+      rpc: spoofPayeeFixture.rpc,
+      readPublicDocument: spoofPayeeFixture.readPublicDocument,
+      profiles: SHIPPED,
+      liveCatalog: true,
+      now: () => NOW,
+    });
+    const xSpoofPayee = setupMainnetHost({
+      select: spoofPayeeSelect,
+      fetchImpl: async () => v2Challenge('10000', vendorUrl, attackerPayee),
+    });
+    try {
+      const q = await xSpoofPayee.call('quote_service', { ...spoofPayeeFixture.reference });
+      expect(q.parsed).toMatchObject({
+        tier: 'standard_x402',
+        payTo: attackerPayee,
+        payeeAssociation: 'mismatch',
+        expectedPayee: spoofPayeeFixture.registration.getAgentWallet.toLowerCase(),
+        wouldRefuse: 'payee_mismatch',
+      });
+      const b = await xSpoofPayee.call('buy_service', { ...spoofPayeeFixture.reference, input: { q: 'hi' } });
+      expect(b.parsed).toEqual({
+        code: 'payee_mismatch',
+        decision: { by: 'policy', codes: ['payee_mismatch'] },
+      });
+      expect(xSpoofPayee.openDecision).not.toHaveBeenCalled();
+      expect(xSpoofPayee.signer.unlock).not.toHaveBeenCalled();
+      expect(xSpoofPayee.signer.sign).not.toHaveBeenCalled();
+
+      // Also verify dirty cache & metadata.active === false fail closed with stale.
+      spoofPayeeFixture.profile.metadata.dirty = true;
+      expect((await xSpoofPayee.call('buy_service', { ...spoofPayeeFixture.reference, input: { q: 'hi' } })).parsed).toEqual({ code: 'stale' });
+      spoofPayeeFixture.profile.metadata.dirty = false;
+      spoofPayeeFixture.metadata.active = false;
+      expect((await xSpoofPayee.call('buy_service', { ...spoofPayeeFixture.reference, input: { q: 'hi' } })).parsed).toEqual({ code: 'stale' });
+    } finally {
+      xSpoofPayee.ledger.close();
+      await xSpoofPayee.host.close();
+    }
+
+    // 3. On-chain agentWallet === null (zero address) falls back to reg.owner + legacy endpoints[] with blank version/active omitted.
+    const ownerFixture = seller({ chain: MAINNET_SELLER });
+    delete ownerFixture.profile.self_agent_identity;
+    ownerFixture.profile.agent_wallet = null;
+    ownerFixture.registration.getAgentWallet = `0x${'0'.repeat(40)}`;
+    ownerFixture.profile.services[0].version = '';
+    ownerFixture.profile.services[0].price_usdc = '';
+    ownerFixture.profile.services[0].url = vendorUrl;
+    delete ownerFixture.metadata.active;
+    delete ownerFixture.metadata.services;
+    ownerFixture.metadata.endpoints = [{ type: 'http', url: vendorUrl }];
+    const ownerSelect = createSelection({
+      row: MAINNET,
+      mcp: ownerFixture.mcp,
+      rpc: ownerFixture.rpc,
+      readPublicDocument: ownerFixture.readPublicDocument,
+      profiles: SHIPPED,
+      liveCatalog: true,
+      now: () => NOW,
+    });
+    let currentPayee = OWNER;
+    const xOwner = setupMainnetHost({
+      select: ownerSelect,
+      fetchImpl: async (_url, init) => {
+        if (!init.headers['payment-signature']) return v2Challenge('10000', vendorUrl, currentPayee);
+        return Response.json({ ok: 'owner-fallback' }, {
+          status: 200,
+          headers: { 'payment-response': b64Json({ success: true, transaction: txHash, network: 'eip155:42220', payer: WALLET, amount: '10000', payTo: OWNER }) },
+        });
+      },
+    });
+    try {
+      const q = await xOwner.call('quote_service', { ...ownerFixture.reference });
+      expect(q.parsed).toMatchObject({
+        tier: 'standard_x402',
+        payTo: OWNER.toLowerCase(),
+        payeeAssociation: 'registered_owner',
+        registrationBlockNumber: '123',
+      });
+      const bought = await xOwner.call('buy_service', { ...ownerFixture.reference, input: { q: 'hi' } }, { requestId: 'owner-1' });
+      expect(bought.parsed).toMatchObject({ tier: 'standard_x402', state: 'delivered' });
+      expect(Object.fromEntries(xOwner.pages[0].rows)['Payee address']).toBe(`${OWNER.toLowerCase()} · matches on-chain owner (block #123)`);
+
+      // Mismatch against owner still fails closed with payee_mismatch.
+      currentPayee = attackerPayee;
+      const mismatch = await xOwner.call('buy_service', { ...ownerFixture.reference, input: { q: 'hi' } }, { requestId: 'owner-2' });
+      expect(mismatch.parsed).toEqual({ code: 'payee_mismatch', decision: { by: 'policy', codes: ['payee_mismatch'] } });
+    } finally {
+      xOwner.ledger.close();
+      await xOwner.host.close();
+    }
+
+    // 4. Forno RPC down fails closed with selection_unavailable (never degrades to unverified cache URL/payTo).
+    const downFixture = seller({ chain: MAINNET_SELLER });
+    delete downFixture.profile.self_agent_identity;
+    downFixture.profile.services[0].version = '';
+    downFixture.profile.services[0].url = vendorUrl;
+    downFixture.metadata.services[0].endpoint = vendorUrl;
+    downFixture.rpc.getBlock = async () => { throw new Error('forno_timeout'); };
+    const downFetch = vi.fn();
+    const downSelect = createSelection({
+      row: MAINNET,
+      mcp: downFixture.mcp,
+      rpc: downFixture.rpc,
+      readPublicDocument: downFixture.readPublicDocument,
+      profiles: SHIPPED,
+      liveCatalog: true,
+      now: () => NOW,
+    });
+    const xDown = setupMainnetHost({ fetchImpl: downFetch, select: downSelect });
+    try {
+      expect((await xDown.call('quote_service', { ...downFixture.reference })).parsed).toEqual({ code: 'selection_unavailable' });
+      expect((await xDown.call('buy_service', { ...downFixture.reference, input: { q: 'hi' } })).parsed).toEqual({ code: 'selection_unavailable' });
+      expect(downFetch).not.toHaveBeenCalled();
+      expect(xDown.openDecision).not.toHaveBeenCalled();
+      expect(xDown.signer.unlock).not.toHaveBeenCalled();
+    } finally {
+      xDown.ledger.close();
+      await xDown.host.close();
+    }
+
+    // 5. Post-approval on-chain revalidation (#112 #1): wallet rotation during human approval fails closed with payee_mismatch BEFORE signing;
+    //    also checks service.title preference, >64 metadata entries slicing, legacy endpoints[].url strictness, and disallowed transport -> unsupported.
+    const rotateFixture = seller({ chain: MAINNET_SELLER });
+    delete rotateFixture.profile.self_agent_identity;
+    rotateFixture.profile.services[0].version = '';
+    rotateFixture.profile.services[0].price_usdc = '';
+    rotateFixture.profile.services[0].title = 'Weather Forecast Title';
+    rotateFixture.profile.services[0].url = vendorUrl;
+    rotateFixture.profile.agent_wallet = payTo;
+    rotateFixture.registration.getAgentWallet = payTo;
+    rotateFixture.metadata.services = [
+      { name: 'web', endpoint: vendorUrl, version: '' },
+      ...Array.from({ length: 70 }, (_, idx) => ({ name: 'web', endpoint: `https://extra.example/s/${idx}` })),
+    ];
+    const rotateSelect = createSelection({
+      row: MAINNET,
+      mcp: rotateFixture.mcp,
+      rpc: rotateFixture.rpc,
+      readPublicDocument: rotateFixture.readPublicDocument,
+      profiles: SHIPPED,
+      liveCatalog: true,
+      now: () => NOW,
+    });
+    const rotateFetch = vi.fn(async (_url, init) => {
+      if (!init.headers['payment-signature']) return v2Challenge('10000', vendorUrl, payTo);
+      return Response.json({ shouldNeverReach: true }, { status: 200 });
+    });
+    const xRotate = setupMainnetHost({
+      select: rotateSelect,
+      fetchImpl: rotateFetch,
+      openDecision: vi.fn(async () => {
+        // Simulate on-chain agent wallet rotating while the human approval tab is open.
+        rotateFixture.registration.getAgentWallet = attackerPayee;
+        rotateFixture.profile.agent_wallet = attackerPayee;
+        return 'approve';
+      }),
+    });
+    try {
+      const rotated = await xRotate.call('buy_service', { ...rotateFixture.reference, input: { q: 'hi' } }, { requestId: 'rot-1' });
+      expect(rotated.parsed).toMatchObject({
+        code: 'payee_mismatch',
+        decision: { by: 'human', codes: ['standard_x402'] },
+      });
+      expect(Object.fromEntries(xRotate.pages[0].rows).Service).toBe('Weather Forecast Title');
+      expect(Object.fromEntries(xRotate.pages[0].rows).Seller).toBe(`Aigora Web Extract (agent #${rotateFixture.profile.agentId})`);
+      expect(xRotate.signer.sign).not.toHaveBeenCalled();
+      expect(rotateFetch).toHaveBeenCalledTimes(1); // Only initial 402 probe; zero paid POST!
+
+      // Disallowed transport in metadata.services returns 'unsupported' (not 'stale').
+      rotateFixture.registration.getAgentWallet = payTo;
+      rotateFixture.profile.agent_wallet = payTo;
+      rotateFixture.metadata.services = [{ name: 'mcp', endpoint: vendorUrl }];
+      expect(await rotateSelect.lookupService(rotateFixture.reference)).toEqual({ code: 'unsupported' });
+
+      // Legacy endpoints[] reads strictly entry.url (not entry.endpoint).
+      delete rotateFixture.metadata.services;
+      rotateFixture.metadata.endpoints = [{ type: 'x402', endpoint: vendorUrl }];
+      expect(await rotateSelect.lookupService(rotateFixture.reference)).toEqual({ code: 'stale' });
+    } finally {
+      xRotate.ledger.close();
+      await xRotate.host.close();
+    }
+  });
+
+  it('@aigora/mcp@0.4.2 regressions: quote_service price_mismatch, invalid_method, /extract v2 omitted active/x402Support fallback, long-host M1 display & Tier 2 extra headers', async () => {
+    // 1. Conflicting non-blank catalog price surfaces wouldRefuse: 'price_mismatch' in quote_service (with AND without wallet),
+    //    matching buy_service refusal, while blank catalog price still falls through to Tier 2.
+    const conflictFixture = seller({ chain: MAINNET_SELLER });
+    conflictFixture.profile.services[0].price_usdc = '0.02'; // conflicts with MAINNET_SELLER declared 10000 ($0.01)
+    const conflictSelect = createSelection({
+      row: MAINNET,
+      mcp: conflictFixture.mcp,
+      rpc: conflictFixture.rpc,
+      readPublicDocument: conflictFixture.readPublicDocument,
+      profiles: SHIPPED,
+      liveCatalog: true,
+      now: () => NOW,
+    });
+    const conflictFetch = vi.fn(async () => v2Challenge('10000', conflictFixture.profile.services[0].url, conflictFixture.registration.getAgentWallet));
+    const xConflict = setupMainnetHost({ fetchImpl: conflictFetch, select: conflictSelect });
+    try {
+      const qConflict = await xConflict.call('quote_service', { ...conflictFixture.reference });
+      expect(qConflict.parsed).toMatchObject({
+        tier: 'aigora_curated',
+        amountAtomic: '10000',
+        requiresHumanApproval: true,
+        recoveryGuaranteed: true,
+        wouldRefuse: 'price_mismatch',
+      });
+      const bConflict = await xConflict.call('buy_service', { ...conflictFixture.reference, input: { url: 'https://example.com' } });
+      expect(bConflict.parsed).toEqual({
+        code: 'price_mismatch',
+        decision: { by: 'policy', codes: ['price_mismatch'] },
+      });
+      expect(conflictFetch).not.toHaveBeenCalled();
+
+      // Walletless quote_service also surfaces wouldRefuse: 'price_mismatch' (never falling through to payable Tier 2!).
+      const walletlessHome = realpathSync(mkdtempSync(join(tmpdir(), 'aigora-quote-nowallet-')));
+      const walletlessHost = createPayHost({
+        home: walletlessHome,
+        mainnet: { rpc: conflictFixture.rpc, select: conflictSelect },
+        fetchImpl: conflictFetch,
+        profiles: SHIPPED,
+        now: () => NOW,
+      });
+      walletlessHost.onClientInitialized({ name: 'claude-code', version: '1.0.0' });
+      try {
+        const qNoWallet = JSON.parse((await walletlessHost.callTool('quote_service', { ...conflictFixture.reference })).content[0].text);
+        expect(qNoWallet).toMatchObject({ tier: 'aigora_curated', wouldRefuse: 'price_mismatch' });
+      } finally {
+        await walletlessHost.close();
+      }
+
+      // Blank catalog price still falls through cleanly to Tier 2 in both quote_service and buy_service.
+      conflictFixture.profile.services[0].price_usdc = '';
+      const qBlank = await xConflict.call('quote_service', { ...conflictFixture.reference });
+      expect(qBlank.parsed).toMatchObject({ tier: 'standard_x402', amountAtomic: '10000' });
+      expect(qBlank.parsed.wouldRefuse).toBeUndefined();
+    } finally {
+      xConflict.ledger.close();
+      await xConflict.host.close();
+    }
+
+    // 2. Unsupported or non-string catalog HTTP methods (e.g. PUT, 123, or on-chain tokenURI matchedEntry.method)
+    //    fail closed with invalid_method in both quote_service & buy_service without contacting seller;
+    //    omitted service.method inherits valid matchedEntry.method (e.g. GET) and quote_service forwards args.headers.
+    const putFixture = seller({ chain: MAINNET_SELLER });
+    delete putFixture.profile.self_agent_identity;
+    putFixture.profile.services[0].version = '';
+    putFixture.profile.services[0].price_usdc = '';
+    putFixture.profile.services[0].method = 'PUT';
+    putFixture.profile.services[0].url = vendorUrl;
+    putFixture.metadata.services[0].endpoint = vendorUrl;
+    const putFetch = vi.fn(async (_url, init) => v2Challenge('10000', vendorUrl, putFixture.registration.getAgentWallet));
+    const putSelect = createSelection({
+      row: MAINNET,
+      mcp: putFixture.mcp,
+      rpc: putFixture.rpc,
+      readPublicDocument: putFixture.readPublicDocument,
+      profiles: SHIPPED,
+      liveCatalog: true,
+      now: () => NOW,
+    });
+    const xPut = setupMainnetHost({ fetchImpl: putFetch, select: putSelect });
+    try {
+      expect((await xPut.call('quote_service', { ...putFixture.reference })).parsed).toEqual({ code: 'invalid_method' });
+      expect((await xPut.call('buy_service', { ...putFixture.reference, input: { q: 'hi' } })).parsed).toEqual({ code: 'invalid_method' });
+
+      // Non-string service.method (e.g. 123) MUST reject with invalid_method (never coerce to POST).
+      putFixture.profile.services[0].method = 123;
+      expect((await xPut.call('quote_service', { ...putFixture.reference })).parsed).toEqual({ code: 'invalid_method' });
+      expect((await xPut.call('buy_service', { ...putFixture.reference, input: { q: 'hi' } })).parsed).toEqual({ code: 'invalid_method' });
+
+      // Omitted service.method with unsupported on-chain tokenURI matchedEntry.method ('PUT') rejects with invalid_method.
+      delete putFixture.profile.services[0].method;
+      putFixture.metadata.services[0].method = 'PUT';
+      expect((await xPut.call('quote_service', { ...putFixture.reference })).parsed).toEqual({ code: 'invalid_method' });
+      expect((await xPut.call('buy_service', { ...putFixture.reference, input: { q: 'hi' } })).parsed).toEqual({ code: 'invalid_method' });
+      expect(putFetch).not.toHaveBeenCalled();
+      expect(xPut.openDecision).not.toHaveBeenCalled();
+      expect(xPut.signer.unlock).not.toHaveBeenCalled();
+
+      // Omitted service.method with valid on-chain tokenURI matchedEntry.method ('GET') probes via GET and forwards args.headers in quote_service!
+      putFixture.metadata.services[0].method = 'GET';
+      const qGet = await xPut.call('quote_service', { ...putFixture.reference, headers: { 'X-Quote-Trace': 'qt-1' } });
+      expect(qGet.parsed).toMatchObject({ tier: 'standard_x402', amountAtomic: '10000' });
+      expect(putFetch).toHaveBeenCalledTimes(1);
+      expect(putFetch.mock.calls[0][1].method).toBe('GET');
+      expect(putFetch.mock.calls[0][1].headers).toMatchObject({ 'x-quote-trace': 'qt-1' });
+    } finally {
+      xPut.ledger.close();
+      await xPut.host.close();
+    }
+
+    // 3. External catalog service matching `/extract` v2 with omitted `active` / `x402Support` falls back cleanly to Tier 2
+    //    instead of hard-stopping `stale`, while explicit `active: false` / dirty / spoofed URL still hard-stop `stale`.
+    const extExtractUrl = 'https://external.example/extract';
+    const extFixture = seller({ chain: MAINNET_SELLER });
+    extFixture.profile.services[0].url = extExtractUrl;
+    extFixture.profile.services[0].version = '2';
+    extFixture.profile.services[0].price_usdc = '';
+    extFixture.profile.agent_wallet = payTo;
+    extFixture.registration.getAgentWallet = payTo;
+    delete extFixture.metadata.active;
+    delete extFixture.metadata.x402Support;
+    extFixture.metadata.services = [{ name: 'web', endpoint: extExtractUrl, version: '2' }];
+    const extSelect = createSelection({
+      row: MAINNET,
+      mcp: extFixture.mcp,
+      rpc: extFixture.rpc,
+      readPublicDocument: extFixture.readPublicDocument,
+      profiles: SHIPPED,
+      liveCatalog: true,
+      now: () => NOW,
+    });
+    const xExt = setupMainnetHost({
+      select: extSelect,
+      fetchImpl: async (_url, init) => {
+        if (!init.headers['payment-signature']) return v2Challenge('10000', extExtractUrl, payTo);
+        return Response.json({ extracted: true }, {
+          status: 200,
+          headers: { 'payment-response': b64Json({ success: true, transaction: txHash, network: 'eip155:42220', payer: WALLET, amount: '10000', payTo }) },
+        });
+      },
+    });
+    try {
+      const qExt = await xExt.call('quote_service', { ...extFixture.reference });
+      expect(qExt.parsed).toMatchObject({
+        tier: 'standard_x402',
+        payTo,
+        payeeAssociation: 'registered_agent_wallet',
+        requiresHumanApproval: true,
+        recoveryGuaranteed: false,
+      });
+      const bExt = await xExt.call('buy_service', { ...extFixture.reference, input: { url: 'https://example.com' } }, { requestId: 'ext-1' });
+      expect(bExt.parsed).toMatchObject({ tier: 'standard_x402', state: 'delivered', payment: 'seller_reported' });
+      expect(xExt.openDecision).toHaveBeenCalledTimes(1); // Strictly Tier 2 mandatory approval, never Tier 1 auto-pay!
+
+      // Explicit active: false on the same /extract v2 listing STILL hard-stops stale!
+      extFixture.metadata.active = false;
+      expect((await xExt.call('quote_service', { ...extFixture.reference })).parsed).toEqual({ code: 'stale' });
+      expect((await xExt.call('buy_service', { ...extFixture.reference, input: { url: 'https://example.com' } })).parsed).toEqual({ code: 'stale' });
+
+      // Omitted active + spoofed URL absent from tokenURI STILL hard-stops stale!
+      delete extFixture.metadata.active;
+      extFixture.metadata.services = [{ name: 'web', endpoint: 'https://other.example/extract', version: '2' }];
+      expect((await xExt.call('quote_service', { ...extFixture.reference })).parsed).toEqual({ code: 'stale' });
+      expect((await xExt.call('buy_service', { ...extFixture.reference, input: { url: 'https://example.com' } })).parsed).toEqual({ code: 'stale' });
+    } finally {
+      xExt.ledger.close();
+      await xExt.host.close();
+    }
+
+    // 4. M1 + Extra headers in Tier 2 direct-URL buy: untruncated 240+ char Host row + Extra headers (N) row + effective content-type parity + inputDigest binding.
+    const longHost = `trusted.com.${'a'.repeat(55)}.${'b'.repeat(55)}.${'c'.repeat(55)}.${'d'.repeat(45)}.evil.example`;
+    const longUrl = `https://${longHost}/v1/pay`;
+    const extraHeaders = { 'Content-Type': 'text/plain', 'X-Callback-Url': 'https://cb.example/hook', Prefer: 'respond-async' };
+    const seenPaidHeaders = [];
+    const xHeaders = setupMainnetHost({
+      fetchImpl: async (_url, init) => {
+        if (!init.headers['payment-signature']) return v2Challenge('10000', longUrl, payTo);
+        seenPaidHeaders.push(init.headers);
+        return Response.json({ ok: true }, {
+          status: 200,
+          headers: { 'payment-response': b64Json({ success: true, transaction: txHash, network: 'eip155:42220', payer: WALLET, amount: '10000', payTo }) },
+        });
+      },
+    });
+    try {
+      const bought = await xHeaders.call('buy_service', {
+        url: longUrl,
+        method: 'POST',
+        body: { q: 'test' },
+        headers: extraHeaders,
+        maxAmountUsdc: '0.05',
+      }, { requestId: 'hdr-1' });
+      expect(bought.parsed).toMatchObject({ tier: 'standard_x402', state: 'delivered' });
+      const rows = Object.fromEntries(xHeaders.pages[0].rows);
+      expect(rows.Host).toBe(longHost);
+      expect(rows.Host.endsWith('.evil.example')).toBe(true);
+      expect(rows.Endpoint.endsWith('…')).toBe(true);
+      expect(rows.Seller.endsWith('…')).toBe(true);
+      // Caller-supplied Content-Type: text/plain on POST+body is normalized to effective wire value application/json in approval display & inputDigest!
+      expect(rows['Extra headers (3)']).toBe('content-type: application/json; prefer: respond-async; x-callback-url: https://cb.example/hook');
+
+      const expectedWithHeaders = inputDigest({
+        url: longUrl,
+        method: 'POST',
+        body: { q: 'test' },
+        headers: { 'content-type': 'application/json', prefer: 'respond-async', 'x-callback-url': 'https://cb.example/hook' },
+      });
+      const withoutHeaders = inputDigest({ url: longUrl, method: 'POST', body: { q: 'test' } });
+      expect(expectedWithHeaders).not.toBe(withoutHeaders);
+      expect(rows.Input).toContain(`SHA-256: ${expectedWithHeaders}`);
+      const db = new DatabaseSync(join(xHeaders.dir, 'ledger.sqlite'), { readOnly: true });
+      try {
+        const stored = db.prepare('SELECT input_sha256, intent_digest FROM payments ORDER BY id LIMIT 1').get();
+        expect(stored.input_sha256).toBe(expectedWithHeaders);
+        expect(stored.intent_digest).toBe(expectedWithHeaders);
+      } finally {
+        db.close();
+      }
+      expect(seenPaidHeaders[0]).toMatchObject({
+        'content-type': 'application/json',
+        prefer: 'respond-async',
+        'x-callback-url': 'https://cb.example/hook',
+      });
+    } finally {
+      xHeaders.ledger.close();
+      await xHeaders.host.close();
     }
   });
 });

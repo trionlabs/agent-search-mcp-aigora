@@ -46,6 +46,8 @@ describe('the Mainnet row (chain 42220, general <= 5 USDC burner)', () => {
     } else {
       expect(MAINNET_ROW).toMatchObject({
         name: 'celo-mainnet', label: 'Celo Mainnet', chainId: 42220,
+        identityRegistry: '0x8004A169FB4a3325136EB29fA0ceB6D2e539a432',
+        selfRegistry: '0xaC3DF9ABf80d0F5c020C06B04Cced27763355944',
         rpcUrl: celo.rpcUrls.default.http[0], mcpUrl: 'https://mcp.aigora.org/mcp',
         facilitatorUrl: 'https://api.x402.celo.org',
         usdcFeeAdapter: '0x2F25deB3848C207fc8E0c34035B3Ba7fC157602B',

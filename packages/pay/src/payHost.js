@@ -60,6 +60,36 @@ const text = value => ({ content: [{ type: /** @type {'text'} */ ('text'), text:
 const policyHash = bytes => bytes ? createHash('sha256').update(bytes).digest('hex') : null;
 const TX_HASH = /^0x[0-9a-fA-F]{64}$/;
 const FRESH_SELECTION_TTL_MS = 15_000;
+const ALLOWED_HTTP_METHODS = new Set(['GET', 'POST']);
+
+function resolveCatalogHttpMethod(rawMethod) {
+  if (rawMethod === undefined || rawMethod === null) return 'POST';
+  if (typeof rawMethod !== 'string') return null;
+  const trimmed = rawMethod.trim();
+  if (!trimmed) return 'POST';
+  const upper = trimmed.toUpperCase();
+  return ALLOWED_HTTP_METHODS.has(upper) ? upper : null;
+}
+
+const canTier1StopFallBackToTier2 = (stopCode, listedPriceAtomicValue) =>
+  stopCode === 'self_agent_required'
+  || stopCode === 'provider_unqualified'
+  || (stopCode === 'price_mismatch' && listedPriceAtomicValue === null);
+
+function normalizeTier2Headers(rawHeaders, method = undefined, body = undefined) {
+  if (!rawHeaders || typeof rawHeaders !== 'object' || Array.isArray(rawHeaders)) return undefined;
+  /** @type {Record<string, string>} */
+  const clean = {};
+  for (const [k, v] of Object.entries(rawHeaders)) {
+    const name = String(k).trim().toLowerCase();
+    if (name) clean[name] = String(v);
+  }
+  if (String(method ?? '').toUpperCase() === 'POST' && body !== undefined && Object.hasOwn(clean, 'content-type')) {
+    clean['content-type'] = 'application/json';
+  }
+  const keys = Object.keys(clean).sort();
+  return keys.length > 0 ? Object.fromEntries(keys.map(k => [k, clean[k]])) : undefined;
+}
 
 const verdict = (decision, human = false) => decision.result === 'stop'
   ? { code: decision.code, by: 'policy', codes: [decision.code] }
@@ -401,11 +431,36 @@ export function createPayHost({
     return askHumanPage(ledger, display, untilMs, signal);
   }
 
-  async function askHumanTier2(ledger, { row, quote, method, body, inputSha256, sellerName, serviceName, codes, untilMs, signal }) {
+  async function askHumanTier2(ledger, {
+    row,
+    quote,
+    method,
+    body,
+    headers = undefined,
+    inputSha256,
+    sellerName,
+    serviceName,
+    payeeAssociation = 'unverified_direct_url',
+    registration = undefined,
+    codes,
+    untilMs,
+    signal,
+  }) {
     const view = ledger.check(walletView(ROWS));
     if (view.code) return view.code;
     const display = tier2PageDisplay({
-      row, view, quote, method, body, inputSha256, sellerName, serviceName, reasons: reasonText(codes, false),
+      row,
+      view,
+      quote,
+      method,
+      body,
+      headers,
+      inputSha256,
+      sellerName,
+      serviceName,
+      payeeAssociation,
+      registration,
+      reasons: reasonText(codes, false),
     });
     return askHumanPage(ledger, display, untilMs, signal);
   }
@@ -520,7 +575,18 @@ export function createPayHost({
   }
 
   /** Format a normalized read-only quote_service response. */
-  function formatQuote({ tier, quote, sellerName = undefined, serviceName = undefined, requiresHumanApproval, recoveryGuaranteed, wouldRefuse = undefined }) {
+  function formatQuote({
+    tier,
+    quote,
+    sellerName = undefined,
+    serviceName = undefined,
+    payeeAssociation = undefined,
+    expectedPayee = undefined,
+    registrationBlockNumber = undefined,
+    requiresHumanApproval,
+    recoveryGuaranteed,
+    wouldRefuse = undefined,
+  }) {
     return {
       tier,
       protocolVersion: quote.protocolVersion,
@@ -528,6 +594,9 @@ export function createPayHost({
       chainId: quote.chainId,
       asset: quote.asset,
       payTo: quote.payTo,
+      ...(payeeAssociation ? { payeeAssociation } : {}),
+      ...(expectedPayee ? { expectedPayee } : {}),
+      ...(registrationBlockNumber ? { registrationBlockNumber } : {}),
       amountAtomic: quote.amount,
       amountUsdc: usdc(quote.amount),
       maxTimeoutSeconds: quote.maxTimeoutSeconds,
@@ -580,7 +649,13 @@ export function createPayHost({
           signal,
           now,
         });
-        return formatQuote({ tier: 'standard_x402', quote, requiresHumanApproval: true, recoveryGuaranteed: false });
+        return formatQuote({
+          tier: 'standard_x402',
+          quote,
+          payeeAssociation: 'unverified_direct_url',
+          requiresHumanApproval: true,
+          recoveryGuaranteed: false,
+        });
       } catch (error) {
         return { code: typeof error?.code === 'string' ? error.code : 'challenge_unavailable' };
       }
@@ -602,13 +677,16 @@ export function createPayHost({
     }
     let fallThroughToTier2 = false;
     if (!selected.code) {
-      // Check if Tier 1 curated+Self+price qualifies; evaluate pure read-only policy decision (no burst-freeze write) when wallet exists.
+      // Check if Tier 1 curated+Self qualifies (shared fallback eligibility with buy_service):
+      // blank catalog price or non-Self/provider_unqualified falls through to Tier 2,
+      // while conflicting non-blank catalog price surfaces wouldRefuse: 'price_mismatch'.
       const selfOk = targetRow.chainId !== 42220
         || (selected.selfAgent?.idVerified === true && selected.selfAgent?.registryListed === true);
-      const priceMatches = selected.listedPriceAtomic !== null && selected.listedPriceAtomic === selected.candidate.amount;
-      if (selfOk && priceMatches) {
+      const hasBlankPrice = selected.listedPriceAtomic === null;
+      const priceMismatch = !hasBlankPrice && selected.listedPriceAtomic !== selected.candidate.amount;
+      if (selfOk && !hasBlankPrice) {
         let requiresHumanApproval = true;
-        let wouldRefuse;
+        let wouldRefuse = priceMismatch ? 'price_mismatch' : undefined;
         if (walletRow) {
           let checkLedger = null;
           try {
@@ -620,7 +698,7 @@ export function createPayHost({
               profiles,
             })({ policyBytes: checkLedger.policyBytes(), snapshot: q => checkLedger.snapshot(q), now: now() });
             if (decision.result === 'stop' && 'code' in decision) {
-              if (decision.code === 'provider_unqualified') {
+              if (canTier1StopFallBackToTier2(decision.code, selected.listedPriceAtomic)) {
                 fallThroughToTier2 = true;
               } else {
                 requiresHumanApproval = true;
@@ -653,6 +731,7 @@ export function createPayHost({
             },
             sellerName: selected.seller?.name,
             serviceName: c.service,
+            payeeAssociation: c.payeeAssociation,
             requiresHumanApproval,
             recoveryGuaranteed: true,
             ...(wouldRefuse ? { wouldRefuse } : {}),
@@ -670,26 +749,41 @@ export function createPayHost({
     try { catalogService = await deps.select.lookupService(reference, { signal }); }
     catch { return { code: signal?.aborted ? 'request_aborted' : (fallbackCode ?? 'selection_unavailable') }; }
     if (!catalogService) return { code: fallbackCode ?? 'unknown_service' };
+    if (catalogService.code) return { code: catalogService.code };
+    if (typeof catalogService.expectedPayee !== 'string' || !catalogService.expectedPayee) {
+      return { code: 'selection_unavailable' };
+    }
 
+    const probeMethod = resolveCatalogHttpMethod(catalogService.method);
+    if (!probeMethod) return { code: 'invalid_method' };
     try {
-      const probeMethod = catalogService.method === 'GET' ? 'GET' : 'POST';
       const quote = await probeStandardX402({
         url: catalogService.url,
         method: probeMethod,
         ...(probeMethod === 'POST' && args.input !== undefined ? { body: args.input } : {}),
+        ...(args.headers ? { headers: args.headers } : {}),
         chainId: targetRow.chainId,
         ...(fetchImpl ? { fetchImpl } : {}),
         ...(dnsLookup ? { dnsLookup } : {}),
         signal,
         now,
       });
+      const expectedPayee = catalogService.expectedPayee.toLowerCase();
+      const payToMatches = String(quote.payTo ?? '').toLowerCase() === expectedPayee;
+      const payeeAssociation = payToMatches
+        ? (catalogService.registration?.agentWallet ? 'registered_agent_wallet' : 'registered_owner')
+        : 'mismatch';
       return formatQuote({
         tier: 'standard_x402',
         quote,
         sellerName: catalogService.sellerName,
         serviceName: catalogService.serviceName,
+        payeeAssociation,
+        ...(payToMatches ? {} : { expectedPayee }),
+        ...(catalogService.registration?.blockNumber ? { registrationBlockNumber: catalogService.registration.blockNumber } : {}),
         requiresHumanApproval: true,
         recoveryGuaranteed: false,
+        ...(payToMatches ? {} : { wouldRefuse: 'payee_mismatch' }),
       });
     } catch (error) {
       return { code: typeof error?.code === 'string' ? error.code : 'challenge_unavailable' };
@@ -699,8 +793,16 @@ export function createPayHost({
   /** Tier 2 Universal Standard Celo x402 v1/v2 purchase: ALWAYS requires loopback human approval, NEVER auto-pays, NEVER writes to approvals. */
   async function buyTier2({
     ledger, policy, row, deps, url, method, body, headers, maxAmountAtomic,
-    sellerName, serviceName, reference, target, signal,
+    sellerName, serviceName, reference, expectedPayee = undefined, registration = undefined, target, signal,
   }) {
+    // 0. Catalog Tier 2 fail-closed guard: require verified on-chain expectedPayee whenever reference is present.
+    if (reference && (typeof expectedPayee !== 'string' || !expectedPayee)) {
+      return { code: 'selection_unavailable' };
+    }
+    const tier2PayeeAssociation = reference
+      ? (registration?.agentWallet ? 'registered_agent_wallet' : 'registered_owner')
+      : 'unverified_direct_url';
+
     // 1. Pre-probe wallet/policy health gate (so frozen/expired wallets never make external network calls).
     const preCheck = ledger.check(recheck(ROWS));
     if (preCheck.result === 'stop') return refusal(verdict(preCheck));
@@ -724,9 +826,14 @@ export function createPayHost({
     }
     if (signal?.aborted) return { code: 'request_aborted' };
 
-    // 3. Pre-unlock Tier 2 policy dry-run (caps, burst, maxAmountUsdc, self-purchase, window, frozen).
+    // 3. Pre-unlock Tier 2 policy dry-run (on-chain payTo match for catalog calls, caps, burst, maxAmountUsdc, self-purchase, window, frozen).
     const dry = ledger.check(evaluateTier2({
-      row, quote, maxAmountAtomic, sellerLabel: sellerName, serviceLabel: serviceName,
+      row,
+      quote,
+      maxAmountAtomic,
+      sellerLabel: sellerName,
+      serviceLabel: serviceName,
+      ...(reference ? { expectedPayee, payeeAssociation: tier2PayeeAssociation } : {}),
     }));
     if (dry.result === 'stop') return refusal(verdict(dry));
 
@@ -736,7 +843,13 @@ export function createPayHost({
 
     // 5. Mandatory loopback human approval with Tier 2 no-recovery banner (ALWAYS ask, NEVER auto).
     const purchaseId = randomUUID();
-    const inputSha256 = inputDigest(body === undefined ? { url, method } : { url, method, body });
+    const normalizedHeaders = normalizeTier2Headers(headers, method, body);
+    const inputSha256 = inputDigest({
+      url,
+      method,
+      ...(body === undefined ? {} : { body }),
+      ...(normalizedHeaders ? { headers: normalizedHeaders } : {}),
+    });
     const shownPolicySha256 = policyHash(ledger.policyBytes());
     if (!shownPolicySha256) return { purchaseId, code: 'policy_untrusted' };
 
@@ -745,9 +858,12 @@ export function createPayHost({
       quote,
       method,
       body,
+      headers: normalizedHeaders,
       inputSha256,
       sellerName,
       serviceName,
+      payeeAssociation: tier2PayeeAssociation,
+      registration,
       codes: dry.codes,
       untilMs: Infinity,
       signal,
@@ -757,6 +873,33 @@ export function createPayHost({
       return { purchaseId, code: 'policy_changed', decision: { by: 'human', codes: dry.codes } };
     }
     if (signal?.aborted) return { purchaseId, code: 'request_aborted' };
+
+    // 5b. Post-approval on-chain revalidation for catalog Tier 2 (matching Tier 1 session.invalidate()):
+    // approval pages can stay open up to 5 min (outliving selection's 30 s freshness window), so re-read
+    // on-chain registration + tokenURI before signing and fail closed on outage, URL drift, or wallet rotation.
+    if (reference) {
+      if (typeof deps?.select?.lookupService !== 'function') {
+        return { purchaseId, code: 'selection_unavailable', decision: { by: 'human', codes: dry.codes } };
+      }
+      let fresh;
+      try {
+        fresh = await deps.select.lookupService(reference, { signal });
+      } catch {
+        return { purchaseId, code: signal?.aborted ? 'request_aborted' : 'selection_unavailable', decision: { by: 'human', codes: dry.codes } };
+      }
+      if (signal?.aborted) return { purchaseId, code: 'request_aborted' };
+      if (!fresh || fresh.code) {
+        return { purchaseId, code: fresh?.code ?? 'selection_unavailable', decision: { by: 'human', codes: dry.codes } };
+      }
+      if (fresh.url !== url) {
+        return { purchaseId, code: 'stale', decision: { by: 'human', codes: dry.codes } };
+      }
+      const freshExpected = typeof fresh.expectedPayee === 'string' ? fresh.expectedPayee.toLowerCase() : '';
+      const originalExpected = expectedPayee.toLowerCase();
+      if (!freshExpected || freshExpected !== originalExpected || String(quote.payTo ?? '').toLowerCase() !== freshExpected) {
+        return { purchaseId, code: 'payee_mismatch', decision: { by: 'human', codes: dry.codes } };
+      }
+    }
 
     // 6. Pay via standardX402Buyer with ledger reservation, AD-6 funding check, consent recheck, and recordApproval: false.
     const context = { rowIds: [], rowId: undefined, reservedPolicySha256: null, decision: verdict(dry, true), signal };
@@ -781,7 +924,12 @@ export function createPayHost({
           protocolVersion: quote.protocolVersion,
         })).digest('hex');
         const reserved = ledger.reserve(evaluateTier2({
-          row, quote, maxAmountAtomic, sellerLabel: sellerName, serviceLabel: serviceName,
+          row,
+          quote,
+          maxAmountAtomic,
+          sellerLabel: sellerName,
+          serviceLabel: serviceName,
+          ...(reference ? { expectedPayee, payeeAssociation: tier2PayeeAssociation } : {}),
         }), {
           purchaseId,
           intentDigest: inputSha256,
@@ -824,7 +972,7 @@ export function createPayHost({
         quote,
         method,
         body,
-        headers,
+        headers: normalizedHeaders,
         signer: tier2Signer,
         ...(fetchImpl ? { fetchImpl } : {}),
         ...(dnsLookup ? { dnsLookup } : {}),
@@ -946,7 +1094,9 @@ export function createPayHost({
         try { catalogService = await deps.select.lookupService(reference, { signal }); }
         catch { return { code: signal?.aborted ? 'request_aborted' : reasonCode }; }
         if (!catalogService) return { code: reasonCode };
-        const method = catalogService.method === 'GET' ? 'GET' : 'POST';
+        if (catalogService.code) return { code: catalogService.code };
+        const method = resolveCatalogHttpMethod(catalogService.method);
+        if (!method) return { code: 'invalid_method' };
         const body = method === 'POST' ? (args.body !== undefined ? args.body : args.input) : undefined;
         const effectiveMax = parsedMaxAmountAtomic ?? (catalogService.listedPriceAtomic && BigInt(catalogService.listedPriceAtomic) > 0n
           ? catalogService.listedPriceAtomic : undefined);
@@ -963,6 +1113,8 @@ export function createPayHost({
           sellerName: catalogService.sellerName,
           serviceName: catalogService.serviceName,
           reference,
+          expectedPayee: catalogService.expectedPayee,
+          registration: catalogService.registration,
           target,
           signal,
         });
@@ -1022,9 +1174,7 @@ export function createPayHost({
       if (dry.result === 'stop') {
         // Non-Self, unqualified, or blank-price catalog listings route to Tier 2 mandatory human approval;
         // explicit price mismatches (non-blank listed price != seller declared price) and cap/freeze stops stay stopped.
-        const canFallBack = dry.code === 'self_agent_required'
-          || dry.code === 'provider_unqualified'
-          || (dry.code === 'price_mismatch' && selected.listedPriceAtomic === null);
+        const canFallBack = canTier1StopFallBackToTier2(dry.code, selected.listedPriceAtomic);
         if (canFallBack && typeof deps.select.lookupService === 'function' && !args.repeat) {
           return fallbackToTier2(dry.code);
         }
@@ -1038,8 +1188,12 @@ export function createPayHost({
         if (again.error) return report(again, context);
         context.decision = null;
       }
-      let status = await continuation.prepare(request);
-      if (status.error === 'selection_stale') status = await continuation.refreshTerms(request);
+      let status = await continuation.prepare(request, { signal });
+      if (signal?.aborted) return { ...(status.purchaseId ? { purchaseId: status.purchaseId } : {}), code: 'request_aborted' };
+      if (status.error === 'selection_stale') {
+        status = await continuation.refreshTerms(request, { signal });
+        if (signal?.aborted) return { ...(status.purchaseId ? { purchaseId: status.purchaseId } : {}), code: 'request_aborted' };
+      }
       if (status.error || status.state !== 'prepared' || status.payment !== 'unpaid') return report(status, context);
       if (parsedMaxAmountAtomic !== undefined && BigInt(status.terms.amount) > BigInt(parsedMaxAmountAtomic)) {
         return { purchaseId: status.purchaseId, code: 'price_exceeds_max' };
@@ -1068,7 +1222,7 @@ export function createPayHost({
       }
       if (signal?.aborted) return { purchaseId: status.purchaseId, code: 'request_aborted' };
       const payStartedAt = now();
-      try { status = await continuation.pay(request); } finally { ledger.release(context.rowIds); }
+      try { status = await continuation.pay(request, { signal }); } finally { ledger.release(context.rowIds); }
       const latencyMs = Math.max(0, Math.min(3_600_000, Math.round(now() - payStartedAt)));
       let priv = null;
       let paymentTxHash = null;
@@ -1129,7 +1283,7 @@ export function createPayHost({
       const recover = async (key, binding) => {
         const continuation = await continuationFor(ledger, { [key]: binding }, context);
         const request = { serviceKey: key, input: args.input };
-        let status = await continuation.recover(request);
+        let status = await continuation.recover(request, { signal });
         if (status.error === 'purchase_not_found') return null;
         const canRetryOriginal = () => Object.hasOwn(ROWS, policy.network) && ledger.check(recheck(ROWS)).result !== 'stop';
         if (canRetryOriginal() && !signal?.aborted && !status.error && status.hasAuthorization && status.state === 'recoverable_error') {

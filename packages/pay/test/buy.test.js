@@ -1192,3 +1192,111 @@ describe('0.3.2 reliability: 5x->2x select deduplication and on-chain readAuthor
     expect(x.signatures()).toBe(2);
   });
 });
+
+describe('H2 regression: Tier 1 cancellation propagates { signal } to prepare, pay, and recover', () => {
+  it('prevents paid POST transmission when aborted while signing is pending, while preserving signed authority for reconciliation', async () => {
+    const x = await harness();
+    const cancel = new AbortController();
+    const origSign = x.signer.sign.getMockImplementation();
+    x.signer.sign.mockImplementationOnce(async (data, rowId, opts) => {
+      // Simulate cancellation arriving AFTER the isolated signer started signing, before it returns.
+      const sig = await origSign(data, rowId, opts);
+      cancel.abort();
+      await new Promise(r => setTimeout(r, 15));
+      return sig;
+    });
+
+    await x.client.callTool(
+      { name: 'buy_service', arguments: { agentDocId: AGENT_DOC_ID, serviceDocId: SERVICE_DOC_ID, input: INPUT } },
+      undefined,
+      { signal: cancel.signal },
+    ).catch(() => null);
+    await new Promise(r => setTimeout(r, 150));
+
+    // Only the initial unpaid 402 quote POST reached the seller; ZERO paid POSTs with payment-signature!
+    expect(x.signer.sign).toHaveBeenCalledTimes(1);
+    expect(x.signatures()).toBe(0);
+    expect(x.sellerCalls.filter(([, method, signed]) => method === 'POST' && !signed)).toHaveLength(1);
+    // Signed authority stays durably recorded as unknown for safe get_purchase reconciliation (never orphaned or double-signed).
+    expect(x.rows()).toMatchObject([{ status: 'signed', outcome: 'unknown' }]);
+    const recovered = await x.get();
+    expect(recovered.purchaseId).toBe(x.rows()[0].purchase_id);
+    expect(x.signer.sign).toHaveBeenCalledTimes(1);
+  });
+
+  it('aborts in-flight prepare() and recover() seller requests promptly via forwarded { signal }', async () => {
+    const x = await harness();
+    let prepareSignal;
+    x.fetchImpl.mockImplementationOnce(async (_url, init) => {
+      prepareSignal = init.signal;
+      return new Promise((_resolve, reject) => {
+        init.signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true });
+      });
+    });
+    const prepCancel = new AbortController();
+    const prepPromise = x.client.callTool(
+      { name: 'buy_service', arguments: { agentDocId: AGENT_DOC_ID, serviceDocId: SERVICE_DOC_ID, input: INPUT } },
+      undefined,
+      { signal: prepCancel.signal },
+    ).catch(() => 'aborted');
+    await vi.waitFor(() => expect(prepareSignal).toBeDefined());
+    expect(prepareSignal.aborted).toBe(false);
+    prepCancel.abort();
+    expect(await prepPromise).toBe('aborted');
+    expect(prepareSignal.aborted).toBe(true);
+    expect(x.signer.sign).not.toHaveBeenCalled();
+
+    // Now test recover() signal forwarding: complete an initial buy whose paid response is lost, then abort during GET recovery.
+    const y = await harness();
+    y.lose = true;
+    await y.buy();
+    y.lose = false;
+    let recoverSignal;
+    y.fetchImpl.mockImplementationOnce(async (_url, init) => {
+      recoverSignal = init.signal;
+      return new Promise((_resolve, reject) => {
+        init.signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true });
+      });
+    });
+    const recCancel = new AbortController();
+    const recPromise = y.client.callTool(
+      { name: 'get_purchase', arguments: { agentDocId: AGENT_DOC_ID, serviceDocId: SERVICE_DOC_ID, input: INPUT } },
+      undefined,
+      { signal: recCancel.signal },
+    ).catch(() => 'aborted');
+    await vi.waitFor(() => expect(recoverSignal).toBeDefined());
+    expect(recoverSignal.aborted).toBe(false);
+    recCancel.abort();
+    expect(await recPromise).toBe('aborted');
+    expect(recoverSignal.aborted).toBe(true);
+
+    // Finally, verify refreshTerms() forwards { signal } to buyer.prepare() and cancels cleanly without signing!
+    const z = await harness();
+    z.fixture.registration.balanceOf = 0n;
+    const unpaidFirst = await z.buy();
+    expect(unpaidFirst).toMatchObject({ code: 'funding_unavailable' });
+    z.fixture.registration.balanceOf = 1_000_000n;
+    reprice(z, '60000', '0.06');
+    z.clock += 601_000;
+    z.choices.push('approve');
+    let refreshSignal;
+    z.fetchImpl.mockImplementationOnce(async (_url, init) => {
+      refreshSignal = init.signal;
+      return new Promise((_resolve, reject) => {
+        init.signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true });
+      });
+    });
+    const refreshCancel = new AbortController();
+    const refreshPromise = z.client.callTool(
+      { name: 'buy_service', arguments: { agentDocId: AGENT_DOC_ID, serviceDocId: SERVICE_DOC_ID, input: INPUT } },
+      undefined,
+      { signal: refreshCancel.signal },
+    ).catch(() => 'aborted');
+    await vi.waitFor(() => expect(refreshSignal).toBeDefined());
+    expect(refreshSignal.aborted).toBe(false);
+    refreshCancel.abort();
+    expect(await refreshPromise).toBe('aborted');
+    expect(refreshSignal.aborted).toBe(true);
+    expect(z.signer.sign).not.toHaveBeenCalled();
+  });
+});

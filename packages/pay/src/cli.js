@@ -10,9 +10,9 @@ import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 import { assertLinuxLocalPrivatePathSync, assertLocalFilesystemSync, assertWin32LocalPrivatePaths } from '@aigora/sdk/direct/node/fs';
-import { getAddress } from 'viem';
+import { getAddress, isAddress } from 'viem';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
-import { LEGACY_ROWS, MAINNET, ROW, ROWS, SWEEP_SEND_TIMEOUT_MS, publicClient, sweepUsdc, usdcBalance } from './chain.js';
+import { LEGACY_ROWS, MAINNET, ROW, ROWS, SWEEP_SEND_TIMEOUT_MS, nativeBalance, publicClient, sweepUsdc, usdcBalance } from './chain.js';
 import { BURST, CAPS, MARKERS, PLATFORMS } from './config.js';
 import { MIN_PASSPHRASE_LENGTH, assertSafeDir, backendFromService, createKeyStore, serviceName } from './keychain.js';
 import { openLedger, payDir, resolvePayHome } from './ledger.js';
@@ -503,11 +503,18 @@ function uniqueArchivePath(dir, atMs) {
 }
 
 const CIP64_DUST_MAX_ATOMIC = 10_000n; // <= $0.01 USDC unsweepable CIP-64 dust threshold
+const formatCelo = wei => {
+  const n = BigInt(wei);
+  const whole = n / 10n ** 18n;
+  const frac = String(n % 10n ** 18n).padStart(18, '0').replace(/0+$/, '');
+  return frac ? `${whole}.${frac}` : `${whole}`;
+};
 
 /** `aigora-pay wallet retire [--force]` (AD-10 gated, Provisional AD-410 Q3):
- * requires zero USDC balance unless `--force`, records `closed` in `ledger.sqlite`, archives `~/.aigora/pay`
- * to `~/.aigora/pay-retired-<timestamp>` BEFORE removing any key, and deletes file/DPAPI keystore inside the
- * archive ONLY when `!force && verifiedZeroBalance` (keeping encrypted keystore safe in the archive on `--force`). */
+ * requires BOTH zero USDC and zero native CELO balances unless `--force`, records `closed` in `ledger.sqlite`,
+ * archives `~/.aigora/pay` to `~/.aigora/pay-retired-<timestamp>` BEFORE removing any key, and deletes file/DPAPI
+ * keystore inside the archive ONLY when `!force && verifiedZeroBalance` (keeping encrypted keystore safe in the
+ * archive on `--force` with explicit balance/RPC warnings). */
 export async function retire({ argv = [], dir = payDir(), out = process.stdout, now = Date.now, env = undefined, io = undefined,
   rpc = undefined, keyStore = undefined, renameImpl = renameSync } = {}) {
   const activeEnv = env ?? {};
@@ -523,6 +530,12 @@ export async function retire({ argv = [], dir = payDir(), out = process.stdout, 
   try { ledger = openLedger(dir, { now, env }); } catch (error) { print({ code: error.code ?? 'wallet_unavailable' }); return 1; }
   let walletAddr, trusted, item;
   let verifiedZeroBalance = false;
+  /** @type {string | null} */
+  let usdcAtomic = null;
+  /** @type {string | null} */
+  let celoWei = null;
+  /** @type {string | undefined} */
+  let forceWarning;
   try {
     const activeWallet = ledger.currentWallet();
     const closedWallet = activeWallet ? null : ledger.latestClosedWallet();
@@ -530,36 +543,80 @@ export async function retire({ argv = [], dir = payDir(), out = process.stdout, 
     trusted = readPolicy(ledger.trustedPolicy()).value;
     item = trusted?.keychain;
     if (!walletAddr) { print({ code: 'wallet_not_set_up' }); return 1; }
-    const refused = await gate(activeIo, walletAddr, item);
-    if (refused) { print({ code: refused }); return 1; }
 
     const readRows = { ...ROWS, ...LEGACY_ROWS };
     const row = readRows[trusted?.network];
-    if (!force) {
-      if (!row) { print({ code: 'network_unsupported' }); return 1; }
-      const balanceAtomic = await usdcBalance(rpc ?? publicClient(row), walletAddr, row);
-      if (balanceAtomic === null) {
-        print({ code: 'balance_unavailable', hint: 'Could not verify zero USDC balance; retry later or pass --force to retire anyway.' });
-        return 1;
+
+    const envRefused = await terminalEnvGate(activeIo);
+    if (envRefused) { print({ code: envRefused }); return 1; }
+
+    if (force) {
+      if (row) {
+        const client = rpc ?? publicClient(row);
+        [usdcAtomic, celoWei] = await Promise.all([
+          usdcBalance(client, walletAddr, row),
+          nativeBalance(client, walletAddr),
+        ]);
       }
-      const bal = BigInt(balanceAtomic);
-      if (bal > 0n) {
-        const isDust = bal <= CIP64_DUST_MAX_ATOMIC;
+      if (!row || usdcAtomic === null || celoWei === null) {
+        forceWarning = 'balance_unverified';
+        activeIo.warn?.('Warning: --force retire could not verify on-chain USDC/CELO balances (rpc_unavailable); keystore will be preserved.');
+      } else if (BigInt(usdcAtomic) > 0n || BigInt(celoWei) > 0n) {
+        forceWarning = 'balance_nonzero';
+        activeIo.warn?.(`Warning: --force retire proceeding with non-zero balance (${usdc(usdcAtomic)} USDC, ${formatCelo(celoWei)} CELO on ${row.name}); keystore will be preserved.`);
+      }
+    } else {
+      if (!row) { print({ code: 'network_unsupported' }); return 1; }
+      const client = rpc ?? publicClient(row);
+      [usdcAtomic, celoWei] = await Promise.all([
+        usdcBalance(client, walletAddr, row),
+        nativeBalance(client, walletAddr),
+      ]);
+      if (usdcAtomic === null || celoWei === null) {
         print({
-          code: 'balance_nonzero',
-          balance: usdc(balanceAtomic),
+          code: 'rpc_unavailable',
           network: row.name,
-          ...(isDust ? {
-            dust: true,
-            hint: 'Remaining balance is small (<= 0.01 USDC) and may be uneconomical to sweep with USDC-paid gas. Sweep with native CELO gas if funded, or pass --force to archive while keeping your keystore intact.',
-          } : {
-            hint: 'Sweep remaining USDC first with `wallet sweep --to <0xAddress>`, or pass --force to retire anyway.',
-          }),
+          usdcBalance: usdcAtomic === null ? 'unavailable' : usdc(usdcAtomic),
+          celoBalance: celoWei === null ? 'unavailable' : formatCelo(celoWei),
+          hint: 'Could not verify zero USDC and native CELO balances; retry later or pass --force to archive while keeping your keystore intact.',
         });
         return 1;
       }
-      verifiedZeroBalance = true;
+      const usdcBal = BigInt(usdcAtomic);
+      const celoBal = BigInt(celoWei);
+      if (usdcBal > 0n || celoBal > 0n) {
+        const isUsdcDustOnly = usdcBal > 0n && usdcBal <= CIP64_DUST_MAX_ATOMIC && celoBal === 0n;
+        let hint;
+        if (usdcBal > 0n && celoBal > 0n) {
+          hint = 'Sweep remaining USDC with `wallet sweep --to <0xAddress>`. `aigora-pay` cannot transfer native CELO directly; pass --force to archive while keeping your keystore intact for later recovery.';
+        } else if (celoBal > 0n) {
+          hint = 'Wallet still holds native CELO, which `aigora-pay` cannot transfer directly. Pass --force to archive while keeping your keystore intact for later recovery.';
+        } else if (isUsdcDustOnly) {
+          hint = 'Remaining balance is small (<= 0.01 USDC) and may be uneconomical to sweep with USDC-paid gas. Sweep with native CELO gas if funded, or pass --force to archive while keeping your keystore intact.';
+        } else {
+          hint = 'Sweep remaining USDC first with `wallet sweep --to <0xAddress>`, or pass --force to archive while keeping your keystore intact.';
+        }
+        print({
+          code: 'balance_nonzero',
+          balance: usdc(usdcAtomic),
+          usdcBalance: usdc(usdcAtomic),
+          celoBalance: formatCelo(celoWei),
+          celoBalanceWei: celoWei,
+          network: row.name,
+          ...(isUsdcDustOnly ? { dust: true } : {}),
+          hint,
+        });
+        return 1;
+      }
     }
+
+    const promptRefused = await terminalPromptGate(activeIo);
+    if (promptRefused) { print({ code: promptRefused }); return 1; }
+    if (await activeIo.presence(walletAddr, item).catch(() => false) !== true) {
+      print({ code: 'presence_denied' });
+      return 1;
+    }
+    if (!force) verifiedZeroBalance = true;
     if (activeWallet) {
       ledger.addEvent({ wallet: walletAddr, kind: 'closed', actor: 'user', detail: { forced: force } });
     }
@@ -598,11 +655,14 @@ export async function retire({ argv = [], dir = payDir(), out = process.stdout, 
     archivedTo: archiveDir,
     forced: force,
     keyRemoved,
+    usdcBalance: usdcAtomic === null ? 'unavailable' : usdc(usdcAtomic),
+    celoBalance: celoWei === null ? 'unavailable' : formatCelo(celoWei),
+    ...(forceWarning ? { warning: forceWarning } : {}),
     ...(keystorePreserved ? {
       keystorePreserved: true,
       hint: isFileOrDpapi
-        ? `Keystore was preserved inside ${archiveDir}. Delete it only after confirming zero balance or recovering funds.`
-        : 'Keystore entry was preserved in your OS keychain. Delete it only after confirming zero balance or recovering funds.',
+        ? `Keystore was preserved inside ${archiveDir}. Delete it only after confirming zero USDC and native CELO balances or recovering funds.`
+        : 'Keystore entry was preserved in your OS keychain. Delete it only after confirming zero USDC and native CELO balances or recovering funds.',
     } : {}),
     ...(keyRemoved || !deleteCommand ? {} : { deleteCommand }),
   });
@@ -623,8 +683,10 @@ export async function sweep({ argv = [], dir = payDir(), out = process.stdout, n
     if (typeof rawTo !== 'string' || !rawTo.trim()) throw new Error();
   } catch { print({ code: 'usage' }); return 2; }
 
+  const trimmedTo = rawTo.trim();
+  if (!isAddress(trimmedTo)) { print({ code: 'invalid_destination' }); return 1; }
   let recipient;
-  try { recipient = getAddress(rawTo.trim()); } catch { print({ code: 'invalid_destination' }); return 1; }
+  try { recipient = getAddress(trimmedTo); } catch { print({ code: 'invalid_destination' }); return 1; }
   if (recipient.toLowerCase() === ZERO_ADDRESS) { print({ code: 'invalid_destination' }); return 1; }
 
   let amountAtomic;
@@ -664,6 +726,10 @@ export async function sweep({ argv = [], dir = payDir(), out = process.stdout, n
     if (inFlightWarning) {
       activeIo.warn?.(`Warning: ${inFlightWarning.inFlightUsdc} USDC in live in-flight payment authorizations. ${inFlightWarning.message}`);
     }
+    const sweepAmountLabel = amountAtomic
+      ? `${usdc(amountAtomic)} USDC`
+      : 'full USDC balance (minus any USDC fee reserve if paying gas in USDC)';
+    activeIo.warn?.(`Sweep ${sweepAmountLabel} on ${row.label} (${row.name}, chain ${row.chainId}) to ${recipient}`);
 
     const promptRefused = await terminalPromptGate(activeIo);
     if (promptRefused) { print({ code: promptRefused }); return 1; }

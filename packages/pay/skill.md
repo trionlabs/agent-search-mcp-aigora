@@ -12,11 +12,11 @@ Use the exact pinned version and URL below. Keep any existing `aigora` entry or 
 
 Celo Mainnet (default):
 
-    claude mcp add --transport stdio --scope user aigora -- npx -y @aigora/mcp@0.4.0 run --url https://mcp.aigora.org/mcp
+    claude mcp add --transport stdio --scope user aigora -- npx -y @aigora/mcp@0.4.2 run --url https://mcp.aigora.org/mcp
 
 Celo Sepolia test network:
 
-    claude mcp add --transport stdio --scope user aigora-sepolia -- npx -y @aigora/mcp@0.4.0 run --url https://aigora-rc-mcp-vfl5n4ujkq-ey.a.run.app/mcp
+    claude mcp add --transport stdio --scope user aigora-sepolia -- npx -y @aigora/mcp@0.4.2 run --url https://aigora-rc-mcp-vfl5n4ujkq-ey.a.run.app/mcp
 
 Claude Code needs no timeout setting for a 5-minute approval page: stdio tool calls have no per-request timer.
 A call still running after 2 minutes moves to a background task; wait for its notification and do not retry.
@@ -25,11 +25,11 @@ A call still running after 2 minutes moves to a background task; wait for its no
 
 Celo Mainnet (default):
 
-    codex mcp add aigora -- npx -y @aigora/mcp@0.4.0 run --url https://mcp.aigora.org/mcp
+    codex mcp add aigora -- npx -y @aigora/mcp@0.4.2 run --url https://mcp.aigora.org/mcp
 
 Celo Sepolia test network:
 
-    codex mcp add aigora-sepolia -- npx -y @aigora/mcp@0.4.0 run --url https://aigora-rc-mcp-vfl5n4ujkq-ey.a.run.app/mcp
+    codex mcp add aigora-sepolia -- npx -y @aigora/mcp@0.4.2 run --url https://aigora-rc-mcp-vfl5n4ujkq-ey.a.run.app/mcp
 
 ## Paying
 

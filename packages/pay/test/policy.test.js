@@ -299,7 +299,35 @@ describe('Story 3.4 + AD-410 Q4: nextPolicy() adjusts caps/burst within v1 ceili
       resourceUrl: 'https://external.example/v1/ask',
     };
     const out = decideTier2({ policy: trusted(), snapshot: snapshot(), row: ROW, quote, maxAmountAtomic: '100000', now: NOW });
-    expect(out).toMatchObject({ result: 'ask', codes: ['standard_x402'], amount: '50000', alias: 'standard_x402' });
+    expect(out).toMatchObject({
+      result: 'ask',
+      codes: ['standard_x402'],
+      amount: '50000',
+      alias: 'standard_x402',
+      binding: { payeeAssociation: 'unverified_direct_url' },
+    });
+    expect(decideTier2({
+      policy: trusted(),
+      snapshot: snapshot(),
+      row: ROW,
+      quote,
+      expectedPayee: quote.payTo,
+      payeeAssociation: 'registered_agent_wallet',
+      now: NOW,
+    })).toMatchObject({
+      result: 'ask',
+      codes: ['standard_x402'],
+      binding: { payeeAssociation: 'registered_agent_wallet' },
+    });
+    expect(decideTier2({
+      policy: trusted(),
+      snapshot: snapshot(),
+      row: ROW,
+      quote,
+      expectedPayee: `0x${'4'.repeat(40)}`,
+      payeeAssociation: 'registered_agent_wallet',
+      now: NOW,
+    })).toEqual({ result: 'stop', code: 'payee_mismatch' });
     expect(decideTier2({ policy: trusted(), snapshot: snapshot(), row: ROW, quote: { ...quote, amount: '200000' }, now: NOW }))
       .toMatchObject({ result: 'ask', codes: ['standard_x402', 'over_per_call_cap'] });
     expect(decideTier2({ policy: trusted(), snapshot: snapshot(), row: ROW, quote, maxAmountAtomic: '40000', now: NOW }))

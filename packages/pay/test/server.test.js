@@ -14,7 +14,7 @@ import { celoSepolia } from 'viem/chains';
 import { PassThrough } from 'node:stream';
 import { createServer } from '../src/server.js';
 import { FILE_UNLOCK_CODES } from '../src/unlockController.js';
-import { LINUX_XDG_OPEN_PATHS, openBrowserFor, passphraseDisplay, sanitizeDisplayText } from '../src/browser.js';
+import { LINUX_XDG_OPEN_PATHS, openBrowserFor, passphraseDisplay, sanitizeDisplayText, tier2PageDisplay } from '../src/browser.js';
 import { apiKeyForRow, createSelection, revalidator, rowMcp, validApiKey } from '../src/selection.js';
 import { scrubSignerEnv, signerClient } from '../src/signerClient.js';
 import { MAINNET, ROW } from '../src/chain.js';
@@ -100,7 +100,11 @@ describe('Story 1.1: inert server', () => {
         name: deployment.network, chainId: deployment.chainId,
         identityRegistry: deployment.addresses.identityRegistry, usdc: deployment.addresses.usdc });
     } else {
-      expect({ name: ROW.name, chainId: ROW.chainId }).toEqual({ name: 'celo-sepolia-rc', chainId: 11142220 });
+      expect({ name: ROW.name, chainId: ROW.chainId, identityRegistry: ROW.identityRegistry, usdc: ROW.usdc }).toEqual({
+        name: 'celo-sepolia-rc', chainId: 11142220,
+        identityRegistry: '0x8004A818BFB912233c491871b3d84c89A494BD9e',
+        usdc: '0x01C5C0122039549AD1493B8220cABEdD739BC44E',
+      });
     }
     expect(ROW.rpcUrl).toBe(celoSepolia.rpcUrls.default.http[0]);
     expect(Object.isFrozen(ROW)).toBe(true);
@@ -499,8 +503,62 @@ describe('Provisional AD-405: live curated catalog, client admission, targetOf &
     await expect(openBrowserFor('linux', {}, execStub, spawnStub, () => true)(validUrl)).rejects.toMatchObject({ code: 'approval_unavailable' });
     await expect(openBrowserFor('darwin', {}, execStub, spawnStub)('https://evil.example/#abc')).rejects.toMatchObject({ code: 'approval_unavailable' });
 
-    // sanitizeDisplayText strips control chars, newlines, line separators, and bidi overrides before slicing.
-    expect(sanitizeDisplayText(`A\r\n\u202E\u2066\u2028\u2029${'x'.repeat(150)}`, 120)).toBe(`A${'x'.repeat(119)}`);
+    // sanitizeDisplayText strips control chars, newlines, line separators, and bidi overrides, appending `…` when truncated.
+    expect(sanitizeDisplayText(`A\r\n\u202E\u2066\u2028\u2029${'x'.repeat(150)}`, 120)).toBe(`A${'x'.repeat(118)}…`);
+    expect(sanitizeDisplayText('exact-fit', 9)).toBe('exact-fit');
+    // Surrogate-pair safe truncation never emits a lone high surrogate before `…`.
+    expect(sanitizeDisplayText('ab😀cd', 4)).toBe('ab…');
+
+    // M1 regression: tier2PageDisplay exposes an explicit untruncated Host row up to 253 chars and appends `…` on truncated Endpoint/Seller.
+    const longHost = `trusted.com.${'a'.repeat(55)}.${'b'.repeat(55)}.${'c'.repeat(55)}.${'d'.repeat(55)}.evil.example`;
+    expect(longHost.length).toBeGreaterThan(240);
+    expect(longHost.length).toBeLessThanOrEqual(253);
+    const spoofUrl = `https://${longHost}/v1/extract?q=1`;
+    const display = tier2PageDisplay({
+      row: MAINNET,
+      view: { spentLast24h: '0.000000', spentSinceStart: '0.000000', caps: { perCall: '0.100000', daily: '1.000000', total: '5.000000' } },
+      quote: { requestUrl: spoofUrl, resourceUrl: spoofUrl, amount: '10000', payTo: `0x${'3'.repeat(40)}`, protocolVersion: 2 },
+      method: 'POST',
+      body: { q: 'hello' },
+      headers: { 'X-Callback-Url': 'https://cb.example/hook', Prefer: 'respond-async\u202E' },
+      inputSha256: 'a'.repeat(64),
+      reasons: 'standard x402 endpoint (mandatory per-call approval)',
+    });
+    const displayRows = Object.fromEntries(display.rows);
+    expect(displayRows.Host).toBe(longHost);
+    expect(displayRows.Host.endsWith('.evil.example')).toBe(true);
+    expect(displayRows.Endpoint.endsWith('…')).toBe(true);
+    expect(displayRows.Endpoint.length).toBe(200);
+    expect(displayRows.Seller.endsWith('…')).toBe(true);
+    expect(displayRows.Seller.length).toBe(120);
+    expect(displayRows['Extra headers (2)']).toBe('prefer: respond-async; x-callback-url: https://cb.example/hook');
+    expect(displayRows['Extra headers (2)']).not.toContain('\u202E');
+
+    // Many extra headers with long values keep EVERY header name visible (no 240-char outer truncation hiding later header names),
+    // while truncating each individual long value cleanly with `…`.
+    const manyHeadersDisplay = tier2PageDisplay({
+      row: MAINNET,
+      view: { spentLast24h: '0.000000', spentSinceStart: '0.000000', caps: { perCall: '0.100000', daily: '1.000000', total: '5.000000' } },
+      quote: { requestUrl: 'https://seller.example/v1/pay', resourceUrl: 'https://seller.example/v1/pay', amount: '10000', payTo: `0x${'3'.repeat(40)}`, protocolVersion: 2 },
+      method: 'POST',
+      body: { q: 'hello' },
+      headers: {
+        'x-hdr-1': 'a'.repeat(80),
+        'x-hdr-2': 'b'.repeat(80),
+        'x-hdr-3': 'c'.repeat(80),
+        'x-hdr-4': 'd'.repeat(80),
+        'x-hdr-5': 'e'.repeat(80),
+        'x-hdr-6': 'f'.repeat(80),
+      },
+      inputSha256: 'b'.repeat(64),
+      reasons: 'standard x402 endpoint (mandatory per-call approval)',
+    });
+    const manyRows = Object.fromEntries(manyHeadersDisplay.rows);
+    expect(manyRows['Extra headers (6)']).toBeDefined();
+    for (let i = 1; i <= 6; i += 1) {
+      expect(manyRows['Extra headers (6)']).toContain(`x-hdr-${i}: `);
+    }
+    expect(manyRows['Extra headers (6)']).toContain(`${'f'.repeat(63)}…`);
   });
 
   it('scrubs pay-signer child env to the minimal OS allowlist (stripping NODE_OPTIONS, API keys, proxies, and host secrets)', async () => {

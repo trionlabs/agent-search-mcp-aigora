@@ -408,7 +408,9 @@ export function createDirectContinuation({ bindings, store, getOwner, cryptoImpl
       checkOwner(context.ctx); return publicStatus(view, intent);
     });
   }
-  async function refreshTerms(raw) {
+  /** @param {any} raw @param {{ signal?: AbortSignal }} [options] */
+  async function refreshTerms(raw, options = undefined) {
+    const signal = options?.signal;
     return withIntent(raw, false, async context => {
       const { view, intent } = await load(context), nextBinding = trusted[intent.serviceKey];
       if (intent.signingStarted || view?.hasAuthorization || intent.retainedOutcome?.hasAuthorization) fail('reconciliation_required');
@@ -420,7 +422,7 @@ export function createDirectContinuation({ bindings, store, getOwner, cryptoImpl
         previousTerms: intent.binding, terms: nextBinding, businessInput: intent.input }, context.ctx);
       const updated = { ...intent, binding: structuredClone(nextBinding) };
       await context.write(updated);
-      const prepared = await buyer.prepare({ purchaseId: updated.purchaseId, serviceKey: updated.serviceKey, input: updated.input });
+      const prepared = await buyer.prepare({ purchaseId: updated.purchaseId, serviceKey: updated.serviceKey, input: updated.input, ...(signal ? { signal } : {}) });
       checkOwner(context.ctx); await context.write({ ...updated, phase: 'prepared' });
       return publicStatus(prepared, updated);
     });

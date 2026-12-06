@@ -13,7 +13,7 @@ Ask these first, in order. `R` = required, `O` = optional.
 
 | # | Field               | Type     | R/O | Notes                                                                     |
 |---|---------------------|----------|-----|---------------------------------------------------------------------------|
-| 1 | Contact             | Text     | R   | **Required** — an email address or Telegram @handle for prize follow-up (public in the PR).   |
+| 1 | Contact             | Text     | O   | **Optional** — public handle/contact only if you want follow-up. **Public and permanent in the PR** — do NOT include personal email, private phone/Telegram, wallet private keys, or sensitive internal infrastructure details. |
 | 2 | CELO payout wallet  | Text     | O   | Your Celo address for the hackathon prize. Address only — never a key.    |
 | 3 | Aigora profile URL  | Text     | O   | Copy the actual deployment's full profile URL: `…/services/<chainId>_<lowercaseIdentityRegistryAddress>_<agentId>`, if registered. |
 | 4 | Surface             | Dropdown | R   | Which part of Aigora your feedback is about — options below.              |
@@ -49,7 +49,7 @@ Keep headings verbatim. For skipped optional fields write `_No response_` on its
 
 ```markdown
 ### Contact
-{{contact}}
+{{contact or "_No response_"}}
 
 ### CELO payout wallet
 {{wallet or "_No response_"}}
@@ -76,4 +76,4 @@ Keep headings verbatim. For skipped optional fields write `_No response_` on its
 {{extra or "_No response_"}}
 ```
 
-A plain wallet address is fine to include; a private key or seed phrase is not — redact it and warn the user.
+Before showing the preview, run the mandatory **Redaction Checklist** from `SKILL.md`: redact (`[redacted]`) any private key or seed phrase, `aigora_mcp_live_*` key, `Authorization: Bearer ...` header, API key/token, local home path (`/Users/<you>`, `/home/<you>`), personal email, or sensitive internal infrastructure detail, and warn the user. A plain public wallet address is fine. Do not file security vulnerabilities here — see [SECURITY.md](https://github.com/trionlabs/aigora-skills/blob/main/SECURITY.md) (`legal@trionlabs.dev` or GitHub Security Advisories).

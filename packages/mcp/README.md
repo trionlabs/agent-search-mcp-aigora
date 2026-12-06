@@ -14,15 +14,18 @@ npx @aigora/mcp@latest init --client=all
 # Custom client / debugging — run the bridge directly:
 npx @aigora/mcp@latest run [--url https://…/mcp]
 
+# Validate any Celo USDC x402 endpoint (7 read-only checks; zero keys, zero signing, zero spend):
+npx @aigora/mcp@latest validate <url> [--method POST|GET] [--chain 42220|11142220] [--pay-to <0xAddress>] [--origin https://aigora.org] [--require-browser] [--json]
+
 # Opt-in local <= 5 USDC petty-cash burner wallet (human-only interactive TTY; defaults to celo-mainnet):
-npx -y @aigora/mcp@0.4.0 wallet init [--client claude-code|codex|openclaw] [--network celo-mainnet|celo-sepolia-rc] [--keystore auto|file]
-npx -y @aigora/mcp@0.4.0 wallet status
-npx -y @aigora/mcp@0.4.0 wallet log
-npx -y @aigora/mcp@0.4.0 wallet freeze
-npx -y @aigora/mcp@0.4.0 wallet unfreeze
-npx -y @aigora/mcp@0.4.0 wallet caps [--per-call U] [--daily U] [--total U] [--days N] [--renew]
-npx -y @aigora/mcp@0.4.0 wallet sweep --to <0xAddress> [--amount <usdc>]
-npx -y @aigora/mcp@0.4.0 wallet retire [--force]
+npx -y @aigora/mcp@0.4.2 wallet init [--client claude-code|codex|openclaw] [--network celo-mainnet|celo-sepolia-rc] [--keystore auto|file]
+npx -y @aigora/mcp@0.4.2 wallet status
+npx -y @aigora/mcp@0.4.2 wallet log
+npx -y @aigora/mcp@0.4.2 wallet freeze
+npx -y @aigora/mcp@0.4.2 wallet unfreeze
+npx -y @aigora/mcp@0.4.2 wallet caps [--per-call U] [--daily U] [--total U] [--days N] [--renew]
+npx -y @aigora/mcp@0.4.2 wallet sweep --to <0xAddress> [--amount <usdc>]
+npx -y @aigora/mcp@0.4.2 wallet retire [--force]
 ```
 
 **Supported paying clients vs read/intent-only clients:**
@@ -31,14 +34,14 @@ npx -y @aigora/mcp@0.4.0 wallet retire [--force]
 
 **Two-tier Celo x402 payment model (`Provisional AD-410`):**
 - **Tier 1 (`aigora_curated`):** reviewed Self-verified Aigora services supporting `aigora-private-get-v1` same-ID recovery and repeat auto-pay under your local caps after first human approval.
-- **Tier 2 (`standard_x402`):** any Celo USDC x402 v1/v2 endpoint (via direct `url` + `maxAmountUsdc` or non-curated catalog listing) — probe live price/network/tier first with `quote_service` (sends the specified HTTP request for direct URLs or catalog fallback endpoints without signing or spending; `readOnlyHint: false`, `destructiveHint` not guaranteed), then buy via `buy_service` with mandatory local `127.0.0.1` human approval on every call (never auto-pays, never writes to `approvals`, reports `payment: "seller_reported"` + `paymentVerified: false`).
+- **Tier 2 (`standard_x402`):** any Celo USDC x402 v1/v2 endpoint (via direct `url` + `maxAmountUsdc` or non-curated catalog listing) — probe live price/network/tier/payee first with `quote_service` (sends the specified HTTP request for direct URLs or catalog fallback endpoints without signing or spending; `readOnlyHint: false`, `destructiveHint` not guaranteed), then buy via `buy_service` with mandatory local `127.0.0.1` human approval on every call (shows an untruncated `Host` row up to 253 chars, `…` truncation markers, and any extra non-forbidden request headers; never auto-pays, never writes to `approvals`, reports `payment: "seller_reported"` + `paymentVerified: false`). For catalog Tier 2 lookups (`agentDocId` + `serviceDocId`), the local host independently verifies on-chain ERC-8004 registration (`ownerOf`/`tokenURI`/`getAgentWallet`) and `tokenURI` endpoint membership via Forno RPC, failing closed with `payee_mismatch` before unlock/approval if `quote.payTo !== (agentWallet ?? owner)`; direct URL calls remain clearly labeled `unverified (direct URL)`. Use `npx @aigora/mcp validate <url>` to run the 7 read-only seller compatibility checks (up to 2 unsigned probes + 1 `OPTIONS` preflight; `--require-browser` enforces strict AD-151 x402 v2 + browser CORS).
 
-`wallet init` defaults to `--client claude-code` and `--network celo-mainnet` (Celo Mainnet `42220`, matching the default production MCP endpoint `https://mcp.aigora.org/mcp`). Pass `--network celo-sepolia-rc` to create a Celo Sepolia RC (`11142220`) wallet instead (next-step commands include `--url https://aigora-rc-mcp-vfl5n4ujkq-ey.a.run.app/mcp`). Keep the burner balance `<= 5 USDC` and fund only what you are willing to spend; use `wallet sweep --to <0xAddress>` (native CELO gas or Mainnet CIP-64 USDC fee currency; prints pre-prompt `inFlightWarning` when authorizations are open, `status: "confirmed" | "submitted"`, `ledgerLogged`, and `txHash` on revert/timeout when available) to recover remaining USDC, `wallet caps` to adjust caps within v1 hard ceilings (`$0.10`/`$1`/`$5`, `1..7` days), or `wallet retire [--force]` (requires zero balance unless `--force`; clean zero-balance retire removes file/DPAPI keystores and archives `~/.aigora/pay`; `--force` archives while keeping the keystore with `keystorePreserved: true` for file/DPAPI or OS keychain until funds are swept/verified).
+`wallet init` defaults to `--client claude-code` and `--network celo-mainnet` (Celo Mainnet `42220`, matching the default production MCP endpoint `https://mcp.aigora.org/mcp`). Pass `--network celo-sepolia-rc` to create a Celo Sepolia RC (`11142220`) wallet instead (next-step commands include `--url https://aigora-rc-mcp-vfl5n4ujkq-ey.a.run.app/mcp`). Keep the burner balance `<= 5 USDC` and fund only what you are willing to spend; use `wallet sweep --to <0xAddress>` (strict EIP-55 checksum check on mixed-case addresses; native CELO gas or Mainnet CIP-64 USDC fee currency; prints checksummed recipient, amount, network, and any pre-prompt `inFlightWarning` before confirmation, plus `status: "confirmed" | "submitted"`, `ledgerLogged`, and `txHash` on revert/timeout when available) to recover remaining USDC, `wallet caps` to adjust caps within v1 hard ceilings (`$0.10`/`$1`/`$5`, `1..7` days), or `wallet retire [--force]` (verifies BOTH zero USDC and zero native CELO balances via raw `eth_getBalance` hex validation before prompting unless `--force`, failing closed on `rpc_unavailable` or `balance_nonzero`; clean zero-balance retire removes file/DPAPI keystores and archives `~/.aigora/pay`; `--force` warns on non-zero/unverified balances and archives while keeping the keystore with `keystorePreserved: true` for file/DPAPI or OS keychain until funds are swept/verified).
 
-For wallet-enabled setups, pin the exact release (`@aigora/mcp@0.4.0`) rather than `@latest` so key-handling code does not auto-update silently (if you previously ran `init --client=claude-code` or configured `@aigora/mcp@latest`, replace it with `@aigora/mcp@0.4.0` before restarting):
-- **Claude Code:** `claude mcp add --scope user aigora -- npx -y @aigora/mcp@0.4.0 run`
-- **Codex:** `codex mcp add aigora -- npx -y @aigora/mcp@0.4.0 run`, then add `tool_timeout_sec = 330` under the existing `[mcp_servers.aigora]` section in `~/.codex/config.toml` (do not add a duplicate table header).
-- **OpenClaw:** add `aigora` under `mcp.servers` in `~/.openclaw/openclaw.json` (`{ "aigora": { "command": "npx", "args": ["-y", "@aigora/mcp@0.4.0", "run"] } }`), then restart OpenClaw.
+For wallet-enabled setups, pin the exact release (`@aigora/mcp@0.4.2`) rather than `@latest` so key-handling code does not auto-update silently (if you previously ran `init --client=claude-code` or configured `@aigora/mcp@latest`, replace it with `@aigora/mcp@0.4.2` before restarting):
+- **Claude Code:** `claude mcp add --scope user aigora -- npx -y @aigora/mcp@0.4.2 run`
+- **Codex:** `codex mcp add aigora -- npx -y @aigora/mcp@0.4.2 run`, then add `tool_timeout_sec = 330` under the existing `[mcp_servers.aigora]` section in `~/.codex/config.toml` (do not add a duplicate table header).
+- **OpenClaw:** add `aigora` under `mcp.servers` in `~/.openclaw/openclaw.json` (`{ "aigora": { "command": "npx", "args": ["-y", "@aigora/mcp@0.4.2", "run"] } }`), then restart OpenClaw.
 
 All human wallet setup disclosures, terminal confirmations (`yes`; legacy `evet` is still accepted), and local `127.0.0.1` browser approval/passphrase screens are in English. Both OS keystores (macOS Keychain, Linux `secret-tool`, Windows DPAPI) and `--keystore file` unlock lazily on the first `buy_service` call (zero prompts at client startup) and retry cleanly on subsequent calls after refusal, cancel, timeout, wrong passphrase, or signer restart without restarting your client.
 
@@ -51,7 +54,7 @@ Environment:
 | `AIGORA_MCP_URL` | Server URL override (defaults to `https://mcp.aigora.org/mcp`; `--url` wins over both) |
 | `AIGORA_API_KEY` | Optional Tier-1 key — raises the read rate ceiling (PRD M6.5). Tx-intent tools need only a connected wallet, never a key. |
 
-`init` preserves existing servers and atomically adds or updates only the `aigora` entry, keeping any `env`, pinned `@aigora/mcp@x.y.z` package version, and custom `--url` override you already configured (and automatically pinning `@aigora/mcp@0.4.0` when a local wallet exists). Existing hosted HTTP/SSE `aigora` entries and invalid JSON are refused and never overwritten. Tier 0 needs no key; add `env.AIGORA_API_KEY` to the entry only when using a real Tier-1 key.
+`init` preserves existing servers and atomically adds or updates only the `aigora` entry, keeping any `env`, pinned `@aigora/mcp@x.y.z` package version, and custom `--url` override you already configured (and automatically pinning `@aigora/mcp@0.4.2` when a local wallet exists). Existing hosted HTTP/SSE `aigora` entries and invalid JSON are refused and never overwritten. Tier 0 needs no key; add `env.AIGORA_API_KEY` to the entry only when using a real Tier-1 key.
 
 For Claude Code, `init` uses top-level `mcpServers` in `~/.claude.json`, the default
 [user configuration](https://code.claude.com/docs/en/mcp#mcp-installation-scopes). It retains unrelated
@@ -111,4 +114,4 @@ integrity values and checks that `release/<version>.json` records them and the b
 Full release verification and integration roundtrips require a full workspace checkout with the web
 snippets and local MCP server present. The public `github.com/trionlabs/agent-search-mcp-aigora`
 repository is the open-source home of this package; publishing requires repository and npm maintainer
-permissions. See [`RELEASE_NOTES.md`](RELEASE_NOTES.md) for the `0.4.0` universal Celo x402, unified host bridge, and wallet lifecycle notes.
+permissions. See [`RELEASE_NOTES.md`](RELEASE_NOTES.md) for the `0.4.2` wallet-safety, cancellation, hostname-consent, validator, Tier 2 catalog on-chain `payTo` verification, universal Celo x402, unified host bridge, and wallet lifecycle notes.
