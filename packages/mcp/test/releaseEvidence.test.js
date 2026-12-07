@@ -17,13 +17,15 @@ it('the release evidence binds the published default MCP URL and preserves histo
     const rec = await read(`../release/${historical}.json`);
     expect(rec.package).toBe(`@aigora/mcp@${historical}`);
   }
-  for (const publishedVer of ['0.2.1', '0.3.0', '0.3.1']) {
+  for (const publishedVer of ['0.2.1', '0.3.0', '0.3.1', '0.4.2']) {
     const rec = await read(`../release/${publishedVer}.json`);
     expect(rec.status).toBe('published');
     expect(rec.publish_method).toBe('owner-2fa-no-provenance');
   }
   const published031 = await read('../release/0.3.1.json');
   expect(published031.published_at).toBe('2026-12-05T10:51:44.370Z');
+  const published042 = await read('../release/0.4.2.json');
+  expect(published042.published_at).toBe('2026-12-06T22:31:30.082Z');
   for (const candidateVer of ['0.3.2', '0.4.0', '0.4.1']) {
     const rec = await read(`../release/${candidateVer}.json`);
     expect(rec).toMatchObject({
@@ -35,7 +37,9 @@ it('the release evidence binds the published default MCP URL and preserves histo
 
   const evidence = await read(`../release/${pkg.version}.json`);
   expect(evidence.package).toBe('@aigora/mcp@0.4.2');
-  expect(evidence.status).toBe('candidate');
+  expect(evidence.status).toBe('published');
+  expect(evidence.publish_method).toBe('owner-2fa-no-provenance');
+  expect(evidence.published_at).toBe('2026-12-06T22:31:30.082Z');
   expect(evidence.runtime_dependencies).toBe(0);
   expect(evidence.unpacked_bytes).toBeLessThan(3_000_000);
   expect(evidence.default_mcp_url).toBe('https://mcp.aigora.org/mcp');

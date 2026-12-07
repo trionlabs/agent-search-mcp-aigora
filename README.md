@@ -110,7 +110,7 @@ openclaw mcp add aigora --command npx --arg @aigora/mcp@latest --arg run
 
 ## Development & reproducible release verification
 
-`@aigora/mcp@0.4.2` builds deterministically under Node `24.21.0` (`packages/mcp/release/0.4.2.json`; earlier releases `0.1.0`, `0.1.2`, `0.2.1`, `0.3.0`, and `0.3.1` were published via `owner-2fa-no-provenance`, and unpublished `0.3.2`, `0.4.0`, and `0.4.1` candidates were folded into `0.4.2`). Automated CI and release workflows enforce `npm audit --audit-level=high`, while manual pre-release verification checks `npm audit --audit-level=low` (`0` vulnerabilities). Reproducing the exact `0.4.2` tarball integrity (with 100% `checkJs` typechecking across `sdk`, `pay`, and `mcp`) requires installing all three workspace lockfiles under Node `24.21.0`:
+`@aigora/mcp@0.4.2` builds deterministically under Node `24.21.0` (`packages/mcp/release/0.4.2.json`) and — like `0.1.0`, `0.1.2`, `0.2.1`, `0.3.0`, and `0.3.1` — was published from the maintainer's machine with npm 2FA (`owner-2fa-no-provenance`, without SLSA provenance; unpublished `0.3.2`, `0.4.0`, and `0.4.1` candidates were folded into `0.4.2`, and `0.4.3+` targets `.github/workflows/release.yml` npm OIDC trusted publishing with SLSA `--provenance`). Automated CI and release workflows enforce `npm audit --audit-level=high`, while manual pre-release verification checks `npm audit --audit-level=low` (`0` vulnerabilities). Reproducing the exact `0.4.2` tarball integrity (with 100% `checkJs` typechecking across `sdk`, `pay`, and `mcp`) requires installing all three workspace lockfiles under Node `24.21.0`:
 
 ```bash
 npm --prefix packages/sdk ci --ignore-scripts
