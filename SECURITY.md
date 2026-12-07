@@ -89,8 +89,8 @@ on hot `-journal` recovery).
   versions in `dist/THIRD_PARTY_LICENSES.txt`; all three workspace packages (`packages/{sdk,pay,mcp}`) pass 100%
   `checkJs` typechecking (`npm run typecheck`), automated CI and release workflows enforce `npm audit --audit-level=high`
   plus `packages/mcp/dist` drift guards, manual pre-release verification checks `npm audit --audit-level=low` (`0`
-  vulnerabilities), and `0.3.2+` targets OIDC `--provenance` with `slsa.dev/provenance` unconditionally required on
-  readback (`0.1.0`, `0.1.2`, `0.2.1`, `0.3.0`, and `0.3.1` were published via owner 2FA without provenance).
+  vulnerabilities), and `0.4.3+` targets OIDC `--provenance` with `slsa.dev/provenance` unconditionally required on
+  readback (`0.1.0`, `0.1.2`, `0.2.1`, `0.3.0`, `0.3.1`, and `0.4.2` were published via owner 2FA without provenance).
 
 Please include exact OS, Node version, and repro steps when reporting any keystore, signer-isolation, spend-cap,
 plugin-distribution, or bridge vulnerability via GitHub Security Advisories or `legal@trionlabs.dev`.
