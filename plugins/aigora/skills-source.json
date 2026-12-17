@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "repository": "https://github.com/trionlabs/aigora-skills",
-  "commit": "65c4ae0d3bfd16a1cf903ef8b9c79c842320f9e9",
+  "commit": "d922a6b90b96bbd87df0d972ef2a42d9d76e0799",
   "files": [
     {
       "path": "skills/aigora-feedback/SKILL.md",
