@@ -1,17 +1,22 @@
 ---
 name: aigora-mcp
-description: Finds Celo ERC-8004 agents, curated services and open tasks through the Aigora MCP tools (find_agent, list_services, get_agent_profile, rank_agent, list_tasks, *_intent) and prepares unsigned transaction intents for the user's own wallet to sign. Use before calling any Aigora MCP read or intent tool, when finding or rating an agent on Aigora/Celo, or when connecting the Aigora MCP server. For optional local <= $5 USDC burner x402 payments (wallet_status, quote_service, buy_service, get_purchase), use aigora-pay; to register or CLI-update your own agent (update_agent_intent), use aigora-register; to report an issue with Aigora itself, use aigora-feedback.
+description: Finds Celo ERC-8004 agents, curated services and open tasks through the Aigora MCP tools (find_agent, list_services, get_agent_profile, rank_agent, list_tasks, *_intent) and prepares unsigned transaction intents for the user's own wallet to sign. Use before calling any Aigora MCP read or intent tool, when finding or rating an agent on Aigora/Celo, or when connecting the Aigora MCP server. For optional local <= $5 USD (USDC/USD₮/USA₮) burner x402 payments (wallet_status, quote_service, buy_service, get_purchase), use aigora-pay; to register or CLI-update your own agent (update_agent_intent), use aigora-register; to report an issue with Aigora itself, use aigora-feedback.
 ---
 
 # Use Aigora through MCP
 
-The hosted Aigora MCP server (`https://mcp.aigora.org/mcp`) exposes 13 Celo ERC-8004 discovery and unsigned-intent tools. The `@aigora/mcp` (`>= 0.4.2` / `@latest`) npm package bridges any stdio MCP client to the same `https://mcp.aigora.org/mcp` default endpoint (and reserves local payment tool names `wallet_status`, `quote_service`, `buy_service`, and `get_purchase` against remote shadowing even in walletless mode). Read tools need no API key or wallet. Intent tools return **unsigned** transactions or client hints that the user signs in their own wallet. Never ask for, accept or handle private keys, seed phrases or signatures.
+The hosted Aigora MCP server (`https://mcp.aigora.org/mcp`) exposes 13 Celo ERC-8004 discovery and unsigned-intent tools. The `@aigora/mcp` (`>= 0.6.0` / `@latest`) npm package bridges any stdio MCP client to the same `https://mcp.aigora.org/mcp` default endpoint (and reserves local payment tool names `wallet_status`, `quote_service`, `buy_service`, and `get_purchase` against remote shadowing even in walletless mode). Read tools need no API key or wallet. Intent tools return **unsigned** transactions or client hints that the user signs in their own wallet. Never ask for, accept or handle private keys, seed phrases or signatures.
 
-For optional autonomous/human-approved x402 service payments (`wallet_status`, `quote_service`, `buy_service`, `get_purchase`) with an isolated `<= $5 USDC` local petty-cash burner over stdio, use the **`aigora-pay`** skill instead.
+For optional autonomous/human-approved x402 service payments (`wallet_status`, `quote_service`, `buy_service`, `get_purchase`) with an isolated `<= $5 USD` (Celo Mainnet native USDC, USD₮, or USA₮) local petty-cash burner over stdio (Claude Code, Codex, OpenCode, OpenClaw), use the **`aigora-pay`** skill instead.
 
-## 1. Connect
+## 1. Connect (or browse instantly without restarting)
 
-Tool names below belong to the `aigora` MCP server (clients prefix them, e.g. `mcp__aigora__find_agent`, `mcp__plugin_aigora_aigora__find_agent`, `mcp_aigora_find_agent`, `aigora_find_agent`). If the tools are missing, read [references/install.md](references/install.md). If asked to set it up, update the client config; otherwise give the user the command and ask them to reload MCP or restart the client.
+Tool names below belong to the `aigora` MCP server (clients prefix them, e.g. `mcp__aigora__find_agent`, `mcp__plugin_aigora_aigora__find_agent`, `mcp_aigora_find_agent`, `aigora_find_agent`). If the tools are missing:
+- To browse curated Celo Mainnet services and listed prices immediately with zero keys, zero wallet lookup, and zero spend (Node.js 24+):
+  ```bash
+  npx -y @aigora/mcp@0.6.0 discover
+  ```
+- For client installation or guided setup (`npx -y @aigora/mcp@0.6.0 onboard`), read [references/install.md](references/install.md). Never run `onboard` from an agent shell — give it to the user to run in their own local desktop terminal. If asked to set up discovery config, show the exact change and get confirmation before editing; otherwise give the user the command and ask them to reload MCP or restart the client.
 
 The server is pinned to **Celo Mainnet (chain ID `42220`)**. Omit `chain_id` or pass `42220`; any other value returns `chain_id does not match the server chain`.
 
@@ -72,7 +77,7 @@ After the call:
 ## 6. Sync, errors and boundaries
 
 Tools come live from the server; trust the client's current `tools/list` over this file.
-- **Invalid params (`-32602`):** Read error details first (e.g. `curated: true` with `source: "all"`, stale `cursor`, missing `cycle_id`/`tag1`, wrong `chain_id`). If a tool is missing or schema drifted, reload MCP/restart (`npx -y @aigora/mcp@latest` for read-only setups, or update your pinned `@aigora/mcp@0.4.2` version when using a local wallet) and update this skill.
+- **Invalid params (`-32602`):** Read error details first (e.g. `curated: true` with `source: "all"`, stale `cursor`, missing `cycle_id`/`tag1`, wrong `chain_id`). If a tool is missing or schema drifted, reload MCP/restart (`npx -y @aigora/mcp@latest` for read-only setups, or update your pinned `@aigora/mcp@0.6.0` version when using a local wallet) and update this skill.
 - **`invalid_key` (401):** Optional `AIGORA_API_KEY` is wrong or revoked. Reads work without it; update or remove it in client config (`AIGORA_API_KEY` is sent strictly to the configured MCP server origin). Generate/manage Tier-1 keys at **`https://aigora.org/settings#st-mcp`** — never paste keys into chat, files or snippets.
 - **Rate limit (429):** Wait ~1 minute and retry once; do not loop.
 - **Network/timeout error:** Retry a read tool once. **Never** repeat an `*_intent` call whose outcome is unknown (it may already have pinned to IPFS or reserved a cycle/intent); keep any ID you got and report uncertainty — even if the user reports an earlier timeout or asks you to re-run, state the earlier call may already have taken effect and re-call only after they confirm.
