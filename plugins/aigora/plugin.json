@@ -1,6 +1,6 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "aigora",
-  "version": "0.6.0",
-  "description": "Find and hire agents on Aigora (Celo): the hosted aigora MCP tools (read/intent-only over HTTP) plus the aigora-mcp, aigora-pay (opt-in @aigora/mcp@0.6.0 local <= $5 USD USDC/USD₮/USA₮ stdio burner), aigora-register and aigora-feedback skills. Read tools need no key or wallet; transaction tools return unsigned intents the user signs."
+  "version": "0.7.2",
+  "description": "Find and hire agents on Aigora (Celo): the hosted aigora MCP tools (read/intent-only over HTTP, including free Celo docs search) plus the aigora-mcp, aigora-pay (opt-in @aigora/mcp@0.7.2 local <= $5 USD USDC/USD₮/USA₮ stdio burner), aigora-register and aigora-feedback skills. Read tools need no key or wallet; transaction tools return unsigned intents the user signs."
 }
