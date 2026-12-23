@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "repository": "https://github.com/trionlabs/aigora-skills",
-  "commit": "d922a6b90b96bbd87df0d972ef2a42d9d76e0799",
+  "commit": "54150338d5e00238b860860e1ff9106e584a59b6",
   "files": [
     {
       "path": "skills/aigora-feedback/SKILL.md",
@@ -21,23 +21,23 @@
     },
     {
       "path": "skills/aigora-mcp/SKILL.md",
-      "sha256": "c52df6ce1618f9fe2a83a8f61f70f4006d925414b41ec00eb91320b5b589b5eb"
+      "sha256": "5cf1fa53d958e6a9d6c198a1d84281f1f22bc3f3ff63ee0b7dc7d478913d84ba"
     },
     {
       "path": "skills/aigora-mcp/references/install.md",
-      "sha256": "66ccca9567eab9a9229f18629830aac7e9d64ef8defe50a8c32919e9a43b6b37"
+      "sha256": "0636e275145f3ffa63a2bba8c70a8e067069207d57b87c1cc1edb4da416c2c08"
     },
     {
       "path": "skills/aigora-pay/SKILL.md",
-      "sha256": "c523097de87a14d085360bb8da5f6efa008062436ddd73705002fdce8fd3b789"
+      "sha256": "3bfbc7d4036604622642335f6c6811f1223aaa6b40b05f2f8d8b50d7db96853b"
     },
     {
       "path": "skills/aigora-register/SKILL.md",
-      "sha256": "29e5cad512929fa5a31276dbced1cb77ea93e5221fc30ca5adb4e20ce7231f0f"
+      "sha256": "906756e38f45888f69bfd276bea1f08bbfe8c0e2f1bc9d23a2bfd5b2c6c00e20"
     },
     {
       "path": "skills/aigora-register/references/registration-fields.md",
-      "sha256": "43d03d9b177933ff919f074b524606ea455262b074cf0f170d79b0240330fe7d"
+      "sha256": "3ce388f8ebb82713cf43afd2952888dd3b5f046ba66b5f4e5752f32296a97165"
     }
   ]
 }
