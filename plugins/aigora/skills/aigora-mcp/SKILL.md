@@ -5,7 +5,7 @@ description: Use when connecting Aigora MCP or calling its discovery or intent t
 
 # Use Aigora through MCP
 
-The hosted Aigora MCP server (`https://mcp.aigora.org/mcp`) exposes Celo ERC-8004 discovery and unsigned-intent tools, plus free Celo docs search from [Celo Build](https://celobuild.aigora.org). The `@aigora/mcp` (`>= 0.7.2` / `@latest`) npm package bridges any stdio MCP client to the same `https://mcp.aigora.org/mcp` default endpoint (and reserves local payment tool names `wallet_status`, `quote_service`, `buy_service`, and `get_purchase` against remote shadowing even in walletless mode). Read tools need no API key or wallet. Intent tools return **unsigned** transactions or client hints that the user signs in their own wallet. Never ask for, accept or handle private keys, seed phrases or signatures.
+The hosted Aigora MCP server (`https://mcp.aigora.org/mcp`) exposes Celo ERC-8004 discovery and unsigned-intent tools, plus free Celo docs search from [Celo Build](https://celobuild.aigora.org). The `@aigora/mcp` (`>= 0.7.3` / `@latest`) npm package bridges any stdio MCP client to the same `https://mcp.aigora.org/mcp` default endpoint (and reserves local payment tool names `wallet_status`, `quote_service`, `buy_service`, and `get_purchase` against remote shadowing even in walletless mode). Read tools need no API key or wallet. Intent tools return **unsigned** transactions or client hints that the user signs in their own wallet. Never ask for, accept or handle private keys, seed phrases or signatures.
 
 For optional x402 service payments (`wallet_status`, `quote_service`, `buy_service`, `get_purchase`) from a local `<= $5 USD` wallet (Celo Mainnet native USDC, USD₮, or USA₮) in Claude Code, Codex, OpenCode, OpenClaw or Antigravity, use the **`aigora-pay`** skill instead. New wallets pay reviewed Aigora services automatically within limits; that skill explains this before setup.
 
@@ -14,9 +14,9 @@ For optional x402 service payments (`wallet_status`, `quote_service`, `buy_servi
 Tool names below belong to the `aigora` MCP server (clients prefix them, e.g. `mcp__aigora__find_agent`, `mcp__plugin_aigora_aigora__find_agent`, `mcp_aigora_find_agent`, `aigora_find_agent`). If the tools are missing:
 - To browse curated Celo Mainnet services and listed prices immediately with zero keys, zero wallet lookup, and zero spend (Node.js 24+):
   ```bash
-  npx -y @aigora/mcp@0.7.2 discover
+  npx -y @aigora/mcp@0.7.3 discover
   ```
-- For client installation or guided setup (`npx -y @aigora/mcp@0.7.2 onboard`), read [references/install.md](references/install.md). Never run `onboard` from an agent shell — give it to the user to run in their own local desktop terminal. If asked to set up discovery config, show the exact change and get confirmation before editing; otherwise give the user the command and ask them to reload MCP or restart the client.
+- For client installation or guided setup (`npx -y @aigora/mcp@0.7.3 onboard`), read [references/install.md](references/install.md). Never run `onboard` from an agent shell — give it to the user to run in their own local desktop terminal. If asked to set up discovery config, show the exact change and get confirmation before editing; otherwise give the user the command and ask them to reload MCP or restart the client.
 
 The default hosted server targets **Celo Mainnet (chain ID `42220`)**. Pass `chain_id: 42220` where required. Check `tools/list` for the connected server's tools and required fields.
 
@@ -82,7 +82,7 @@ After the call:
 ## 6. Sync, errors and boundaries
 
 Tools come live from the server; trust the client's current `tools/list` over this file.
-- **Invalid params (`-32602`):** Read error details first (e.g. `curated: true` with `source: "all"`, stale `cursor`, missing `cycle_id`/`tag1`, wrong `chain_id`). If a tool is missing or schema drifted, reload MCP/restart (`npx -y @aigora/mcp@latest` for read-only setups, or update your pinned `@aigora/mcp@0.7.2` version when using a local wallet) and update this skill.
+- **Invalid params (`-32602`):** Read error details first (e.g. `curated: true` with `source: "all"`, stale `cursor`, missing `cycle_id`/`tag1`, wrong `chain_id`). If a tool is missing or schema drifted, reload MCP/restart (`npx -y @aigora/mcp@latest` for read-only setups, or update your pinned `@aigora/mcp@0.7.3` version when using a local wallet) and update this skill.
 - **`invalid_key` (401):** Optional `AIGORA_API_KEY` is wrong or revoked. Reads work without it; update or remove it in client config (`AIGORA_API_KEY` is sent strictly to the configured MCP server origin). Generate/manage Tier-1 keys at **`https://aigora.org/settings#st-mcp`** — never paste keys into chat, files or snippets.
 - **Rate limit (429):** Wait ~1 minute and retry once; do not loop.
 - **Network/timeout error:** Retry a read tool once. **Never** repeat an `*_intent` call whose outcome is unknown (it may already have pinned to IPFS or reserved a cycle/intent); keep any ID you got and report uncertainty — even if the user reports an earlier timeout or asks you to re-run, state the earlier call may already have taken effect and re-call only after they confirm.
