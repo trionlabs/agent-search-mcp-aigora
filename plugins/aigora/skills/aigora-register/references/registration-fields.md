@@ -62,7 +62,7 @@ Enabling **Accepts x402 payments** emits top-level `x402Support: true`. It requi
 
 **MCP.** Before minting, `payTo` must match `owner_wallet`. Finalization and updates use live `getAgentWallet`, falling back to `ownerOf` only on the zero address. A failed read blocks the check. Report `x402_preflight_failed` or `x402_probe_unavailable` and stop. A successful CLI probe can still return `browser_runnable: false`. Explain any CORS or browser USDC warning before proceeding. A valid `extensions.bazaar` input schema helps buyers fill in requests. Missing Bazaar is a warning, malformed Bazaar blocks the probe.
 
-Operators can run `npx -y @aigora/mcp@0.7.2 validate <url>` in their own terminal for an unpaid compatibility check. The selected deployment's live checks still apply.
+Operators can run `npx -y @aigora/mcp@0.7.3 validate <url>` in their own terminal for an unpaid compatibility check. The selected deployment's live checks still apply.
 
 ### Operator responsibilities
 
