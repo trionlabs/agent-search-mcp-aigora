@@ -4,7 +4,7 @@ The new installation source is [trionlabs/agent-search-mcp-aigora](https://githu
 
 Use the [bundled installation guide](plugins/aigora/skills/aigora-mcp/references/install.md) for client commands. The guide and bundled skills follow the [recorded provenance manifest and file hashes](plugins/aigora/skills-source.json).
 
-The [Codex manifest](plugins/aigora/plugin.json) and [Claude Code manifest](plugins/aigora/.claude-plugin/plugin.json) state this home's plugin version (`0.7.4`, aligned with `@aigora/mcp@0.7.4` features). Each home has its own version line; the legacy plugin and the mirrored npm bridge under `packages/mcp/` (currently retaining the `0.4.2` tarball verification snapshot until the next npm package sync) may have different versions.
+The [Codex manifest](plugins/aigora/plugin.json) and [Claude Code manifest](plugins/aigora/.claude-plugin/plugin.json) state this home's plugin version (`0.7.4`, aligned with `@aigora/mcp@0.7.4` features). Each home has its own version line; the legacy plugin and the mirrored npm bridge under `packages/mcp/` (synced to the `0.7.4` tarball verification snapshot) may have different versions.
 
 ## Existing users keep their source
 
