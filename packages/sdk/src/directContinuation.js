@@ -1,7 +1,7 @@
 // Private client continuation, composed over the ONE direct HTTP buyer.
 // Constructor capabilities are trusted host code, never MCP/model tool arguments.
 import { createDirectBuyer } from './directBuyer.js';
-import { encodeDirectOperationInput, splitExcerptQualifiers } from './directOperations.js';
+import { encodeDirectOperationInput, projectDirectResult, splitExcerptQualifiers } from './directOperations.js';
 import { canonicalDirectData, directData, directDigest, dataBytes } from './directConsumerData.js';
 
 const fail = code => { throw new Error(code); };
@@ -77,43 +77,38 @@ function paymentTerms(view, intent, nowMs) {
     expiresAt: terms.expiresAt, resultRetentionSeconds: terms.resultRetentionSeconds };
 }
 
-const resultFields = {
-  extract: ['url', 'final_url', 'title', 'markdown', 'fetched_at', 'truncated', 'status_code', 'engine'],
-  extract_json: ['result', 'sources', 'evidence', 'warnings', 'provider', 'usage'],
-  x_search: ['items', 'fetched_at', 'cache_age_seconds', 'missing_fields'],
-  x_user_posts: ['items', 'fetched_at', 'cache_age_seconds', 'missing_fields'],
-  tube_summary: ['video', 'source_language', 'language', 'summary', 'key_points', 'evidence', 'limitations', 'source_hash', 'provider', 'fetched_at'],
-  site_brief: ['result', 'sources', 'evidence', 'missing', 'partial', 'unavailable_pages', 'warnings', 'fetched_at'],
-  celo: ['network', 'tx_hash', 'status', 'from', 'to', 'value_atomic', 'block', 'finality', 'decoded_call', 'token_transfers', 'transfer_coverage', 'fee', 'failure', 'sources', 'warnings', 'explanation', 'observed_at'],
-};
-function resultProjection(view, intent, target) {
-  const source = directData(view.result, 1024 * 1024, 24);
-  // Keep v2's provider authority before potentially truncated content. Legacy
-  // projections retain their original fields; the human approves this exact view.
-  const fields = intent.binding.service === 'extract' && intent.binding.version === '2'
-    ? ['source_authority', 'engine', ...resultFields.extract] : resultFields[intent.binding.service];
-  const selected = Object.fromEntries(fields.filter(key => Object.hasOwn(source, key)).map(key => [key, source[key]]));
+const DEFAULT_MAX_ENVELOPE_BYTES = 8192;
+const MAX_ALLOWED_ENVELOPE_BYTES = 262_144;
+
+function resultProjection(view, intent, target, maxBytes = DEFAULT_MAX_ENVELOPE_BYTES, allowOversizedFallback = false) {
+  const selected = projectDirectResult(intent.binding.service, intent.binding.version, view.result);
   const envelope = { version: 1, trust: 'untrusted_provider_data', target, purchaseId: intent.purchaseId,
     operation: intent.binding.service, serviceVersion: intent.binding.version,
     format: 'json_excerpt', content: '', truncated: false };
   // Bound the WHOLE envelope, including both levels of JSON escaping. A raw
   // prefix can cut off a source warning or freshness/finality qualifier.
-  if (dataBytes(envelope) > 8192) fail('target_unavailable');
+  if (dataBytes(envelope) > maxBytes) fail('target_unavailable');
   const complete = { ...envelope, content: JSON.stringify(selected) };
-  if (dataBytes(complete) <= 8192) return complete;
+  if (dataBytes(complete) <= maxBytes) return complete;
   const { qualifiers, excerptSource: excerpt } = splitExcerptQualifiers(intent.binding.service, selected);
   const bounded = length => {
     // Never split a UTF-16 surrogate pair while choosing the UTF-8/escaped cap.
     const end = length > 0 && /[\uD800-\uDBFF]/.test(excerpt[length - 1]) && /[\uDC00-\uDFFF]/.test(excerpt[length] ?? '') ? length - 1 : length;
     return { ...envelope, truncated: true, content: JSON.stringify({ qualifiers, excerpt: excerpt.slice(0, end) }) };
   };
-  if (dataBytes(bounded(0)) > 8192) fail('result_unavailable');
-  let low = 0, high = Math.min(excerpt.length, 8192);
+  const oversizedFallback = () => {
+    if (!allowOversizedFallback) fail('result_unavailable');
+    const minimal = { ...envelope, truncated: true, qualifiersOmitted: true, content: JSON.stringify({ qualifiersOmitted: true }) };
+    if (dataBytes(minimal) > maxBytes) fail('target_unavailable');
+    return minimal;
+  };
+  if (dataBytes(bounded(0)) > maxBytes) return oversizedFallback();
+  let low = 0, high = Math.min(excerpt.length, maxBytes);
   while (low < high) {
     const middle = Math.ceil((low + high) / 2);
-    if (dataBytes(bounded(middle)) <= 8192) low = middle; else high = middle - 1;
+    if (dataBytes(bounded(middle)) <= maxBytes) low = middle; else high = middle - 1;
   }
-  if (!low) fail('result_unavailable');
+  if (!low) return oversizedFallback();
   return bounded(low);
 }
 
@@ -124,9 +119,14 @@ function resultProjection(view, intent, target) {
 export function createDirectContinuation({ bindings, store, getOwner, cryptoImpl, fetchImpl, now = Date.now,
   revalidate = undefined, confirm = undefined, createSigner = undefined, checkFunding = undefined,
   getResultTarget = undefined, readAuthorization = undefined, intentScope = undefined, disclosureRequestId = undefined,
-  requireContentVersion = false, checkConsentCurrent = undefined }) {
+  requireContentVersion = false, checkConsentCurrent = undefined, maxEnvelopeBytes = DEFAULT_MAX_ENVELOPE_BYTES,
+  allowOversizedFallback = false, beforeConsumeDisclosure = undefined }) {
   if (!store?.storage || typeof store?.locks?.request !== 'function'
     || typeof store?.readIntent !== 'function' || typeof store?.compareAndSwapIntent !== 'function') fail('storage_unavailable');
+  if (!Number.isSafeInteger(maxEnvelopeBytes) || maxEnvelopeBytes < DEFAULT_MAX_ENVELOPE_BYTES
+    || maxEnvelopeBytes > MAX_ALLOWED_ENVELOPE_BYTES) fail('invalid_input');
+  if (typeof allowOversizedFallback !== 'boolean') fail('invalid_input');
+  if (beforeConsumeDisclosure !== undefined && typeof beforeConsumeDisclosure !== 'function') fail('invalid_input');
   const trusted = directData(bindings, 256 * 1024, 24);
   if (intentScope !== undefined && (typeof intentScope !== 'string'
     || !/^[\w.:-]{1,128}$/.test(intentScope))) fail('invalid_input');
@@ -267,7 +267,7 @@ export function createDirectContinuation({ bindings, store, getOwner, cryptoImpl
           checkOwner(context.ctx);
           let currentProjectionHash = null;
           if (target === saved.target) {
-            try { currentProjectionHash = await directDigest(canonicalDirectData(resultProjection(view, intent, target)), cryptoImpl); }
+            try { currentProjectionHash = await directDigest(canonicalDirectData(resultProjection(view, intent, target, maxEnvelopeBytes, allowOversizedFallback)), cryptoImpl); }
             catch (error) { if (error?.message !== 'result_unavailable') throw error; }
           }
           // A former truncated projection may no longer qualify for sharing.
@@ -471,7 +471,7 @@ export function createDirectContinuation({ bindings, store, getOwner, cryptoImpl
       const readTarget = () => hostRead(signal => getResultTarget({ signal }), 4000, 'target_unavailable');
       const target = await readTarget(); checkOwner(context.ctx);
       if (typeof target !== 'string' || !target || target.length > 256) fail('target_unavailable');
-      const projection = resultProjection(view, intent, target);
+      const projection = resultProjection(view, intent, target, maxEnvelopeBytes, allowOversizedFallback);
       const projectionHash = await directDigest(canonicalDirectData(projection), cryptoImpl);
       await approve({ kind: 'disclosure', purchaseId: intent.purchaseId, target, projectionHash, projection }, context.ctx);
       if (await readTarget() !== target) fail('target_unavailable');
@@ -480,7 +480,30 @@ export function createDirectContinuation({ bindings, store, getOwner, cryptoImpl
       checkOwner(context.ctx);
       if (!fresh?.result || fresh.state !== 'delivered'
         || now() >= fresh.resultExpiresAt * 1000
-        || await directDigest(canonicalDirectData(resultProjection(fresh, intent, target)), cryptoImpl) !== projectionHash) fail('result_unavailable');
+        || await directDigest(canonicalDirectData(resultProjection(fresh, intent, target, maxEnvelopeBytes, allowOversizedFallback)), cryptoImpl) !== projectionHash) fail('result_unavailable');
+      const qualifiersOmitted = 'qualifiersOmitted' in projection && projection.qualifiersOmitted === true;
+      if (typeof beforeConsumeDisclosure === 'function') {
+        let persisted = false;
+        try {
+          persisted = await beforeConsumeDisclosure({
+            purchaseId: intent.purchaseId,
+            binding: structuredClone(intent.binding),
+            view: structuredClone(fresh),
+            target,
+            projection: structuredClone(projection),
+          }) === true;
+        } catch {
+          persisted = false;
+        }
+        if (await readTarget() !== target) fail('target_unavailable');
+        checkOwner(context.ctx);
+        if (now() >= fresh.resultExpiresAt * 1000) fail('result_unavailable');
+        // Authoritative host pre-consume gate: the host either durably persisted the full result
+        // or verified that the complete final wire response fits inline without truncation.
+        if (!persisted) fail('result_unavailable');
+      } else if (qualifiersOmitted) {
+        fail('result_unavailable');
+      }
       const current = await context.refresh();
       // Keep exactly the approved bounded projection in the same durable commit
       // as consumption. A host crash cannot require new consent or lose the

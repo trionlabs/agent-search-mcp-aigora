@@ -1,6 +1,7 @@
 // Pure policy core (spine AD-1, AD-4, AD-5, AD-9, AD-16): policy parse, decide(), alias,
 // fingerprint and money. No I/O: the ledger hands in the policy bytes and its state.
 import { createHash } from 'node:crypto';
+import { rowAsset } from './chain.js';
 import { APPROVALS_END_WITH_WINDOW, BURST, CAPS, DAY_WINDOW_MS, ON_PRICE_MISMATCH, ON_WINDOW_END } from './config.js';
 
 const fail = code => { throw Object.assign(new Error(code), { code }); };
@@ -10,6 +11,9 @@ const ADDRESS = /^0x[0-9a-f]{40}$/;
 const ZERO_ADDRESS = `0x${'0'.repeat(40)}`;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const POLICY_KEYS = ['version', 'network', 'chainId', 'wallet', 'walletEpoch', 'mainWallet', 'caps', 'validFromMs', 'validUntilMs', 'burst', 'keychain'];
+const POLICY_KEYS_V2 = [...POLICY_KEYS, 'tier2Policy', 'tier3Enabled', 'approvalMode'];
+const TIER2_POLICIES = ['model_confirm', 'allowlist'];
+const APPROVAL_MODES = ['auto', 'browser'];
 const CAP_KEYS = ['perCallAtomic', 'dailyAtomic', 'totalAtomic'];
 const ASK_KINDS = ['terms_refresh', 'buy_again', 'disclosure'];
 const TERMS = ['agentId', 'service', 'version', 'origin', 'chainId', 'asset', 'payTo', 'amount'];
@@ -36,6 +40,15 @@ export function listedPriceAtomic(price) {
   return ATOMIC.test(atomic) ? atomic : null;
 }
 
+/** Effective 3-tier governance settings (defaults apply to v1 policies without explicit v2 fields). */
+export function policyGovernance(p) {
+  return {
+    tier2Policy: TIER2_POLICIES.includes(p?.tier2Policy) ? p.tier2Policy : 'model_confirm',
+    tier3Enabled: p?.tier3Enabled === true,
+    approvalMode: APPROVAL_MODES.includes(p?.approvalMode) ? p.approvalMode : (p?.version === 1 ? 'browser' : 'auto'),
+  };
+}
+
 /** Parse policy.json bytes: `{value, sha256}` or `{code}`. Never throws. */
 export function readPolicy(bytes) {
   if (bytes == null) return { code: 'wallet_not_set_up' };
@@ -43,8 +56,13 @@ export function readPolicy(bytes) {
     const p = JSON.parse(Buffer.from(bytes).toString('utf8'));
     const validMainWallet = p.mainWallet === null
       || (typeof p.mainWallet === 'string' && ADDRESS.test(p.mainWallet) && p.mainWallet !== p.wallet);
-    if (!exact(p, POLICY_KEYS) || !exact(p.caps, CAP_KEYS) || !exact(p.burst, ['count', 'windowSeconds'])
-      || p.version !== 1 || typeof p.network !== 'string' || !int(p.chainId, 1, Number.MAX_SAFE_INTEGER)
+    const isV1 = p.version === 1 && exact(p, POLICY_KEYS);
+    const isV2 = p.version === 2 && exact(p, POLICY_KEYS_V2)
+      && TIER2_POLICIES.includes(p.tier2Policy)
+      && typeof p.tier3Enabled === 'boolean'
+      && APPROVAL_MODES.includes(p.approvalMode);
+    if ((!isV1 && !isV2) || !exact(p.caps, CAP_KEYS) || !exact(p.burst, ['count', 'windowSeconds'])
+      || typeof p.network !== 'string' || !int(p.chainId, 1, Number.MAX_SAFE_INTEGER)
       || !ADDRESS.test(p.wallet) || !validMainWallet || !UUID.test(p.walletEpoch)
       || !int(p.validFromMs, 0, Number.MAX_SAFE_INTEGER) || !int(p.validUntilMs, p.validFromMs + 1, p.validFromMs + CAPS.durationMs)
       || !int(p.burst.count, 1, BURST.count) || !int(p.burst.windowSeconds, BURST.windowSeconds, 86_400)
@@ -57,7 +75,7 @@ export function readPolicy(bytes) {
   } catch { return { code: 'policy_invalid' }; }
 }
 
-/** The bytes of a gated `caps` change (Story 3.4 + Provisional AD-410 Q4). Caps may be raised or lowered
+/** The bytes of a gated `caps` change (Story 3.4 + Provisional AD-410 Q4 + OA-770). Caps may be raised or lowered
  * within the v1 hard ceilings (`$0.10`/`$1`/`$5`, `1..7` days, burst within `5/60s`), and a renewal starts
  * the window now (which restarts the total and seller approvals). wallet, mainWallet, network, chainId,
  * walletEpoch and keychain always come from `base`. Throws caps_refused. */
@@ -82,6 +100,17 @@ export function nextPolicy(base, changes, now) {
     if (!int(changes.days, 1, 7)) refuse();
     next.validUntilMs = next.validFromMs + changes.days * 86_400_000;
   } else next.validUntilMs = next.validFromMs + (base.validUntilMs - base.validFromMs);
+  const hasGovChange = changes.tier2Policy !== undefined || changes.tier3Enabled !== undefined || changes.approvalMode !== undefined;
+  if (next.version === 2 || hasGovChange) {
+    const gov = policyGovernance(base);
+    if (changes.tier2Policy !== undefined && !TIER2_POLICIES.includes(changes.tier2Policy)) refuse();
+    if (changes.tier3Enabled !== undefined && typeof changes.tier3Enabled !== 'boolean') refuse();
+    if (changes.approvalMode !== undefined && !APPROVAL_MODES.includes(changes.approvalMode)) refuse();
+    next.version = 2;
+    next.tier2Policy = changes.tier2Policy ?? gov.tier2Policy;
+    next.tier3Enabled = changes.tier3Enabled ?? gov.tier3Enabled;
+    next.approvalMode = changes.approvalMode ?? gov.approvalMode;
+  }
   const bytes = Buffer.from(JSON.stringify(next));
   if (readPolicy(bytes).code) refuse();
   return bytes;
@@ -175,18 +204,24 @@ export function decide({ policy, snapshot, row, kind, details = undefined, quote
     || !(details.terms.maxTimeoutSeconds <= c.maxTimeoutSeconds) || details.payeeAssociation !== c.payeeAssociation)) {
     return stop('terms_mismatch');
   }
-  if (c.payeeAssociation !== 'registered_agent_wallet') asks.push('payee_unverified');
-  if (!snapshot.approvals.includes(print)) asks.push('new_seller_or_terms');
-  if (amount > money(p.caps.perCallAtomic)) asks.push('over_per_call_cap');
+  const gov = policyGovernance(p);
+  if (c.payeeAssociation !== 'registered_agent_wallet') {
+    if (gov.approvalMode !== 'browser') return stop('payee_unverified');
+    asks.push('payee_unverified');
+  }
+  if (gov.approvalMode === 'browser' && !snapshot.approvals.includes(print)) asks.push('new_seller_or_terms');
+  if (amount > money(p.caps.perCallAtomic)) {
+    if (gov.approvalMode !== 'browser') return stop('over_per_call_cap');
+    asks.push('over_per_call_cap');
+  }
   // The ledger records exactly what was decided on: this candidate, alias and fingerprint.
   return { result: asks.length ? 'ask' : 'auto', codes: asks, wallet: p.wallet, fingerprint: print, amount: String(amount),
     alias: context.alias, binding: c };
 }
 
-/** Provisional AD-410 Tier 2 decision table: admits any valid HTTPS Celo USDC standard x402 v1/v2 quote
- * under burner caps/burst/maxAmountUsdc, ALWAYS returning `result: 'ask'` (never `'auto'`, never saved to approvals).
- * When `expectedPayee` is provided (catalog Tier 2 via on-chain `readRegistration`), fails closed with `payee_mismatch`
- * before unlock/approval whenever `quote.payTo !== expectedPayee`. */
+/** Provisional AD-410 + OA-770 3-Tier decision table for Tier 2 (`verified_external`) & Tier 3 (`unverified_external`).
+ * In `approvalMode === 'auto'` (default), enforces hard `over_per_call_cap`, checks allowlist / `tier2Policy` / `tier3Enabled`,
+ * and returns `model_confirm` (or `auto` when allowlisted) instead of opening a `127.0.0.1` browser window. */
 export function decideTier2({
   policy,
   snapshot,
@@ -197,30 +232,39 @@ export function decideTier2({
   serviceLabel = undefined,
   expectedPayee = undefined,
   payeeAssociation = undefined,
+  trustTier = 'unverified_external',
+  allowlisted = false,
+  allowUnverified = false,
   now,
 }) {
   const stop = (code, extra = {}) => ({ result: 'stop', code, ...extra });
   const s123 = walletStop(policy, snapshot, row, true);
   if (s123) return stop(s123);
   const p = policy.value;
+  const gov = policyGovernance(p);
   const asks = [];
   if (now < p.validFromMs || now >= p.validUntilMs) {
     if (String(ON_WINDOW_END) !== 'ask') return stop('policy_expired');
     asks.push('policy_expired');
   }
+  if (payeeAssociation === 'payee_not_set') return stop('payee_not_set');
   if (!quote || typeof quote !== 'object') return stop('challenge_invalid');
   if (quote.chainId !== row.chainId) return stop('network_mismatch');
-  if (String(quote.asset ?? '').toLowerCase() !== String(row.usdc).toLowerCase()) return stop('unsupported_network');
+  const quoteAsset = rowAsset(row, quote.asset);
+  if (!quoteAsset) return stop('unsupported_network');
   const payTo = typeof quote.payTo === 'string' ? quote.payTo.toLowerCase() : '';
   if (!ADDRESS.test(payTo) || payTo === ZERO_ADDRESS) return stop('challenge_invalid');
   if (expectedPayee !== undefined) {
     const expected = typeof expectedPayee === 'string' ? expectedPayee.toLowerCase() : '';
-    if (!ADDRESS.test(expected) || expected === ZERO_ADDRESS) return stop('selection_unavailable');
+    if (!ADDRESS.test(expected) || expected === ZERO_ADDRESS) return stop('payee_not_set');
     if (payTo !== expected) return stop('payee_mismatch');
   }
   if (payTo === p.wallet) return stop('self_purchase');
   const amount = maybe(String(quote.amount ?? ''));
   if (amount === null || amount <= 0n) return stop('challenge_invalid');
+  const upto = quote.requirement?.scheme === 'upto';
+  if (upto && quoteAsset.symbol !== 'USDC') return stop('unsupported_network');
+  if (upto && (quote.protocolVersion !== 2 || row.chainId !== 42220 || maxAmountAtomic === undefined)) return stop('upto_limit_required');
   if (maxAmountAtomic !== undefined) {
     const ceiling = maybe(String(maxAmountAtomic));
     if (ceiling === null || ceiling <= 0n) return stop('invalid_input');
@@ -247,11 +291,13 @@ export function decideTier2({
     payTo,
     payeeAssociation: resolvedPayeeAssociation,
     amount: String(amount),
+    ...(upto ? { scheme: 'upto' } : {}),
     maxTimeoutSeconds: quote.maxTimeoutSeconds,
     protocolVersion: quote.protocolVersion,
   };
   const print = sha256(JSON.stringify(sorted({
     tier: 'standard_x402',
+    ...(upto ? { scheme: 'upto' } : {}),
     chainId: binding.chainId,
     asset: binding.asset.toLowerCase(),
     payTo: binding.payTo,
@@ -260,11 +306,49 @@ export function decideTier2({
     resourceUrl: binding.resourceUrl,
     protocolVersion: binding.protocolVersion,
   })));
-  asks.push('standard_x402');
-  if (amount > money(p.caps.perCallAtomic)) asks.push('over_per_call_cap');
+  if (gov.approvalMode === 'browser') {
+    asks.push('standard_x402');
+    if (amount > money(p.caps.perCallAtomic)) asks.push('over_per_call_cap');
+    return {
+      result: 'ask',
+      codes: asks,
+      wallet: p.wallet,
+      fingerprint: print,
+      amount: String(amount),
+      alias: 'standard_x402',
+      binding,
+    };
+  }
+  if (amount > money(p.caps.perCallAtomic)) return stop('over_per_call_cap');
+  if (trustTier === 'verified_external') {
+    if (allowlisted === true || snapshot.allowlisted === true) {
+      return {
+        result: 'auto',
+        decidedBy: 'allowlist',
+        codes: [],
+        wallet: p.wallet,
+        fingerprint: print,
+        amount: String(amount),
+        alias: 'standard_x402',
+        binding,
+      };
+    }
+    if (gov.tier2Policy === 'allowlist') return stop('tier2_allowlist_required');
+    return {
+      result: 'model_confirm',
+      codes: ['verified_external'],
+      wallet: p.wallet,
+      fingerprint: print,
+      amount: String(amount),
+      alias: 'standard_x402',
+      binding,
+    };
+  }
+  if (!gov.tier3Enabled) return stop('tier3_disabled');
+  if (allowUnverified !== true) return stop('unverified_opt_in_required');
   return {
-    result: 'ask',
-    codes: asks,
+    result: 'model_confirm',
+    codes: ['unverified_external'],
     wallet: p.wallet,
     fingerprint: print,
     amount: String(amount),
@@ -273,14 +357,15 @@ export function decideTier2({
   };
 }
 
-/** Ledger callback for Tier 2 standard x402 evaluation inside a single ledger transaction. */
+/** Ledger callback for Tier 2/3 standard x402 evaluation inside a single ledger transaction. */
 export const evaluateTier2 = input => ({ policyBytes, snapshot, now }) => {
   const policy = readPolicy(policyBytes);
-  return decideTier2({ ...input, policy, now, snapshot: snapshot(query(policy.value, undefined, now)) });
+  return decideTier2({ ...input, policy, now, snapshot: snapshot(query(policy.value, { serviceKey: input.serviceKey }, now)) });
 };
 
 const query = (p, context, now) => ({
   wallet: p?.wallet ?? '', chainId: p?.chainId ?? 0, seller: context?.candidate?.agentId ?? '', alias: context?.alias ?? '',
+  serviceKey: context?.serviceKey ?? '',
   daySinceMs: now - DAY_WINDOW_MS, totalSinceMs: p?.validFromMs ?? now,
   burstSinceMs: now - (p?.burst.windowSeconds ?? 0) * 1000,
   approvalsSinceMs: APPROVALS_END_WITH_WINDOW ? p?.validFromMs ?? now : 0,
@@ -299,9 +384,11 @@ export const walletView = rows => ({ policyBytes, snapshot, now }) => {
   const code = walletStop(policy, state, rows[policy.value?.network], false);
   if (code) return { code };
   const p = policy.value;
+  const gov = policyGovernance(p);
   return { address: p.wallet, network: p.network,
     caps: { perCall: usdc(p.caps.perCallAtomic), daily: usdc(p.caps.dailyAtomic), total: usdc(p.caps.totalAtomic) },
     spentLast24h: usdc(state.spentDayAtomic), spentSinceStart: usdc(state.spentTotalAtomic), frozen: state.frozen,
+    approvalMode: gov.approvalMode, tier2Policy: gov.tier2Policy, tier3Enabled: gov.tier3Enabled,
     validFrom: new Date(p.validFromMs).toISOString(), validUntil: new Date(p.validUntilMs).toISOString() };
 };
 /** Add the on-chain balance (an atomic decimal string, or null when unreadable); warn above the 5 USDC ceiling. */

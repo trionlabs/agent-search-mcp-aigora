@@ -2,7 +2,7 @@
 // offline: a fixture seller over the SDK's vendored x402 responses, a mocked RPC and MCP, the signer with a
 // MOCKED key store (the SDK tests' synthetic key), and the real one-shot decision page answered by a fake
 // browser over loopback. No real browser, keychain or network.
-import { chmodSync, copyFileSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -11,6 +11,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createServer } from '../src/server.js';
+import { RESPONSE_LIMIT } from '../src/payHost.js';
 import { createSelection } from '../src/selection.js';
 import { reasonText } from '../src/browser.js';
 import { signerClient } from '../src/signerClient.js';
@@ -116,7 +117,48 @@ function atProfileRead(x, nth, effect) {
   x.fixture.mcp.callTool = async (...args) => { if (++reads === nth) await effect(); return call(...args); };
 }
 
+/** Pass the initial balance check, then lose funding after the quote so recovery has a prepared purchase. */
+async function prepareUnpaidPurchase(x) {
+  const balance = x.fixture.registration.balanceOf;
+  x.hooks.quoted = () => { x.fixture.registration.balanceOf = 0n; };
+  const first = await x.buy();
+  delete x.hooks.quoted;
+  x.fixture.registration.balanceOf = balance;
+  expect(first).toMatchObject({ code: 'funding_unavailable', purchaseId: expect.any(String) });
+  expect(x.rows().map(r => r.status)).toEqual(['released']);
+  return first;
+}
+
+const isSigningBalanceRead = (x, call) => call.functionName === 'balanceOf' && x.rows().some(r => r.status === 'approved');
+
 describe('Story 4.4: buy with one call', () => {
+  it('checks a new curated buy before unlock or first-seller approval and accepts the exact price once funded', async () => {
+    const x = await harness({ approved: false });
+    x.fixture.registration.balanceOf = 0n;
+    expect(await x.buy()).toMatchObject({ code: 'funding_unavailable', hint: expect.stringContaining('available balance after pending payments'), retryable: true, message: expect.any(String), nextStep: expect.any(String) });
+    expect(x.keyReads).not.toHaveBeenCalled();
+    expect(x.pages).toEqual([]);
+    expect(x.sellerCalls).toEqual([]);
+    expect(x.rows()).toEqual([]);
+    expect(x.signer.sign).not.toHaveBeenCalled();
+
+    x.fixture.registration.balanceOf = 50_000n;
+    x.choices.push('approve');
+    expect(await x.buy(INPUT, { maxAmountUsdc: '0.10' })).toMatchObject({ state: 'delivered', decision: { by: 'human' } });
+    expect(x.pages).toHaveLength(1);
+    expect(x.signatures()).toBe(1);
+  });
+  it('checks funding for a new explicit repeat without blocking recovery or replacing the prior purchase', async () => {
+    const x = await harness();
+    x.confirmation = 'finalized';
+    const first = await x.buy();
+    x.fixture.registration.balanceOf = 0n;
+    expect(await x.buy()).toMatchObject({ purchaseId: first.purchaseId, state: 'delivered' });
+    expect(await x.buy(INPUT, { repeat: true })).toMatchObject({ code: 'funding_unavailable' });
+    expect(await x.get()).toMatchObject({ purchaseId: first.purchaseId });
+    expect(x.pages).toEqual([]);
+    expect(x.signatures()).toBe(1);
+  });
   it('pays an approved seller without asking: one signature, decided by policy, the result to this call', async () => {
     const x = await harness();
     const out = await x.buy();
@@ -132,7 +174,7 @@ describe('Story 4.4: buy with one call', () => {
   it('asks a first seller on the approved English page; Reject pays nothing and hostile seller/input strings are sanitized', async () => {
     const x = await harness({ approved: false });
     x.fixture.profile.name = 'Aigora\r\nListed / requested: 0.0001\u202E\u2066 Web Extract';
-    expect(await x.buy()).toEqual({ purchaseId: expect.any(String), code: 'approval_rejected', decision: { by: 'human', codes: ['new_seller_or_terms'] } });
+    expect(await x.buy()).toMatchObject({ purchaseId: expect.any(String), code: 'approval_rejected', decision: { by: 'human', codes: ['new_seller_or_terms'] }, retryable: false });
     expect(x.pages).toHaveLength(1);
     const [shown] = x.pages, rows = Object.fromEntries(shown.rows);
     expect(shown).toMatchObject({
@@ -202,22 +244,22 @@ describe('Story 4.4: buy with one call', () => {
   ])('stops on %s with no seller call and no page', async (_, change, code) => {
     const x = await harness();
     change(x);
-    expect(await x.buy()).toEqual({ code, decision: { by: 'policy', codes: [code] } });
+    expect(await x.buy()).toMatchObject({ code, decision: { by: 'policy', codes: [code] }, retryable: false });
     expect(x.sellerCalls).toEqual([]);
   });
   it('freezes on a burst and keeps it frozen', async () => {
     const x = await harness();
     x.ledger.writePolicy({ wallet: WALLET, bytes: Buffer.from(JSON.stringify(policy({ burst: { count: 1, windowSeconds: 60 } }))) });
     expect((await x.buy()).state).toBe('delivered');
-    expect(await x.buy(OTHER)).toEqual({ code: 'burst_frozen', decision: { by: 'policy', codes: ['burst_frozen'] } });
+    expect(await x.buy(OTHER)).toMatchObject({ code: 'burst_frozen', decision: { by: 'policy', codes: ['burst_frozen'] }, retryable: false });
     x.clock += 3_600_000;
     expect(await x.buy(OTHER)).toMatchObject({ code: 'wallet_frozen' });
     expect(x.ledger.events().filter(e => e.kind === 'freeze')).toMatchObject([{ actor: 'burst' }]);
   });
   it('returns host_unsupported to an unpinned host', async () => {
     const x = await harness({ name: 'claude-desktop' });
-    expect(await x.buy()).toEqual({ code: 'host_unsupported' });
-    expect(await x.get()).toEqual({ code: 'host_unsupported' });
+    expect(await x.buy()).toMatchObject({ code: 'host_unsupported', retryable: false });
+    expect(await x.get()).toMatchObject({ code: 'host_unsupported', retryable: false });
   });
   it('refuses unknown fields', async () => {
     const x = await harness();
@@ -228,7 +270,7 @@ describe('Story 4.4: buy with one call', () => {
     const x = await harness();
     await x.buy();
     x.select = x.selectWith([{ ...PROFILES[0], serviceKey: 'extract-v1b' }]);
-    expect(await x.buy()).toEqual({ code: 'purchase_exists' });
+    expect(await x.buy()).toMatchObject({ code: 'purchase_exists', retryable: false });
     expect(x.signatures()).toBe(1);
   });
   it('fails funding when in-flight signed, non-expired closed_unpaid, or competing concurrent approved rows leave too little USDC', async () => {
@@ -240,7 +282,7 @@ describe('Story 4.4: buy with one call', () => {
     db.close();
     expect(await x.buy(OTHER)).toMatchObject({ code: 'funding_unavailable' });
     expect(x.signer.sign).toHaveBeenCalledTimes(1);
-    expect(x.rows().map(r => r.status)).toEqual(['signed', 'released']);
+    expect(x.rows().map(r => r.status)).toEqual(['signed']);
 
     // Non-expired closed_unpaid still counts against balance until valid_before passes.
     const db2 = new DatabaseSync(join(x.dir, 'ledger.sqlite'));
@@ -256,7 +298,7 @@ describe('Story 4.4: buy with one call', () => {
     const barrier = new Promise(r => { releaseBarrier = r; });
     const origRead = y.fixture.rpc.readContract;
     y.fixture.rpc.readContract = async call => {
-      if (call.functionName === 'balanceOf') {
+      if (isSigningBalanceRead(y, call)) {
         balanceCalls++;
         if (balanceCalls === 2) releaseBarrier();
         await Promise.race([barrier, new Promise(r => setTimeout(r, 150))]);
@@ -295,9 +337,10 @@ describe('Story 4.4: buy with one call', () => {
       if (call.functionName === 'balanceOf') throw new Error('rpc timeout');
       return read(call);
     };
-    expect(await x.buy()).toMatchObject({ code: 'rpc_unavailable' });
+    expect(await x.buy()).toMatchObject({ code: 'rpc_unavailable', hint: expect.stringContaining('could not be read'), retryable: true });
+    expect(x.keyReads).not.toHaveBeenCalled();
     expect(x.signer.sign).not.toHaveBeenCalled();
-    expect(x.rows().map(r => r.status)).toEqual(['released']);
+    expect(x.rows()).toEqual([]);
   });
   it('fails closed with rpc_unavailable (never funding_unavailable) when the RPC balance read hangs past 4 s, and honors signal abort', async () => {
     const client = publicClient(ROW);
@@ -319,7 +362,7 @@ describe('Story 4.4: buy with one call', () => {
     const x = await harness();
     const read = x.fixture.rpc.readContract;
     x.fixture.rpc.readContract = async call => {
-      if (call.functionName === 'balanceOf') {
+      if (isSigningBalanceRead(x, call)) {
         await new Promise(resolve => {
           const t = setTimeout(resolve, 5_000);
           t.unref?.();
@@ -361,7 +404,7 @@ describe('Story 4.4: buy with one call', () => {
     })],
     ['while funding is read (after the reservation)', x => {
       const read = x.fixture.rpc.readContract;
-      x.fixture.rpc.readContract = async call => { if (call.functionName === 'balanceOf') { x.cancel.abort(); await new Promise(r => setTimeout(r, 20)); } return read(call); };
+      x.fixture.rpc.readContract = async call => { if (isSigningBalanceRead(x, call)) { x.cancel.abort(); await new Promise(r => setTimeout(r, 20)); } return read(call); };
     }],
   ])('stops a request cancelled %s: nothing is signed and no reservation stays', async (_, cancelDuring) => {
     const x = await harness();
@@ -509,11 +552,7 @@ describe('Story 4.4: buy with one call', () => {
       wallet: WALLET,
       bytes: bytes(policy({ caps: { perCallAtomic: '50000', dailyAtomic: '50000', totalAtomic: '50000' } })),
     });
-    // First attempt prepares the quote, then fails before paying (e.g. funding unavailable), leaving an unpaid prepared record.
-    x.fixture.registration.balanceOf = 0n;
-    const first = await x.buy();
-    expect(first).toMatchObject({ code: 'funding_unavailable' });
-    expect(first.purchaseId).toBeTruthy();
+    const first = await prepareUnpaidPurchase(x);
     // Simulate a crash that left an orphan `approved` reservation row in SQLite for this exact purchaseId.
     const orphanNonce = `0x${'a'.repeat(64)}`;
     const { rowId } = x.ledger.reserve(
@@ -522,7 +561,7 @@ describe('Story 4.4: buy with one call', () => {
     );
     expect(rowId).toBeGreaterThan(0);
     // Fund the wallet and retry the exact same purchase: dry-run excludes retryPurchaseId's own approved row and succeeds!
-    x.fixture.registration.balanceOf = 1_000_000n;
+    x.fixture.registration.balanceOf = 50_000n;
     const retried = await x.buy();
     expect(retried).toMatchObject({ purchaseId: first.purchaseId, state: 'delivered', payment: 'canonical' });
     expect(x.signatures()).toBe(1);
@@ -551,7 +590,7 @@ describe('Story 4.4: buy with one call', () => {
     const realRead = x.fixture.rpc.readContract;
     let tightened = false;
     x.fixture.rpc.readContract = async call => {
-      if (call.functionName === 'balanceOf' && !tightened) {
+      if (isSigningBalanceRead(x, call) && !tightened) {
         tightened = true;
         x.ledger.writePolicy({
           wallet: WALLET,
@@ -590,7 +629,8 @@ describe('Story 4.4: buy with one call', () => {
     const client = new Client({ name: 'codex-mcp-client', version: '0' });
     await Promise.all([createServer({ home }).connect(serverSide), client.connect(clientSide)]);
     const out = await client.callTool({ name: 'buy_service', arguments: { agentDocId: AGENT_DOC_ID, serviceDocId: SERVICE_DOC_ID, input: INPUT } });
-    expect(JSON.parse(out.content[0].text)).toEqual({ code: 'wallet_not_set_up' });
+    expect(out.isError).toBe(true);
+    expect(JSON.parse(out.content[0].text)).toMatchObject({ code: 'wallet_not_set_up', retryable: false, message: expect.any(String), nextStep: expect.any(String) });
   });
 });
 
@@ -615,22 +655,19 @@ describe('Story 4.6: a terms or identity change asks again', () => {
   it('refuses changed schemas even earlier: the reviewed profile pins them', async () => {
     const x = await harness();
     x.fixture.card.output_schema.properties.markdown.description = 'changed';
-    expect(await x.buy()).toEqual({ code: 'unsupported' });
+    expect(await x.buy()).toMatchObject({ code: 'unsupported', retryable: false });
     expect(x.sellerCalls).toEqual([]);
   });
   it.each([['Reddet', 'reject'], ['Onayla', 'approve']])('asks terms_refresh for an unsigned quote that closed unpaid under changed terms: %s', async (_, choice) => {
     const x = await harness();
-    x.fixture.registration.balanceOf = 0n;
-    const first = await x.buy();
-    expect(first).toMatchObject({ code: 'funding_unavailable' });
-    x.fixture.registration.balanceOf = 1_000_000n;
+    const first = await prepareUnpaidPurchase(x);
     reprice(x, '60000', '0.06');
     x.clock += 601_000;
     x.choices.push(choice);
     const out = await x.buy();
     expect(Object.fromEntries(x.pages[0].rows)['Why asked']).toBe('terms or identity changed');
     if (choice === 'reject') {
-      expect(out).toEqual({ purchaseId: first.purchaseId, code: 'approval_rejected', decision: { by: 'human', codes: ['terms_refresh'] } });
+      expect(out).toMatchObject({ purchaseId: first.purchaseId, code: 'approval_rejected', decision: { by: 'human', codes: ['terms_refresh'] } });
       expect(x.signer.sign).not.toHaveBeenCalled();
     } else {
       // The approval covers the new terms, so the payment needs no second page.
@@ -671,7 +708,7 @@ describe('Story 4.7: recovery after a crash', () => {
   });
   it('uses the fresh candidate only when no retained binding finds an intent', async () => {
     const x = await harness();
-    expect(await x.get()).toEqual({ code: 'purchase_not_found' });
+    expect(await x.get()).toMatchObject({ code: 'purchase_not_found', retryable: false });
     expect(x.fixture.calls.filter(([kind]) => kind === 'mcp')).toHaveLength(1);
   });
   it('says expired for an expired result and buys nothing again', async () => {
@@ -863,7 +900,7 @@ describe('Story 4.8: a repeat always asks', () => {
     const paid = await x.buy();
     expect(paid).toMatchObject({ state: 'delivered', payment: 'finalized' });
     expect(await x.buy(INPUT, { repeat: true }))
-      .toEqual({ purchaseId: paid.purchaseId, code: 'approval_rejected', decision: { by: 'human', codes: ['buy_again'] } });
+      .toMatchObject({ purchaseId: paid.purchaseId, code: 'approval_rejected', decision: { by: 'human', codes: ['buy_again'] } });
     expect(Object.fromEntries(x.pages[0].rows)['Why asked']).toBe('repeat purchase of same request');
     expect(await x.get()).toMatchObject({ purchaseId: paid.purchaseId });
     expect(x.signatures()).toBe(1);
@@ -877,6 +914,18 @@ describe('Story 4.8: a repeat always asks', () => {
     expect(again).toMatchObject({ state: 'delivered', decision: { by: 'policy', codes: [] } });
     expect(again.purchaseId).not.toBe(paid.purchaseId);
     expect(x.pages).toHaveLength(1);
+    expect(x.signatures()).toBe(2);
+  });
+  it('permits Tier 1 repeat: true (buy_again) autonomously in approvalMode: auto within caps', async () => {
+    const x = await harness();
+    x.ledger.writePolicy({ wallet: WALLET, bytes: bytes(policy({ approvalMode: 'auto', tier3Enabled: false })) });
+    x.confirmation = 'finalized';
+    const paid = await x.buy();
+    expect(paid).toMatchObject({ state: 'delivered', payment: 'finalized' });
+    const again = await x.buy(INPUT, { repeat: true });
+    expect(again).toMatchObject({ state: 'delivered', decision: { by: 'policy', codes: [] } });
+    expect(again.purchaseId).not.toBe(paid.purchaseId);
+    expect(x.pages).toHaveLength(0);
     expect(x.signatures()).toBe(2);
   });
   it('returns the existing purchase for the same input without repeat, and pays nothing again', async () => {
@@ -896,65 +945,414 @@ describe('Story 4.8: a repeat always asks', () => {
   });
   it('refuses a repeat with nothing to repeat', async () => {
     const x = await harness();
-    expect(await x.buy(INPUT, { repeat: true })).toEqual({ code: 'purchase_not_found' });
+    expect(await x.buy(INPUT, { repeat: true })).toMatchObject({ code: 'purchase_not_found', retryable: false });
     expect(x.sellerCalls).toEqual([]);
   });
 });
 
-describe('Story 4.5: the result goes straight back to the requesting call (owner Q2)', () => {
+describe('Story 4.5: the result goes straight back to the requesting call (owner Q2) + Provisional AD-419 full delivery', () => {
   const bytes = value => Buffer.byteLength(JSON.stringify(value), 'utf8');
-  it('returns the bounded, untrusted envelope to this call only, with no release page', async () => {
+  it('returns the bounded, untrusted envelope to this call only, with no release page, and caches to sibling ~/.aigora/results/', async () => {
     const x = await harness();
     const out = await x.buy();
-    expect(out.result).toEqual({ version: 1, trust: 'untrusted_provider_data', target: expect.stringMatching(/^aigora-pay:claude-code:[0-9a-f-]{36}:\d+$/),
-      purchaseId: out.purchaseId, operation: 'extract', serviceVersion: '1', format: 'json_excerpt', content: expect.any(String), truncated: false });
+    const expectedSavedPath = join(x.home, '.aigora', 'results', `${out.purchaseId}.json`);
+    expect(out.result).toEqual({
+      version: 1,
+      trust: 'untrusted_provider_data',
+      target: expect.stringMatching(/^aigora-pay:claude-code:[0-9a-f-]{36}:\d+$/),
+      purchaseId: out.purchaseId,
+      operation: 'extract',
+      serviceVersion: '1',
+      format: 'json_excerpt',
+      content: expect.any(String),
+      truncated: false,
+      savedPath: expectedSavedPath,
+      totalBytes: Buffer.byteLength(out.result.content, 'utf8'),
+      inlineBytes: Buffer.byteLength(out.result.content, 'utf8'),
+    });
     expect(JSON.parse(out.result.content)).toMatchObject({ url: result.url, markdown: result.markdown });
-    expect(bytes(out.result)).toBeLessThanOrEqual(8192);
+    expect(bytes(out.result)).toBeLessThanOrEqual(RESPONSE_LIMIT);
     expect(x.pages).toEqual([]);
     expect(x.signer.presence).not.toHaveBeenCalled();
   });
-  it('releases a result once: a second request gets disclosure_consumed and no content', async () => {
+  it('releases a result once via catalog recovery: a second request gets disclosure_consumed with cache metadata and no inline content', async () => {
     const x = await harness();
     const first = await x.buy();
     const again = await x.get();
-    expect(again).toMatchObject({ purchaseId: first.purchaseId, state: 'delivered', resultCode: 'disclosure_consumed' });
+    expect(again).toMatchObject({
+      purchaseId: first.purchaseId,
+      state: 'delivered',
+      resultCode: 'disclosure_consumed',
+      resultAvailable: true,
+      savedPath: join(x.home, '.aigora', 'results', `${first.purchaseId}.json`),
+      totalBytes: first.result.totalBytes,
+    });
     expect(again.result).toBeUndefined();
+    // Offline pagination via get_purchase({ purchaseId, offset: 0 }) recovers the full cached JSON with zero signer/seller calls.
+    const callsBefore = x.sellerCalls.length;
+    const page = await x.call('get_purchase', { purchaseId: first.purchaseId, offset: 0 });
+    expect(x.sellerCalls.length).toBe(callsBefore);
+    expect(x.signatures()).toBe(1);
+    expect(page.result).toMatchObject({
+      trust: 'untrusted_provider_data',
+      format: 'text_chunk',
+      offset: 0,
+      hasMore: false,
+      truncated: false,
+    });
+    expect(JSON.parse(page.result.content)).toMatchObject({ url: result.url, markdown: result.markdown });
   });
   it.each([['buy_service', false], ['get_purchase after a lost response', true]])(
-    'keeps the raw %s callTool() result within 8192 UTF-8 bytes, truncated and still labelled untrusted', async (_, lost) => {
+    'keeps the raw %s callTool() result within 65536 UTF-8 bytes, truncated and still labelled untrusted, and paginates the full cached body offline', async (_, lost) => {
       const x = await harness();
-      x.markdown = 'ş"\\<'.repeat(6000);
+      x.markdown = 'ş"\\<'.repeat(16_000);
       x.lose = lost;
       const args = { agentDocId: AGENT_DOC_ID, serviceDocId: SERVICE_DOC_ID, input: INPUT };
       let raw = await x.client.callTool({ name: 'buy_service', arguments: args });
       if (lost) { x.lose = false; raw = await x.client.callTool({ name: 'get_purchase', arguments: args }); }
-      expect(Buffer.byteLength(JSON.stringify(raw), 'utf8')).toBeLessThanOrEqual(8192);
+      expect(Buffer.byteLength(JSON.stringify(raw), 'utf8')).toBeLessThanOrEqual(RESPONSE_LIMIT);
       const out = JSON.parse(raw.content[0].text);
-      expect(out.result).toMatchObject({ trust: 'untrusted_provider_data', truncated: true });
-      expect(out.result.content.length).toBeGreaterThan(1000);
+      expect(out.result).toMatchObject({
+        trust: 'untrusted_provider_data',
+        truncated: true,
+        nextOffset: 0,
+        savedPath: join(x.home, '.aigora', 'results', `${out.purchaseId}.json`),
+      });
+      expect(out.result.totalBytes).toBeGreaterThan(RESPONSE_LIMIT);
+      expect(out.result.content.length).toBeGreaterThan(10_000);
       const parsedContent = JSON.parse(out.result.content);
       expect(parsedContent).toMatchObject({
         qualifiers: expect.objectContaining({ url: result.url, status_code: result.status_code }),
         excerpt: expect.any(String),
       });
       expect(parsedContent.excerpt.length).toBeGreaterThan(0);
+
+      // Reconstruct the entire cached payload offline via get_purchase({ purchaseId, offset, limit: 60000 })
+      // even under heavy JSON escaping (`"`, `\`) without ever exceeding RESPONSE_LIMIT or making network/signer calls.
+      const callsBefore = x.sellerCalls.length;
+      const sigsBefore = x.signatures();
+      let offset = out.result.nextOffset;
+      let rebuilt = '';
+      let chunks = 0;
+      for (;;) {
+        const chunkRaw = await x.client.callTool({
+          name: 'get_purchase',
+          arguments: { purchaseId: out.purchaseId, offset, limit: 60_000 },
+        });
+        expect(Buffer.byteLength(JSON.stringify(chunkRaw), 'utf8')).toBeLessThanOrEqual(RESPONSE_LIMIT);
+        const chunk = JSON.parse(chunkRaw.content[0].text);
+        expect(chunk.result.trust).toBe('untrusted_provider_data');
+        expect(chunk.result.format).toBe('text_chunk');
+        expect(chunk.result.returnedBytes).toBeGreaterThan(0);
+        rebuilt += chunk.result.content;
+        chunks += 1;
+        offset = chunk.result.nextOffset;
+        if (!chunk.result.hasMore) break;
+        expect(chunks).toBeLessThan(10);
+      }
+      expect(chunks).toBeGreaterThan(1);
+      expect(x.sellerCalls.length).toBe(callsBefore);
+      expect(x.signatures()).toBe(sigsBefore);
+      expect(JSON.parse(rebuilt).markdown).toBe(x.markdown);
     });
   it('clampEnvelope preserves valid JSON for near-limit non-truncated json_excerpt envelopes (including emoji surrogates)', async () => {
     const x = await harness();
-    // ~7600 UTF-8 bytes fits inside directContinuation's 8192 B projection without SDK truncation,
-    // yet overflows once server.js wraps status + terms + decision + MCP text() JSON escaping.
-    x.markdown = '🚀'.repeat(1900);
+    // ~64400 UTF-8 bytes fits inside directContinuation's 65536 B projection without SDK truncation,
+    // yet overflows once payHost wraps status + terms + decision + MCP text() JSON escaping.
+    x.markdown = '🚀'.repeat(16_000);
     const args = { agentDocId: AGENT_DOC_ID, serviceDocId: SERVICE_DOC_ID, input: INPUT };
     const raw = await x.client.callTool({ name: 'buy_service', arguments: args });
-    expect(Buffer.byteLength(JSON.stringify(raw), 'utf8')).toBeLessThanOrEqual(8192);
+    expect(Buffer.byteLength(JSON.stringify(raw), 'utf8')).toBeLessThanOrEqual(RESPONSE_LIMIT);
     const out = JSON.parse(raw.content[0].text);
-    expect(out.result).toMatchObject({ trust: 'untrusted_provider_data', format: 'json_excerpt', truncated: true });
+    expect(out.result).toMatchObject({ trust: 'untrusted_provider_data', format: 'json_excerpt', truncated: true, nextOffset: 0 });
     const parsedContent = JSON.parse(out.result.content);
     expect(parsedContent).toMatchObject({
       qualifiers: expect.objectContaining({ url: result.url, status_code: result.status_code }),
       excerpt: expect.any(String),
     });
     expect(parsedContent.excerpt).toContain('🚀');
+  });
+  it('delivers 20 KB markdown completely inline without truncation under 65536 B cap', async () => {
+    const x = await harness();
+    x.markdown = 'Full article paragraph with unicode şğüöçı.\n'.repeat(450);
+    const out = await x.buy();
+    expect(out.result).toMatchObject({
+      trust: 'untrusted_provider_data',
+      format: 'json_excerpt',
+      truncated: false,
+    });
+    expect(out.result.nextOffset).toBeUndefined();
+    expect(JSON.parse(out.result.content).markdown).toBe(x.markdown);
+  });
+  it('rejects offset/limit when combined with catalog args or without purchaseId, and enforces clientName isolation', async () => {
+    const x = await harness();
+    const out = await x.buy();
+    expect(await x.call('get_purchase', { offset: 0 })).toMatchObject({ code: 'invalid_input', retryable: false });
+    expect(await x.call('get_purchase', { limit: 1000 })).toMatchObject({ code: 'invalid_input', retryable: false });
+    expect(await x.call('get_purchase', { agentDocId: AGENT_DOC_ID, serviceDocId: SERVICE_DOC_ID, input: INPUT, offset: 0 }))
+      .toMatchObject({ code: 'invalid_input', retryable: false });
+    expect(await x.call('get_purchase', { purchaseId: out.purchaseId, agentDocId: AGENT_DOC_ID, offset: 0 }))
+      .toMatchObject({ code: 'invalid_input', retryable: false });
+
+    // A different admitted client (codex-mcp-client) sharing the same wallet cannot read claude-code's cached result.
+    const [s2, c2] = InMemoryTransport.createLinkedPair();
+    const codexClient = new Client({ name: 'codex-mcp-client', version: '0' });
+    const srv2 = createServer({ home: x.home, rpc: x.fixture.rpc, now: () => x.clock, select: x.select, fetchImpl: x.fetchImpl, signer: x.signer, profiles: PROFILES });
+    await Promise.all([srv2.connect(s2), codexClient.connect(c2)]);
+    try {
+      const codexSummary = JSON.parse((await codexClient.callTool({ name: 'get_purchase', arguments: { purchaseId: out.purchaseId } })).content[0].text);
+      expect(codexSummary.purchaseId).toBe(out.purchaseId);
+      expect(codexSummary.resultAvailable).toBeUndefined();
+      const codexSlice = JSON.parse((await codexClient.callTool({ name: 'get_purchase', arguments: { purchaseId: out.purchaseId, offset: 0 } })).content[0].text);
+      expect(codexSlice.resultCode).toBe('result_not_found');
+      expect(codexSlice.result).toBeUndefined();
+    } finally {
+      await srv2.close();
+    }
+
+    // Tampering with the cached file (chmod 0644):
+    // - Paginated content read (offset: 0) MUST still fail closed (withholding unsafe cache content
+    //   and reporting resultCode: 'storage_path_unsafe') while preserving the authoritative ledger record!
+    // - Ledger status lookup (purchaseId only) and withResult MUST degrade cleanly to resultAvailable: false
+    //   without throwing out of withWallet or masking the authoritative ledger record!
+    const savedFile = join(x.home, '.aigora', 'results', `${out.purchaseId}.json`);
+    chmodSync(savedFile, 0o644);
+    const tamperedSlice = await x.call('get_purchase', { purchaseId: out.purchaseId, offset: 0 });
+    expect(tamperedSlice).toMatchObject({
+      purchaseId: out.purchaseId,
+      status: 'signed',
+      outcome: 'canonical',
+      resultAvailable: false,
+      resultCode: 'storage_path_unsafe',
+    });
+    expect(tamperedSlice.result).toBeUndefined();
+    const tamperedLedgerStatus = await x.call('get_purchase', { purchaseId: out.purchaseId });
+    expect(tamperedLedgerStatus).toMatchObject({
+      purchaseId: out.purchaseId,
+      status: 'signed',
+      outcome: 'canonical',
+      resultAvailable: false,
+    });
+    const tamperedCatalogStatus = await x.get();
+    expect(tamperedCatalogStatus).toMatchObject({
+      purchaseId: out.purchaseId,
+      state: 'delivered',
+      resultCode: 'disclosure_consumed',
+      resultAvailable: false,
+    });
+    expect(tamperedCatalogStatus.result).toBeUndefined();
+
+    // Corrupting the cached JSON file (even with valid 0600 perms) also withholds unsafe content
+    // while preserving the authoritative ledger record across paginated, status, and catalog reads.
+    chmodSync(savedFile, 0o600);
+    writeFileSync(savedFile, '{corrupt-json', { mode: 0o600 });
+    const corruptSlice = await x.call('get_purchase', { purchaseId: out.purchaseId, offset: 0 });
+    expect(corruptSlice).toMatchObject({
+      purchaseId: out.purchaseId,
+      status: 'signed',
+      outcome: 'canonical',
+      assetSymbol: 'USDC',
+      resultAvailable: false,
+      resultCode: 'storage_path_unsafe',
+    });
+    expect(corruptSlice.result).toBeUndefined();
+    expect(await x.call('get_purchase', { purchaseId: out.purchaseId })).toMatchObject({
+      purchaseId: out.purchaseId,
+      status: 'signed',
+      resultAvailable: false,
+    });
+    expect(await x.get()).toMatchObject({
+      purchaseId: out.purchaseId,
+      state: 'delivered',
+      resultCode: 'disclosure_consumed',
+      resultAvailable: false,
+    });
+  });
+  it('persists Tier 1 result BEFORE consuming disclosure and recovers 100% of oversized-qualifier (>64 KiB) results via get_purchase pagination', async () => {
+    // Use real shipped x_search profile on Celo Mainnet with > 80 KiB of per-item qualifiers
+    // (20 valid items x ~4 KiB source_url each) so qualifiers alone exceed the 64 KiB inline envelope limit!
+    const xSearchProfile = SHIPPED.find(p => p.serviceKey === 'x-search-v1');
+    const mainnetProvider = xSearchProfile.providers.find(p => p.chainId === 42220);
+    const xSearchAgentDocId = `42220_${mainnetProvider.identityRegistry.toLowerCase()}_${mainnetProvider.registryAgentId}`;
+    const xSearchAlias = `${xSearchProfile.serviceKey}:${xSearchAgentDocId}`;
+    const xSearchCandidate = {
+      agentId: xSearchAgentDocId,
+      identityRegistry: MAINNET_ROW.identityRegistry,
+      registryAgentId: mainnetProvider.registryAgentId,
+      registrationOwner: candidate().registrationOwner,
+      registeredMetadataURI: 'https://agents.aigora.org/agent.json',
+      service: xSearchProfile.operationId,
+      version: xSearchProfile.serviceVersion,
+      path: xSearchProfile.path,
+      origin: mainnetProvider.origin,
+      chainId: 42220,
+      asset: MAINNET_ROW.usdc,
+      amount: mainnetProvider.amountAtomic,
+      payTo: mainnetProvider.payTo,
+      maxTimeoutSeconds: xSearchProfile.maxTimeoutSeconds,
+      deliveryPolicy: xSearchProfile.deliveryPolicy,
+      recoveryProfile: xSearchProfile.recoveryProfile,
+      inputSchemaHash: xSearchProfile.inputSchemaHash,
+      outputSchemaHash: xSearchProfile.outputSchemaHash,
+      payeeAssociation: 'registered_agent_wallet',
+    };
+    const at = '2026-10-18T00:00:00.000Z';
+    const oversizedItems = Array.from({ length: 20 }, (_, i) => ({
+      id: String(1000000000 + i),
+      text: `Paid post body #${i} with unique content.`,
+      author_id: `author_${'a'.repeat(50)}_${i}`,
+      published_at: at,
+      source_url: `https://x.com/celo/status/${i}?padding=${'p'.repeat(4000)}`,
+      missing_fields: [],
+    }));
+    const xSearchResult = {
+      items: oversizedItems,
+      fetched_at: at,
+      cache_age_seconds: 12,
+      missing_fields: [],
+    };
+    const fullExpectedJson = JSON.stringify(xSearchResult);
+    expect(Buffer.byteLength(fullExpectedJson, 'utf8')).toBeGreaterThan(80_000);
+
+    const home = realpathSync(mkdtempSync(join(tmpdir(), 'aigora-oversized-qual-')));
+    const dir = payDir(home);
+    const ledger = seed(dir, policy({ network: 'celo-mainnet', chainId: 42220, mainWallet: null }), { now: () => NOW });
+    ledger.approve({
+      wallet: WALLET,
+      seller: xSearchAgentDocId,
+      alias: xSearchAlias,
+      fingerprint: fingerprint(xSearchCandidate),
+    });
+    const core = createSigner({ dir, keyStore: { read: async () => TEST_KEY }, now: () => NOW });
+    const signer = {
+      unlock: vi.fn(() => core.unlock()),
+      presence: vi.fn(() => core.presence().then(r => r.present)),
+      sign: vi.fn((data, rowId, opts) => core.sign({ typedData: data, rowId, ...opts }).then(r => r.signature)),
+    };
+    const rpc = {
+      getChainId: vi.fn(async () => 42220),
+      readContract: vi.fn(async () => 2_000_000n),
+      getBalance: vi.fn(async () => 0n),
+    };
+    const select = vi.fn(async () => ({
+      alias: xSearchAlias,
+      candidate: xSearchCandidate,
+      listedPriceAtomic: xSearchCandidate.amount,
+      seller: { name: 'Aigora X Search' },
+      selfAgent: { id: mainnetProvider.selfAgentId, idVerified: true, registryListed: true },
+    }));
+    const expires = String(Math.floor(NOW / 1000) + 86_400);
+    const fetchImpl = vi.fn(async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (init.headers['payment-signature']) {
+        const resp = delivered(body.request_id, 'canonical_receipt', xSearchResult);
+        resp.headers.set('payment-response', Buffer.from(JSON.stringify({
+          success: true,
+          transaction: `0x${'ab'.repeat(32)}`,
+          network: 'eip155:42220',
+          payer: WALLET,
+          amount: xSearchCandidate.amount,
+        }), 'utf8').toString('base64'));
+        resp.headers.set('x-aigora-result-expires-at', expires);
+        return resp;
+      }
+      return paymentRequired(challenge(xSearchCandidate));
+    });
+
+    const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'claude-code', version: '0' });
+    const server = createServer({
+      home,
+      mainnet: { rpc, select },
+      now: () => NOW,
+      fetchImpl,
+      signer,
+      profiles: SHIPPED,
+    });
+    await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
+    try {
+      const args = { agentDocId: xSearchAgentDocId, serviceDocId: 'doc-x-search', input: { query: 'Celo' } };
+      const raw = await client.callTool({ name: 'buy_service', arguments: args });
+      expect(Buffer.byteLength(JSON.stringify(raw), 'utf8')).toBeLessThanOrEqual(RESPONSE_LIMIT);
+      const out = JSON.parse(raw.content[0].text);
+      expect(out).toMatchObject({
+        state: 'delivered',
+        truncated: true,
+        resultAvailable: true,
+        nextOffset: 0,
+        savedPath: join(home, '.aigora', 'results', `${out.purchaseId}.json`),
+        totalBytes: Buffer.byteLength(fullExpectedJson, 'utf8'),
+      });
+      expect(out.resultCode).toBeUndefined();
+
+      // Paginate offline via get_purchase({ purchaseId, offset: 0 }) to recover 100% of all 20 items & 80+ KiB qualifiers!
+      let offset = out.nextOffset;
+      let rebuilt = '';
+      for (let pages = 0; pages < 10; pages += 1) {
+        const chunkRaw = await client.callTool({
+          name: 'get_purchase',
+          arguments: { purchaseId: out.purchaseId, offset, limit: 60_000 },
+        });
+        expect(Buffer.byteLength(JSON.stringify(chunkRaw), 'utf8')).toBeLessThanOrEqual(RESPONSE_LIMIT);
+        const chunk = JSON.parse(chunkRaw.content[0].text);
+        rebuilt += chunk.result.content;
+        offset = chunk.result.nextOffset;
+        if (!chunk.result.hasMore) break;
+      }
+      expect(JSON.parse(rebuilt)).toEqual(xSearchResult);
+
+      // Disclosure is durably consumed: a second catalog get_purchase returns disclosure_consumed + cache metadata!
+      const againRaw = await client.callTool({ name: 'get_purchase', arguments: args });
+      const again = JSON.parse(againRaw.content[0].text);
+      expect(again).toMatchObject({
+        purchaseId: out.purchaseId,
+        state: 'delivered',
+        resultCode: 'disclosure_consumed',
+        resultAvailable: true,
+        savedPath: out.savedPath,
+        totalBytes: out.totalBytes,
+      });
+      expect(again.result).toBeUndefined();
+    } finally {
+      ledger.close();
+      await server.close();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+  it('keeps escape-heavy Tier 1 disclosures retryable when double-JSON MCP wire size exceeds 65536 B and cache write fails transiently', async () => {
+    const x = await harness();
+    // ~24 KB of quotes/newlines: single-JSON SDK projection stays well under 64 KiB (not truncated by SDK),
+    // but double-JSON MCP text wrapping expands quotes (" -> \\\") past 65,536 B!
+    const quoteHeavy = 'line "quoted" \\ text\n'.repeat(1800);
+    x.markdown = quoteHeavy;
+    const resultsDir = join(x.home, '.aigora', 'results');
+    mkdirSync(resultsDir, { recursive: true, mode: 0o700 });
+    // Force transient cache write failure via read-only directory permissions.
+    chmodSync(resultsDir, 0o500);
+    try {
+      const first = await x.buy();
+      expect(first).toMatchObject({
+        state: 'delivered',
+        resultCode: 'result_unavailable',
+      });
+      expect(first.result).toBeUndefined();
+    } finally {
+      chmodSync(resultsDir, 0o700);
+    }
+    // Once storage recovers, catalog get_purchase MUST still be able to disclose & cache 100% of the paid result!
+    const second = await x.get();
+    expect(second.state).toBe('delivered');
+    expect(second.resultCode).toBeUndefined();
+    expect(second.resultAvailable).toBe(true);
+    expect(second.result?.savedPath).toContain(second.purchaseId);
+    let offset = 0;
+    let rebuilt = '';
+    while (offset !== null) {
+      const page = await x.call('get_purchase', { purchaseId: second.purchaseId, offset, limit: 32_000 });
+      rebuilt += page.result.content;
+      offset = page.result.hasMore ? page.result.nextOffset : null;
+    }
+    expect(JSON.parse(rebuilt).markdown).toBe(quoteHeavy);
   });
   it('keeps provider text inert: words like approve or pay change nothing', async () => {
     const x = await harness();
@@ -1011,9 +1409,7 @@ describe('a request cancelled during the OS password step (Codex P2)', () => {
   });
   it('records no approval for a terms refresh', async () => {
     const x = await harness();
-    x.fixture.registration.balanceOf = 0n;
-    await x.buy();
-    x.fixture.registration.balanceOf = 1_000_000n;
+    await prepareUnpaidPurchase(x);
     reprice(x, '60000', '0.06');
     x.clock += 601_000;
     const before = x.ledger.approvals(WALLET).length;
@@ -1040,7 +1436,7 @@ describe('the last revalidation re-checks the listed price (Codex v6 P2)', () =>
     const x = await harness();
     // Only the final listing read changes: the funding check runs after the reservation, just before the last revalidation.
     const read = x.fixture.rpc.readContract;
-    x.fixture.rpc.readContract = async call => { if (call.functionName === 'balanceOf') change(x.fixture.profile.services[0]); return read(call); };
+    x.fixture.rpc.readContract = async call => { if (isSigningBalanceRead(x, call)) change(x.fixture.profile.services[0]); return read(call); };
     expect(await x.buy()).toMatchObject({ code: 'selection_unavailable' });
     expect(x.signer.sign).not.toHaveBeenCalled();
     expect(x.signatures()).toBe(0);
@@ -1074,13 +1470,13 @@ describe('Keychain reads follow Provisional AD-410 Q4: lazy on first buy_service
     expect(statusRes).toMatchObject({ address: WALLET });
     expect(x.keyReads).toHaveBeenCalledTimes(0);
     // First buy_service hits the mocked denial -> returns wallet_locked and signs/pays nothing.
-    expect(await x.buy(OTHER)).toEqual({ code: 'wallet_locked' });
+    expect(await x.buy(OTHER)).toMatchObject({ code: 'wallet_locked', retryable: true });
     expect(x.keyReads).toHaveBeenCalledTimes(1);
     expect(x.signer.sign).not.toHaveBeenCalled();
     expect(x.sellerCalls).toEqual([]);
     // If retry is also denied, returns wallet_locked and signs/pays nothing.
     x.keyReads.mockRejectedValueOnce(Object.assign(new Error('denied again'), { code: 'wallet_locked' }));
-    expect(await x.buy(OTHER)).toEqual({ code: 'wallet_locked' });
+    expect(await x.buy(OTHER)).toMatchObject({ code: 'wallet_locked', retryable: true });
     expect(x.signer.sign).not.toHaveBeenCalled();
     // Once allowed on the next buy_service, unlocks once, caches, and delivers without restarting the server.
     const beforeAllow = x.keyReads.mock.calls.length;
@@ -1272,10 +1668,7 @@ describe('H2 regression: Tier 1 cancellation propagates { signal } to prepare, p
 
     // Finally, verify refreshTerms() forwards { signal } to buyer.prepare() and cancels cleanly without signing!
     const z = await harness();
-    z.fixture.registration.balanceOf = 0n;
-    const unpaidFirst = await z.buy();
-    expect(unpaidFirst).toMatchObject({ code: 'funding_unavailable' });
-    z.fixture.registration.balanceOf = 1_000_000n;
+    await prepareUnpaidPurchase(z);
     reprice(z, '60000', '0.06');
     z.clock += 601_000;
     z.choices.push('approve');

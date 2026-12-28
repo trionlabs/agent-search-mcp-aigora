@@ -202,7 +202,7 @@ describe('fingerprint, alias, money and policy parse', () => {
   });
   it.each([
     ['an unknown field', policy({ extra: 1 })],
-    ['a newer version', policy({ version: 2 })],
+    ['a newer version', policy({ version: 3 })],
     ['an unknown cap', policy({ caps: { ...P.caps, weeklyAtomic: '1' } })],
     ['perCall over daily', policy({ caps: { perCallAtomic: '100000', dailyAtomic: '90000', totalAtomic: '5000000' } })],
     ['daily over total', policy({ caps: { perCallAtomic: '1', dailyAtomic: '1000000', totalAtomic: '900000' } })],

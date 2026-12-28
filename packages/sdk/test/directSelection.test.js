@@ -133,21 +133,54 @@ describe('current registered selected operation, without a second catalogue', ()
     Object.assign(x.card.seller_declaration.price_provenance, { configuration: 'a'.repeat(64), actor: 'private-actor' });
     expect((await x.resolve(reference)).sellerObservation).toEqual(selected.sellerObservation);
   });
-  it('reads registry getters at one explicit recent checkpoint and verifies it was not reorganized', async () => {
+  it('reads registry getters at one explicit recent checkpoint (3 blocks behind latest) and verifies it was not reorganized', async () => {
     const x = await setup();
-    const block = { number: 123n, hash: `0x${'d'.repeat(64)}`, timestamp: BigInt(now / 1000) };
-    const client = { getChainId: vi.fn(async () => 11142220), getBlock: vi.fn(async () => block),
-      readContract: vi.fn(async call => call.functionName === 'ownerOf' ? owner : call.functionName === 'tokenURI' ? tokenURI : payTo) };
+    const hashes = new Map([[123n, `0x${'f'.repeat(64)}`], [120n, `0x${'d'.repeat(64)}`]]);
+    const client = {
+      getChainId: vi.fn(async () => 11142220),
+      getBlock: vi.fn(async query => {
+        const number = query?.blockNumber ?? 123n;
+        return { number, hash: hashes.get(number) ?? `0x${'d'.repeat(64)}`, timestamp: BigInt(now / 1000) };
+      }),
+      readContract: vi.fn(async call => call.functionName === 'ownerOf' ? owner : call.functionName === 'tokenURI' ? tokenURI : payTo),
+    };
     const read = x.module.createDirectRegistrationReader({ client, chain: x.capabilities.chain, now: () => now });
-    expect(await read({ chainId: 11142220, identityRegistry: registry, agentId: '1' })).toMatchObject({ owner, agentWallet: payTo, tokenURI, blockNumber: '123' });
+    expect(await read({ chainId: 11142220, identityRegistry: registry, agentId: '1' })).toMatchObject({ owner, agentWallet: payTo, tokenURI, blockNumber: '120' });
     expect(client.readContract).toHaveBeenCalledTimes(3);
-    for (const [call] of client.readContract.mock.calls) expect(call).toMatchObject({ address: registry, blockNumber: 123n, args: [1n] });
+    for (const [call] of client.readContract.mock.calls) expect(call).toMatchObject({ address: registry, blockNumber: 120n, args: [1n] });
+  });
+  it('supports low genesis block numbers (< 3) without underflow and rejects wrong returned block numbers', async () => {
+    const x = await setup();
+    const lowBlock = { number: 2n, hash: `0x${'d'.repeat(64)}`, timestamp: BigInt(now / 1000) };
+    const lowClient = {
+      getChainId: vi.fn(async () => 11142220),
+      getBlock: vi.fn(async () => lowBlock),
+      readContract: vi.fn(async call => call.functionName === 'ownerOf' ? owner : call.functionName === 'tokenURI' ? tokenURI : payTo),
+    };
+    const lowRead = x.module.createDirectRegistrationReader({ client: lowClient, chain: x.capabilities.chain, now: () => now });
+    expect(await lowRead({ chainId: 11142220, identityRegistry: registry, agentId: '1' })).toMatchObject({ blockNumber: '2' });
+    expect(lowClient.getBlock).toHaveBeenCalledTimes(2);
+
+    const mismatchedClient = {
+      getChainId: async () => 11142220,
+      getBlock: async query => ({ number: query?.blockTag === 'latest' ? 123n : 122n, hash: `0x${'d'.repeat(64)}`, timestamp: BigInt(now / 1000) }),
+      readContract: async call => call.functionName === 'ownerOf' ? owner : call.functionName === 'tokenURI' ? tokenURI : payTo,
+    };
+    const mismatchedRead = x.module.createDirectRegistrationReader({ client: mismatchedClient, chain: x.capabilities.chain, now: () => now });
+    await expect(mismatchedRead({ chainId: 11142220, identityRegistry: registry, agentId: '1' })).rejects.toThrow('registration_unavailable');
   });
   it('refuses chain switches, stale checkpoints and changed checkpoint hashes', async () => {
-    const x = await setup(); let changed = false;
-    const client = { getChainId: async () => 11142220,
-      getBlock: async query => ({ number: 123n, hash: `0x${(query.blockNumber && changed ? 'e' : 'd').repeat(64)}`, timestamp: BigInt(now / 1000) }),
-      readContract: async call => call.functionName === 'ownerOf' ? owner : call.functionName === 'tokenURI' ? tokenURI : payTo };
+    const x = await setup(); let changed = false; let blockCall = 0;
+    const client = {
+      getChainId: async () => 11142220,
+      getBlock: async query => {
+        blockCall += 1;
+        const number = query?.blockNumber ?? 123n;
+        const hash = blockCall >= 3 && changed ? `0x${'e'.repeat(64)}` : `0x${'d'.repeat(64)}`;
+        return { number, hash, timestamp: BigInt(now / 1000) };
+      },
+      readContract: async call => call.functionName === 'ownerOf' ? owner : call.functionName === 'tokenURI' ? tokenURI : payTo,
+    };
     const read = x.module.createDirectRegistrationReader({ client, chain: x.capabilities.chain, now: () => now });
     changed = true;
     await expect(read({ chainId: 11142220, identityRegistry: registry, agentId: '1' })).rejects.toThrow('registration_unavailable');

@@ -1,6 +1,6 @@
 // Client-side admission. Public MCP tools remain cache-only and never spend.
 import { parseAbi } from 'viem';
-import { CELO_MAINNET_USDC, CELO_SEPOLIA_USDC } from './x402.js';
+import { findCeloX402Asset } from './x402.js';
 import { assertReviewedDirectOperation } from './directOperations.js';
 import { canonicalDirectData, directData, directDigest } from './directConsumerData.js';
 
@@ -138,10 +138,30 @@ export function createDirectSelectionResolver({ chain: rawChain, profiles = [], 
           || declaration?.descriptor_version !== 1 || declaration.origin !== endpoint.origin) reject('unsupported');
         if (declaration.registration?.chain_id !== chain.chainId || !equalAddress(declaration.registration?.identity_registry, chain.identityRegistry)
           || declaration.registration?.agent_id !== canonical.agentId) reject('unsupported');
+        const primaryAsset = findCeloX402Asset(chain.chainId, payment?.asset);
         if (payment?.protocol !== 'x402' || payment.version !== 2 || payment.scheme !== 'exact'
           || payment.network !== `eip155:${chain.chainId}` || payment.decimals !== 6
-          || !equalAddress(payment.asset, chain.chainId === 42220 ? CELO_MAINNET_USDC : CELO_SEPOLIA_USDC)
+          || !primaryAsset
           || typeof payment.amount_atomic !== 'string' || !/^[1-9]\d{0,11}$/.test(payment.amount_atomic) || !address(payment.pay_to)) reject('unsupported');
+        /** @type {Array<{ symbol: string, asset: string }> | undefined} */
+        let acceptedAssets;
+        if (payment.accepted_assets !== undefined) {
+          if (!Array.isArray(payment.accepted_assets) || payment.accepted_assets.length === 0 || payment.accepted_assets.length > 8) {
+            reject('unsupported');
+          }
+          const seen = new Set();
+          const list = [];
+          for (const rawAsset of payment.accepted_assets) {
+            const info = findCeloX402Asset(chain.chainId, rawAsset);
+            if (!info) continue;
+            const key = info.address.toLowerCase();
+            if (seen.has(key)) reject('unsupported');
+            seen.add(key);
+            list.push({ symbol: info.symbol, asset: info.address });
+          }
+          if (!seen.has(primaryAsset.address.toLowerCase())) reject('unsupported');
+          acceptedAssets = list;
+        }
         const inputSchema = schema(card.input_schema), outputSchema = schema(card.output_schema);
         const inputSchemaHash = await directDigest(canonicalDirectData(inputSchema), cryptoImpl);
         const outputSchemaHash = await directDigest(canonicalDirectData(outputSchema), cryptoImpl);
@@ -169,7 +189,8 @@ export function createDirectSelectionResolver({ chain: rawChain, profiles = [], 
         const registrationEvidence = Object.fromEntries(['chainId', 'identityRegistry', 'agentId', 'owner', 'agentWallet',
           'tokenURI', 'blockNumber', 'blockHash', 'observedAt'].map(key => [key, registration[key]]));
         return { status: 'candidate', serviceKey: approved.serviceKey, reference, binding, contractHash, inputSchema, outputSchema,
-          payeeAssociation, sellerObservation: observation, registration: registrationEvidence, documents: [metadata.evidence, document.evidence] };
+          payeeAssociation, sellerObservation: observation, registration: registrationEvidence, documents: [metadata.evidence, document.evidence],
+          ...(acceptedAssets ? { acceptedAssets } : {}) };
       }, 30_000, outerSignal);
     } catch (error) { return { status: error?.selectionStatus ?? 'unavailable' }; }
   };
@@ -180,9 +201,12 @@ const registrationABI = parseAbi([
   'function tokenURI(uint256 tokenId) view returns (string)',
   'function getAgentWallet(uint256 agentId) view returns (address)',
 ]);
+const REGISTRATION_HEAD_LAG_BLOCKS = 3n;
+
 /** Reuses a host-configured read-only client. No default RPC, provider/key or wallet is created.
  * The host transport must enforce response limits/timeouts and retry/spend policy. All getters
- * use one recent explicit block, rechecked for a changed hash before returning provenance.
+ * use one recent explicit block (pinned 3 blocks behind `latest` to survive load-balanced RPC lag),
+ * rechecked for a changed hash before returning provenance.
  */
 export function createDirectRegistrationReader({ client, chain: rawChain, now = Date.now }) {
   const chain = scope(rawChain);
@@ -194,15 +218,23 @@ export function createDirectRegistrationReader({ client, chain: rawChain, now = 
         || !decimal(selected.agentId)) throw new Error();
       return await bounded(async innerSignal => {
         if (await client.getChainId() !== chain.chainId) throw new Error();
-        const block = await client.getBlock({ blockTag: 'latest' });
-        if (typeof block.number !== 'bigint' || block.number < 0n || !blockHash(block.hash) || typeof block.timestamp !== 'bigint'
-          || Number(block.timestamp) * 1000 > now() + 30_000 || now() - Number(block.timestamp) * 1000 > 120_000) throw new Error();
+        const latest = await client.getBlock({ blockTag: 'latest' });
+        if (typeof latest.number !== 'bigint' || latest.number < 0n) throw new Error();
+        const targetNumber = latest.number >= REGISTRATION_HEAD_LAG_BLOCKS
+          ? latest.number - REGISTRATION_HEAD_LAG_BLOCKS
+          : latest.number;
+        const block = targetNumber === latest.number
+          ? latest
+          : await client.getBlock({ blockNumber: targetNumber });
+        if (typeof block.number !== 'bigint' || block.number !== targetNumber || !blockHash(block.hash)
+          || typeof block.timestamp !== 'bigint' || Number(block.timestamp) * 1000 > now() + 30_000
+          || now() - Number(block.timestamp) * 1000 > 120_000) throw new Error();
         const read = functionName => client.readContract({ address: chain.identityRegistry, abi: registrationABI,
           functionName, args: [BigInt(selected.agentId)], blockNumber: block.number });
         const [owner, tokenURI, wallet] = await Promise.all([read('ownerOf'), read('tokenURI'), read('getAgentWallet')]);
         const final = await client.getBlock({ blockNumber: block.number });
-        if (innerSignal.aborted || final.hash !== block.hash || !address(owner) || typeof tokenURI !== 'string'
-          || !tokenURI || tokenURI.length > 65536 || !/^0x[\da-f]{40}$/i.test(wallet)) throw new Error();
+        if (innerSignal.aborted || final.number !== block.number || final.hash !== block.hash || !address(owner)
+          || typeof tokenURI !== 'string' || !tokenURI || tokenURI.length > 65536 || !/^0x[\da-f]{40}$/i.test(wallet)) throw new Error();
         return { ...chain, agentId: selected.agentId, owner, agentWallet: /^0x0{40}$/i.test(wallet) ? null : wallet,
           tokenURI, blockNumber: String(block.number), blockHash: block.hash, observedAt: now() };
       }, 5000, signal);

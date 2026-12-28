@@ -54,9 +54,9 @@ describe('Story 1.1: inert server', () => {
     expect(tools.map(tool => tool.name)).toEqual(['wallet_status', 'quote_service', 'buy_service', 'get_purchase']);
     for (const tool of tools) expect(tool.inputSchema).toMatchObject({ type: 'object', additionalProperties: false });
     expect(Object.keys(tools[0].inputSchema.properties ?? {})).toEqual([]);
-    expect(Object.keys(tools[1].inputSchema.properties)).toEqual(['url', 'method', 'body', 'headers', 'agentDocId', 'serviceDocId', 'input']);
-    expect(Object.keys(tools[2].inputSchema.properties)).toEqual(['agentDocId', 'serviceDocId', 'input', 'repeat', 'url', 'method', 'body', 'headers', 'maxAmountUsdc']);
-    expect(Object.keys(tools[3].inputSchema.properties)).toEqual(['purchaseId', 'agentDocId', 'serviceDocId', 'input']);
+    expect(Object.keys(tools[1].inputSchema.properties)).toEqual(['url', 'method', 'body', 'headers', 'agentDocId', 'serviceDocId', 'input', 'asset']);
+    expect(Object.keys(tools[2].inputSchema.properties)).toEqual(['agentDocId', 'serviceDocId', 'input', 'repeat', 'url', 'method', 'body', 'headers', 'maxAmountUsdc', 'asset', 'confirmQuote', 'allowUnverified']);
+    expect(Object.keys(tools[3].inputSchema.properties)).toEqual(['purchaseId', 'offset', 'limit', 'agentDocId', 'serviceDocId', 'input']);
     expect(tools[0].annotations).toMatchObject({ readOnlyHint: true });
     expect(tools[1].annotations).toEqual({ readOnlyHint: false, idempotentHint: false, openWorldHint: true });
     expect(tools[1].annotations).not.toHaveProperty('destructiveHint');
@@ -88,7 +88,8 @@ describe('Story 1.1: inert server', () => {
     const dir = home();
     const client = await connect(dir);
     const result = await client.callTool({ name: 'wallet_status', arguments: {} });
-    expect(JSON.parse(result.content[0].text)).toEqual({ code: 'wallet_not_set_up' });
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content[0].text)).toMatchObject({ code: 'wallet_not_set_up', retryable: false, message: expect.any(String), nextStep: expect.any(String) });
     expect(readdirSync(dir)).toEqual([]);
   });
 
@@ -199,7 +200,9 @@ describe('Story 1.1: inert server', () => {
     child.kill();
     const lines = stdout.split('\n').filter(Boolean).map(line => JSON.parse(line));
     expect(lines.every(line => line.jsonrpc === '2.0')).toBe(true);
-    expect(JSON.parse(lines.find(line => line.id === 3).result.content[0].text)).toEqual({ code: 'wallet_not_set_up' });
+    const walletStatusRes = lines.find(line => line.id === 3).result;
+    expect(walletStatusRes.isError).toBe(true);
+    expect(JSON.parse(walletStatusRes.content[0].text)).toMatchObject({ code: 'wallet_not_set_up', retryable: false });
     expect(readdirSync(dir)).toEqual([]);
   }, 20_000);
 
@@ -235,7 +238,7 @@ describe('Story 4.2: qualified provider and trusted selection', () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('no network'));
     const fixture = seller();
     const selected = await select(fixture)(fixture.reference);
-    expect(selected).toEqual({ alias: ALIAS, candidate: candidate(), listedPriceAtomic: '50000', seller: { name: 'Aigora Web Extract' },
+    expect(selected).toEqual({ alias: ALIAS, candidate: candidate(), inputSchema: fixture.card.input_schema, listedPriceAtomic: '50000', seller: { name: 'Aigora Web Extract' },
       selfAgent: { id: null, idVerified: false, registryListed: false } });
     expect(fixture.calls.filter(([kind]) => kind === 'mcp')).toEqual([
       ['mcp', { name: 'get_agent_profile', arguments: { agent_doc_id: fixture.agentDocId } }, ['signal']]]);
@@ -320,7 +323,7 @@ describe('Story 4.2: qualified provider and trusted selection', () => {
 });
 
 describe('Story 2.2: wallet_status', () => {
-  const rpc = (balance = 1_500_000n) => ({ readContract: vi.fn(async ({ address, functionName, args }) => {
+  const rpc = (balance = 1_500_000n) => ({ getChainId: async () => ROW.chainId, readContract: vi.fn(async ({ address, functionName, args }) => {
     if (address !== ROW.usdc || functionName !== 'balanceOf' || args[0] !== WALLET) throw new Error('unexpected read');
     return balance;
   }) });
@@ -330,8 +333,10 @@ describe('Story 2.2: wallet_status', () => {
     return { dir, ledger };
   }
   const expected = { address: WALLET, network: 'celo-sepolia-rc', balance: '1.500000',
+    pendingAmount:'0.000000', availableBalance:'1.500000',
     caps: { perCall: '0.100000', daily: '1.000000', total: '5.000000' }, spentLast24h: '0.000000', spentSinceStart: '0.000000',
-    frozen: false, validFrom: new Date(policy().validFromMs).toISOString(), validUntil: new Date(policy().validUntilMs).toISOString() };
+    frozen: false, approvalMode: 'browser', tier2Policy: 'model_confirm', tier3Enabled: true,
+    validFrom: new Date(policy().validFromMs).toISOString(), validUntil: new Date(policy().validUntilMs).toISOString() };
 
   it('returns address, network, balance, caps, spend, frozen and the window as strings, and only those', async () => {
     const { dir, ledger } = wallet();
@@ -339,24 +344,24 @@ describe('Story 2.2: wallet_status', () => {
     ledger.reserve(evaluate({ row: ROW, kind: 'payment', context: context(), profiles: PROFILES, details: details() }), record({ human: true }));
     ledger.addEvent({ wallet: WALLET, kind: 'freeze' });
     expect(await call(await connect(dir, { rpc: rpc(), now: () => NOW }), 'wallet_status'))
-      .toEqual({ ...expected, spentLast24h: '0.050000', spentSinceStart: '0.050000', frozen: true });
+      .toEqual({ ...expected, pendingAmount:'0.050000', availableBalance:'1.450000', spentLast24h: '0.050000', spentSinceStart: '0.050000', frozen: true });
   });
   it('warns above 5 USDC', async () => {
     const { dir } = wallet();
     expect(await call(await connect(dir, { rpc: rpc(5_000_001n), now: () => NOW }), 'wallet_status'))
-      .toEqual({ ...expected, balance: '5.000001', warning: 'balance_above_5_usdc' });
+      .toEqual({ ...expected, availableBalance:'5.000001', balance: '5.000001', warning: 'balance_above_5_usdc' });
   });
   it('reads the balance as unavailable when the RPC fails, and changes nothing else', async () => {
     const { dir } = wallet();
-    const failing = { readContract: vi.fn(async () => { throw new Error('rpc down'); }) };
-    expect(await call(await connect(dir, { rpc: failing, now: () => NOW }), 'wallet_status')).toEqual({ ...expected, balance: 'unavailable' });
+    const failing = { getChainId: async () => ROW.chainId, readContract: vi.fn(async () => { throw new Error('rpc down'); }) };
+    expect(await call(await connect(dir, { rpc: failing, now: () => NOW }), 'wallet_status')).toEqual({ ...expected, pendingAmount:'unavailable', availableBalance:'unavailable', balance: 'unavailable' });
   });
   it('says policy_untrusted for an edited policy, and wallet_not_set_up once closed', async () => {
     const { dir, ledger } = wallet();
     writeFileSync(join(payDir(dir), 'policy.json'), bytes(policy({ caps: { perCallAtomic: '1', dailyAtomic: '1', totalAtomic: '1' } })));
-    expect(await call(await connect(dir, { rpc: rpc(), now: () => NOW }), 'wallet_status')).toEqual({ code: 'policy_untrusted' });
+    expect(await call(await connect(dir, { rpc: rpc(), now: () => NOW }), 'wallet_status')).toMatchObject({ code: 'policy_untrusted', retryable: false });
     ledger.addEvent({ wallet: WALLET, kind: 'closed' });
-    expect(await call(await connect(dir, { rpc: rpc(), now: () => NOW }), 'wallet_status')).toEqual({ code: 'wallet_not_set_up' });
+    expect(await call(await connect(dir, { rpc: rpc(), now: () => NOW }), 'wallet_status')).toMatchObject({ code: 'wallet_not_set_up', retryable: false });
   });
 });
 
@@ -392,19 +397,21 @@ describe('Provisional AD-405: live curated catalog, client admission, targetOf &
     expect(await selectLive(fixture.reference)).toEqual({ code: 'not_found' });
   });
 
-  it('pins CLIENTS to claude-code, codex-mcp-client, openclaw and hard-refuses claude-ai and claude-desktop', async () => {
-    expect(CLIENTS).toEqual(['claude-code', 'codex-mcp-client', 'openclaw']);
+  it('pins CLIENTS to claude-code, codex-mcp-client, openclaw, opencode, antigravity and hard-refuses claude-ai and claude-desktop', async () => {
+    expect(CLIENTS).toEqual(['claude-code', 'codex-mcp-client', 'openclaw', 'openclaw-bundle-mcp', 'opencode', 'antigravity-client', 'antigravity']);
     expect(REFUSED_CLIENTS).toEqual(['claude-ai', 'claude-desktop']);
     const dir = home();
     seed(payDir(dir), policy({ mainWallet: null }), { now: () => NOW }).close();
     for (const refused of ['claude-ai', 'claude-desktop']) {
       // Hard-refused even if a caller attempts to inject them into custom clients
       const client = await connect(dir, { clients: [...CLIENTS, refused] }, refused);
-      expect(await call(client, 'wallet_status')).toEqual({ code: 'host_unsupported' });
-      expect(await call(client, 'buy_service', { agentDocId: '1', serviceDocId: 's', input: {} })).toEqual({ code: 'host_unsupported' });
+      expect(await call(client, 'wallet_status')).toMatchObject({ code: 'host_unsupported', retryable: false });
+      expect(await call(client, 'buy_service', { agentDocId: '1', serviceDocId: 's', input: {} })).toMatchObject({ code: 'host_unsupported', retryable: false });
     }
     const cursor = await connect(dir, {}, 'cursor');
-    expect(await call(cursor, 'wallet_status')).toEqual({ code: 'host_unsupported' });
+    expect(await call(cursor, 'wallet_status')).toMatchObject({ code: 'host_unsupported', retryable: false });
+    const opencode = await connect(dir, {}, 'opencode');
+    expect(await call(opencode, 'wallet_status', {})).not.toEqual({ code: 'host_unsupported' });
     const openclaw = await connect(dir, {}, 'openclaw');
     expect(await call(openclaw, 'buy_service', { agentDocId: 'bad', serviceDocId: 's', input: {} })).not.toEqual({ code: 'host_unsupported' });
   });
@@ -667,27 +674,27 @@ describe('Provisional AD-405: live curated catalog, client admission, targetOf &
     const selectSepolia = vi.fn(async () => ({ code: 'not_found' }));
     const client = await connect(dir, { rpc: { readContract: async () => 0n }, select: selectSepolia, now: () => NOW });
     const mainnetDocId = `42220_0x8004a169fb4a3325136eb29fa0ceb6d2e539a432_9993`;
-    expect(await call(client, 'buy_service', { agentDocId: mainnetDocId, serviceDocId: 's', input: {} })).toEqual({ code: 'network_mismatch' });
-    expect(await call(client, 'get_purchase', { agentDocId: mainnetDocId, serviceDocId: 's', input: {} })).toEqual({ code: 'network_mismatch' });
+    expect(await call(client, 'buy_service', { agentDocId: mainnetDocId, serviceDocId: 's', input: {} })).toMatchObject({ code: 'network_mismatch', retryable: false });
+    expect(await call(client, 'get_purchase', { agentDocId: mainnetDocId, serviceDocId: 's', input: {} })).toMatchObject({ code: 'network_mismatch', retryable: false });
     expect(selectSepolia).not.toHaveBeenCalled();
 
     // Matching chain prefix proceeds normally to selection
     expect(await call(client, 'buy_service', { agentDocId: `11142220_0x8004a818bfb912233c491871b3d84c89a494bd9e_1`, serviceDocId: 's', input: {} }))
-      .toEqual({ code: 'not_found' });
+      .toMatchObject({ code: 'not_found', retryable: false });
   });
 
   it('allows read-only wallet_status and get_purchase recovery on legacy celo-mainnet-trial ledgers, while blocking buy_service', async () => {
     const dir = home();
     seed(payDir(dir), policy({ network: 'celo-mainnet-trial', chainId: 42220, mainWallet: null }), { now: () => NOW }).close();
-    const mainnetRpc = { readContract: vi.fn(async () => 1_000_000n) };
+    const mainnetRpc = { getChainId: async () => 42220, readContract: vi.fn(async () => 1_000_000n) };
     const mainnetSelect = vi.fn(async () => ({ code: 'not_found' }));
     const client = await connect(dir, { mainnet: { rpc: mainnetRpc, select: mainnetSelect }, now: () => NOW });
 
     expect(await call(client, 'wallet_status')).toMatchObject({ address: WALLET, network: 'celo-mainnet-trial', balance: '1.000000' });
     expect(await call(client, 'buy_service', { agentDocId: '42220_0x8004a169fb4a3325136eb29fa0ceb6d2e539a432_9993', serviceDocId: 's', input: {} }))
-      .toEqual({ code: 'network_unsupported' });
+      .toMatchObject({ code: 'network_unsupported', retryable: false });
     expect(await call(client, 'get_purchase', { agentDocId: '42220_0x8004a169fb4a3325136eb29fa0ceb6d2e539a432_9993', serviceDocId: 's', input: {} }))
-      .toEqual({ code: 'not_found' });
+      .toMatchObject({ code: 'not_found', retryable: false });
     expect(mainnetSelect).toHaveBeenCalledTimes(1);
   });
 
@@ -700,7 +707,7 @@ describe('Provisional AD-405: live curated catalog, client admission, targetOf &
     seed(payDir(dirDarwin), policy({ mainWallet: null, keychain: { service: 'org.aigora.pay.0123456789abcdef', account: WALLET } }), { now: () => NOW }).close();
     const signerDarwin = { unlock: vi.fn(async () => {}), presence: vi.fn(async () => true), sign: vi.fn() };
     const openPassDarwin = vi.fn(async () => ({ ok: true, passphrase: pass }));
-    const srvDarwin = createServer({ home: dirDarwin, rpc: { readContract: async () => 1_000_000n }, select: async () => ({ code: 'not_found' }),
+    const srvDarwin = createServer({ home: dirDarwin, rpc: { getChainId: async () => ROW.chainId, readContract: async () => 1_000_000n }, select: async () => ({ code: 'not_found' }),
       signer: signerDarwin, openPassphrase: openPassDarwin, now: () => NOW });
     expect('startUnlock' in srvDarwin).toBe(false);
     expect(openPassDarwin).not.toHaveBeenCalled();
@@ -760,13 +767,13 @@ describe('Provisional AD-405: live curated catalog, client admission, targetOf &
     expect(passphraseDisplay({ wallet: WALLET, reason: 'unlock wallet for payment' }).submitted)
       .toBe('Passphrase sent — check your assistant for status.');
     openPassphrase.mockResolvedValueOnce({ ok: false, code: 'cancelled' });
-    expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } })).toEqual({ code: FILE_UNLOCK_CODES.CANCELLED });
+    expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } })).toMatchObject({ code: FILE_UNLOCK_CODES.CANCELLED, retryable: true });
     openPassphrase.mockResolvedValueOnce({ ok: false, code: 'unavailable' });
-    expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } })).toEqual({ code: FILE_UNLOCK_CODES.UNAVAILABLE });
+    expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } })).toMatchObject({ code: FILE_UNLOCK_CODES.UNAVAILABLE, retryable: false });
     openPassphrase.mockResolvedValueOnce({ ok: true, passphrase: 'wrong-passphrase-one' });
-    expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } })).toEqual({ code: FILE_UNLOCK_CODES.INCORRECT });
+    expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } })).toMatchObject({ code: FILE_UNLOCK_CODES.INCORRECT, retryable: false });
     openPassphrase.mockResolvedValueOnce({ ok: true, passphrase: 'wrong-passphrase-two' });
-    expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } })).toEqual({ code: FILE_UNLOCK_CODES.INCORRECT });
+    expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } })).toMatchObject({ code: FILE_UNLOCK_CODES.INCORRECT, retryable: false });
     expect(openPassphrase).toHaveBeenCalledTimes(4);
     expect(signer.unlock).toHaveBeenCalledTimes(2);
     expect(signer.sign).not.toHaveBeenCalled();
@@ -775,7 +782,7 @@ describe('Provisional AD-405: live curated catalog, client admission, targetOf &
     for (const preservedCode of ['storage_path_unsafe', 'keychain_unavailable']) {
       openPassphrase.mockResolvedValueOnce({ ok: true, passphrase: pass });
       signer.unlock.mockRejectedValueOnce(Object.assign(new Error(preservedCode), { code: preservedCode }));
-      expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } })).toEqual({ code: preservedCode });
+      expect(await call(client, 'buy_service', { ...fixture.reference, input: { url: result.url } })).toMatchObject({ code: preservedCode, retryable: false });
     }
 
     // 4. Mid-prompt AbortSignal on single caller aborts passphrase page cleanly and allows next call to retry.
@@ -1328,6 +1335,7 @@ describe('0.3.2 resilience: rowMcp reconnect, signerClient reader error guard, a
     const rpcEntered = new Promise(r => { enteredRpc = r; });
     const rpcGate = new Promise(r => { releaseRpc = r; });
     const hangingRpc = {
+      getChainId: async () => ROW.chainId,
       readContract: vi.fn(async () => {
         enteredRpc();
         await rpcGate;

@@ -20,5 +20,115 @@
         "selfAgentId": "197"
       }
     ]
+  },
+  {
+    "serviceKey": "x-search-v1",
+    "operationId": "x_search",
+    "serviceVersion": "1",
+    "path": "/x/search",
+    "inputSchemaHash": "2d02af898133019ff913590fe68c21a141457e5170fff3b979575ab2f18a4ff8",
+    "outputSchemaHash": "18e202097bae59b9d351fa79ea8e5498d8ad51f67bd35425950c14bfce031c4a",
+    "maxTimeoutSeconds": 120,
+    "deliveryPolicy": "canonical_receipt",
+    "recoveryProfile": "aigora-private-get-v1",
+    "providers": [
+      {
+        "chainId": 42220,
+        "identityRegistry": "0x8004a169fb4a3325136eb29fa0ceb6d2e539a432",
+        "registryAgentId": "10000",
+        "origin": "https://agents.aigora.org",
+        "payTo": "0x9478b729d8fe37575fe79fde6259e0179a839d15",
+        "amountAtomic": "3750",
+        "selfAgentId": "197"
+      }
+    ]
+  },
+  {
+    "serviceKey": "x-user-posts-v1",
+    "operationId": "x_user_posts",
+    "serviceVersion": "1",
+    "path": "/x/user/posts",
+    "inputSchemaHash": "da77064fea3fd7bbe5e69e4080cfe25d35a3016369753863e9f2e9dd09a8b6db",
+    "outputSchemaHash": "18e202097bae59b9d351fa79ea8e5498d8ad51f67bd35425950c14bfce031c4a",
+    "maxTimeoutSeconds": 120,
+    "deliveryPolicy": "canonical_receipt",
+    "recoveryProfile": "aigora-private-get-v1",
+    "providers": [
+      {
+        "chainId": 42220,
+        "identityRegistry": "0x8004a169fb4a3325136eb29fa0ceb6d2e539a432",
+        "registryAgentId": "10000",
+        "origin": "https://agents.aigora.org",
+        "payTo": "0x9478b729d8fe37575fe79fde6259e0179a839d15",
+        "amountAtomic": "3938",
+        "selfAgentId": "197"
+      }
+    ]
+  },
+  {
+    "serviceKey": "tube-summary-v2",
+    "operationId": "tube_summary",
+    "serviceVersion": "2",
+    "path": "/tube/summary",
+    "inputSchemaHash": "41977e91c11996eb58b6809afe34838de06e173f400bd9977183394fc567a662",
+    "outputSchemaHash": "0e26bd801acb9b704464c694aa52d9f0ef2148ce2d8c358b3531a78acc7bf4d3",
+    "maxTimeoutSeconds": 120,
+    "deliveryPolicy": "canonical_receipt",
+    "recoveryProfile": "aigora-private-get-v1",
+    "providers": [
+      {
+        "chainId": 42220,
+        "identityRegistry": "0x8004a169fb4a3325136eb29fa0ceb6d2e539a432",
+        "registryAgentId": "10001",
+        "origin": "https://agents.aigora.org",
+        "payTo": "0x9478b729d8fe37575fe79fde6259e0179a839d15",
+        "amountAtomic": "10000",
+        "selfAgentId": "197"
+      }
+    ]
+  },
+  {
+    "serviceKey": "site-brief-v2",
+    "operationId": "site_brief",
+    "serviceVersion": "2",
+    "path": "/web/brief",
+    "inputSchemaHash": "60a1195047629d1ede20f310a53b435202719291e07bb623c3dcb8c666bfb3c9",
+    "outputSchemaHash": "141fc68449e1b3aa90c0d928856c0829434eb9e4a0185b3bff651c70091938a6",
+    "maxTimeoutSeconds": 120,
+    "deliveryPolicy": "canonical_receipt",
+    "recoveryProfile": "aigora-private-get-v1",
+    "providers": [
+      {
+        "chainId": 42220,
+        "identityRegistry": "0x8004a169fb4a3325136eb29fa0ceb6d2e539a432",
+        "registryAgentId": "10002",
+        "origin": "https://agents.aigora.org",
+        "payTo": "0x9478b729d8fe37575fe79fde6259e0179a839d15",
+        "amountAtomic": "40000",
+        "selfAgentId": "197"
+      }
+    ]
+  },
+  {
+    "serviceKey": "celo-explain-v1",
+    "operationId": "celo",
+    "serviceVersion": "1",
+    "path": "/celo/explain",
+    "inputSchemaHash": "8562b09fdd931e6f7d5590e9397938b503e3f463563b1f8957373e1504c52616",
+    "outputSchemaHash": "e869d742cf81441f52b49f6120838af1de973011ba242dcb592642998609d1af",
+    "maxTimeoutSeconds": 120,
+    "deliveryPolicy": "canonical_receipt",
+    "recoveryProfile": "aigora-private-get-v1",
+    "providers": [
+      {
+        "chainId": 42220,
+        "identityRegistry": "0x8004a169fb4a3325136eb29fa0ceb6d2e539a432",
+        "registryAgentId": "10003",
+        "origin": "https://agents.aigora.org",
+        "payTo": "0x9478b729d8fe37575fe79fde6259e0179a839d15",
+        "amountAtomic": "10000",
+        "selfAgentId": "197"
+      }
+    ]
   }
 ]

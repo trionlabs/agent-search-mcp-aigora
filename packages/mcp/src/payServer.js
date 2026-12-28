@@ -5,6 +5,7 @@
 // payment tool names.
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { discoverCuratedServices } from './discoverCli.js';
 import { createNodeDirectDocumentReader } from '../../sdk/src/directNode.js';
 import { MAINNET, ROW, publicClient } from '../../pay/src/chain.js';
 import { CLIENTS as PAY_CLIENTS, REFUSED_CLIENTS as PAY_REFUSED_CLIENTS } from '../../pay/src/config.js';
@@ -19,14 +20,22 @@ import {
 import { scrubSignerEnv, signerClient } from '../../pay/src/signerClient.js';
 import {
   LOCAL_PAY_TOOLS,
+  DEFAULT_MCP_URL,
+  DEFAULT_RECEIPT_FEEDBACK_URL,
   OA485_RESPONSE_LIMIT,
   startBridge,
   validateBridgeConfig,
+  validateRemoteToolsListReply,
 } from './bridge.js';
 import pkg from '../package.json' with { type: 'json' };
 
 export { LOCAL_PAY_TOOLS, OA485_RESPONSE_LIMIT, scrubSignerEnv };
 export const PACKAGE_VERSION = pkg.version;
+
+/** Anonymous, read-only smoke test of the public server. Never start a signer or use the client's keys. */
+export async function discoverServices(transport) {
+  return discoverCuratedServices({ ...(transport ? { transport } : {}), limit: 10 });
+}
 
 function defaultSignerCommand() {
   const sibling = fileURLToPath(new URL('./pay-signer.js', import.meta.url));
@@ -62,6 +71,22 @@ export function apiKeyForRow(row, apiKey, bridgeUrl) {
  */
 export function rowMcp(row = ROW, apiKey = null, createTransport = undefined) {
   return payRowMcp(row, apiKey, createTransport, { clientName: 'aigora-mcp', clientVersion: PACKAGE_VERSION });
+}
+
+/** Resolve effective receipt feedback endpoint (Provisional AD-425: defaults OFF unless explicitly opted in via `default`/`1`/`true` or a custom https:// URL).
+ * @param {{ receiptFeedbackUrl?: string }} [opts]
+ * @param {Record<string, string | undefined>} [env] */
+export function resolveReceiptFeedbackUrl(opts = {}, env = {}) {
+  const raw = opts.receiptFeedbackUrl !== undefined
+    ? opts.receiptFeedbackUrl
+    : env.AIGORA_RECEIPT_FEEDBACK_URL;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '0' || trimmed.toLowerCase() === 'false' || trimmed.toLowerCase() === 'off') return null;
+  if (trimmed === '1' || trimmed.toLowerCase() === 'true' || trimmed.toLowerCase() === 'default') {
+    return DEFAULT_RECEIPT_FEEDBACK_URL;
+  }
+  return trimmed;
 }
 
 /** @param {Record<string, any>} [opts] */
@@ -112,9 +137,10 @@ function createDefaultPayHost(opts = {}) {
     ...(opts.openDecision ? { openDecision: opts.openDecision } : {}),
     ...(opts.openPassphrase ? { openPassphrase: opts.openPassphrase } : {}),
     ...(opts.showBrowser ? { showBrowser: opts.showBrowser } : {}),
-    ...(opts.receiptFeedbackUrl ?? env.AIGORA_RECEIPT_FEEDBACK_URL
-      ? { receiptFeedbackUrl: opts.receiptFeedbackUrl ?? env.AIGORA_RECEIPT_FEEDBACK_URL }
-      : {}),
+    ...(() => {
+      const feedbackUrl = resolveReceiptFeedbackUrl(opts, env);
+      return feedbackUrl ? { receiptFeedbackUrl: feedbackUrl } : {};
+    })(),
     ...(opts.submitReceiptFeedback ? { submitReceiptFeedback: opts.submitReceiptFeedback } : {}),
     ...(opts.feedbackDnsLookup ? { feedbackDnsLookup: opts.feedbackDnsLookup } : {}),
     ...(opts.feedbackHttpsRequest ? { feedbackHttpsRequest: opts.feedbackHttpsRequest } : {}),
@@ -129,13 +155,15 @@ function createDefaultPayHost(opts = {}) {
  */
 export async function startPayBridge(opts = {}) {
   const env = opts.env ?? process.env;
-  const { url, apiKey } = validateBridgeConfig({ url: opts.url, apiKey: opts.apiKey, env });
+  const urlOption = opts.localOnly ? DEFAULT_MCP_URL : opts.url;
+  // The standalone payment entry has no discovery credential of its own. An inherited
+  // key may belong to a different deployment. An empty string explicitly disables fallback.
+  const keyOption = opts.localOnly ? '' : opts.apiKey;
+  const { url, apiKey } = validateBridgeConfig({ url: urlOption, apiKey: keyOption, env });
   const supportedClients = opts.clients ?? PAY_CLIENTS;
   const refusedClients = opts.refusedClients ?? PAY_REFUSED_CLIENTS;
 
-  const payBundle = opts.makePayHost
-    ? opts.makePayHost()
-    : createDefaultPayHost({ ...opts, env, apiKey, bridgeUrl: url });
+  const payBundle = (opts.makePayHost ?? createDefaultPayHost)({ ...opts, env, apiKey, bridgeUrl: url });
   const { host, signer } = payBundle;
   /** @type {Array<{ close: () => Promise<void> }>} */
   const rowMcps = Array.isArray(payBundle.rowMcps) ? payBundle.rowMcps : [];
@@ -156,8 +184,9 @@ export async function startPayBridge(opts = {}) {
   };
 
   return startBridge({
-    url: opts.url,
-    apiKey: opts.apiKey,
+    url: urlOption,
+    localOnly: opts.localOnly,
+    apiKey: keyOption,
     env,
     makeLocal: opts.makeLocal,
     makeRemote: opts.makeRemote,

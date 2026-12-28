@@ -8,11 +8,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { CELO_MAINNET_USDC } from '@aigora/sdk';
+import { assertReviewedDirectOperation } from '@aigora/sdk/direct';
 import { MAINNET, ROW } from '../src/chain.js';
 import { payDir } from '../src/ledger.js';
-import { inputDigest } from '../src/policy.js';
-import { createPayHost, LOCAL_PAY_TOOLS, RESPONSE_LIMIT } from '../src/payHost.js';
-import { createSelection } from '../src/selection.js';
+import { fingerprint, inputDigest } from '../src/policy.js';
+import { createPayHost, LOCAL_PAY_TOOLS, QUOTE_RESPONSE_LIMIT, RESPONSE_LIMIT } from '../src/payHost.js';
+import { createSelection, rowMcp } from '../src/selection.js';
 import { createSigner } from '../src/signer.js';
 import SHIPPED from '../src/profiles.json' with { type: 'json' };
 import { NOW, OWNER, PROFILES, TEST_KEY, WALLET, candidate, policy, seed } from './helpers/fixtures.js';
@@ -28,7 +29,7 @@ function setupMainnetHost({ fetchImpl, openDecision = vi.fn(async () => 'approve
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'aigora-tier2-')));
   const dir = payDir(home);
   const ledger = seed(dir, policy({ network: 'celo-mainnet', chainId: 42220, mainWallet: null }), { now: () => NOW });
-  const rpc = { readContract: vi.fn(async () => balance) };
+  const rpc = { getChainId: vi.fn(async () => 42220), readContract: vi.fn(async () => balance), getBalance: vi.fn(async () => 0n) };
   const core = createSigner({ dir, keyStore: { read: async () => TEST_KEY }, now: () => NOW });
   const signer = {
     unlock: vi.fn(() => core.unlock()),
@@ -91,11 +92,13 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
       expect(x.host.isAdmittedHost('claude-desktop')).toBe(false);
 
       const refused = await x.call('quote_service', { url: vendorUrl }, { clientName: 'claude-desktop' });
-      expect(refused.parsed).toEqual({ code: 'host_unsupported' });
+      expect(refused.raw.isError).toBe(true);
+      expect(refused.parsed).toMatchObject({ code: 'host_unsupported', retryable: false, message: expect.any(String), nextStep: expect.any(String) });
 
       const quoted = await x.call('quote_service', { url: vendorUrl, method: 'POST', body: { city: 'Istanbul' } });
       expect(quoted.parsed).toMatchObject({
         tier: 'standard_x402',
+        scheme: 'exact',
         protocolVersion: 2,
         network: 'eip155:42220',
         chainId: 42220,
@@ -116,6 +119,78 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
     }
   });
 
+  it('can pay an exact USDC price with zero CELO and keeps an interrupted payment reserved', async () => {
+    const paid = vi.fn(() => { throw Error('lost response'); });
+    const x = setupMainnetHost({ balance:25_000n, fetchImpl:async (_url, init) =>
+      init.headers['payment-signature'] ? paid() : v2Challenge() });
+    const args = { url:vendorUrl, maxAmountUsdc:'0.025' };
+    try {
+      const first = (await x.call('buy_service', args)).parsed;
+      expect(first).toMatchObject({ payment:'unknown', purchaseId:expect.any(String), paymentVerified:false });
+      expect(x.signer.sign.mock.calls[0][0].primaryType).toBe('TransferWithAuthorization');
+      expect((await x.call('wallet_status')).parsed).toMatchObject({
+        balance:'0.025000', availableBalance:'0.000000', pendingAmount:'0.025000',
+      });
+      expect((await x.call('get_purchase', { purchaseId:first.purchaseId })).parsed).toMatchObject({
+        outcome:'unknown', status:'signed', settled:false,
+      });
+      expect((await x.call('buy_service', args)).parsed.code).toBe('funding_unavailable');
+      expect(x.rpc.getBalance).not.toHaveBeenCalled();
+      expect(x.openDecision).toHaveBeenCalledOnce();
+      expect(x.signer.sign).toHaveBeenCalledOnce();
+      expect(paid).toHaveBeenCalledOnce();
+    } finally { x.ledger.close(); await x.host.close(); }
+  });
+
+  it('rejects a wrong RPC network before approval and rechecks it before signing', async () => {
+    const x = setupMainnetHost({ fetchImpl:async () => v2Challenge() });
+    try {
+      const args = { url:vendorUrl, maxAmountUsdc:'0.025' };
+      x.rpc.getChainId.mockResolvedValue(1);
+      expect((await x.call('wallet_status')).parsed.availableBalance).toBe('unavailable');
+      expect((await x.call('buy_service', args)).parsed.code).toBe('network_mismatch');
+      expect(x.signer.unlock).not.toHaveBeenCalled();
+      x.rpc.getChainId.mockResolvedValueOnce(42220);
+      expect((await x.call('buy_service', args)).parsed.code).toBe('network_mismatch');
+      expect(x.openDecision).toHaveBeenCalledOnce();
+      expect(x.signer.sign).not.toHaveBeenCalled();
+      expect(x.ledger.payments().map(row => row.status)).toEqual(['released']);
+    } finally { x.ledger.close(); await x.host.close(); }
+  });
+
+  it.each([
+    [24_999n, 'funding_unavailable', 'available balance after pending payments'],
+    [null, 'rpc_unavailable', 'could not be read'],
+  ])('checks a standard buy before unlock or approval when balance is %s', async (balance, code, message) => {
+    const x = setupMainnetHost({ fetchImpl: async () => v2Challenge(), balance });
+    try {
+      const out = await x.call('buy_service', { url: vendorUrl, maxAmountUsdc: '0.05' });
+      expect(out.parsed).toMatchObject({ code, hint: expect.stringContaining(message), retryable: code === 'rpc_unavailable' || code === 'funding_unavailable' });
+      expect(x.signer.unlock).not.toHaveBeenCalled();
+      expect(x.signer.sign).not.toHaveBeenCalled();
+      expect(x.openDecision).not.toHaveBeenCalled();
+      expect(x.ledger.payments()).toEqual([]);
+    } finally {
+      x.ledger.close();
+      await x.host.close();
+    }
+  });
+
+  it('checks a standard buy at the quoted price, then checks again after approval before signing', async () => {
+    const x = setupMainnetHost({ fetchImpl: async () => v2Challenge(), balance: 0n });
+    try {
+      x.rpc.readContract.mockResolvedValueOnce(25_000n);
+      const out = await x.call('buy_service', { url: vendorUrl, maxAmountUsdc: '0.05' });
+      expect(out.parsed).toMatchObject({ code: 'funding_unavailable', purchaseId: expect.any(String) });
+      expect(x.openDecision).toHaveBeenCalledTimes(1);
+      expect(x.signer.sign).not.toHaveBeenCalled();
+      expect(x.ledger.payments().map(row => row.status)).toEqual(['released']);
+    } finally {
+      x.ledger.close();
+      await x.host.close();
+    }
+  });
+
   it('Tier 2 direct URL buy_service ALWAYS requires human approval with exact Tier 2 banner, NEVER writes approvals, supports OA-485 clamping and get_purchase({ purchaseId })', async () => {
     const fetchImpl = vi.fn(async (_url, init) => {
       if (!init.headers['payment-signature']) return v2Challenge('25000');
@@ -127,17 +202,18 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
         amount: '25000',
         payTo,
       });
-      return Response.json({ weather: 'sunny', notes: 'x'.repeat(12_000) }, { status: 200, headers: { 'payment-response': receipt } });
+      return Response.json({ weather: 'sunny', notes: 'x'.repeat(75_000) }, { status: 200, headers: { 'payment-response': receipt } });
     });
     const x = setupMainnetHost({ fetchImpl });
     try {
       // 1. maxAmountUsdc ceiling stops BEFORE approval page or unlock.
       const tooExpensive = await x.call('buy_service', { url: vendorUrl, body: { city: 'Istanbul' }, maxAmountUsdc: '0.01' });
       expect(tooExpensive.parsed).toMatchObject({ code: 'price_exceeds_max', decision: { by: 'policy', codes: ['price_exceeds_max'] } });
+      expect(x.rpc.readContract).not.toHaveBeenCalled();
       expect(x.openDecision).not.toHaveBeenCalled();
       expect(x.signer.unlock).not.toHaveBeenCalled();
 
-      // 2. Valid Tier 2 buy shows exact Tier 2 banner, delivers OA-485 clamped <= 8192 B envelope, and writes ZERO approvals!
+      // 2. Valid Tier 2 buy shows exact Tier 2 banner, delivers OA-485 clamped <= 65536 B envelope, caches full result to ~/.aigora/results/, and writes ZERO approvals!
       const bought1 = await x.call('buy_service', { url: vendorUrl, body: { city: 'Istanbul' }, maxAmountUsdc: '0.05' }, { requestId: 't2-1' });
       expect(Buffer.byteLength(JSON.stringify(bought1.raw), 'utf8')).toBeLessThanOrEqual(RESPONSE_LIMIT);
       expect(bought1.parsed).toMatchObject({
@@ -152,8 +228,11 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
           operation: 'standard_x402',
           trust: 'untrusted_provider_data',
           truncated: true,
+          nextOffset: 0,
+          savedPath: join(x.home, '.aigora', 'results', `${bought1.parsed.purchaseId}.json`),
         },
       });
+      expect(bought1.parsed.result.totalBytes).toBeGreaterThan(75_000);
       expect(JSON.stringify(bought1.parsed)).not.toContain(txHash);
       expect(x.pages).toHaveLength(1);
       expect(Object.fromEntries(x.pages[0].rows).Tier).toBe('Standard x402 (mandatory human approval — no seller recovery guarantee)');
@@ -166,7 +245,7 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
       expect(x.pages).toHaveLength(2);
       expect(x.ledger.approvals(WALLET)).toEqual([]);
 
-      // 4. get_purchase({ purchaseId }) returns model-safe ledger summary with outcome='seller_reported' (unconfirmed Tier 2 stays in-flight!).
+      // 4. get_purchase({ purchaseId }) returns model-safe ledger summary + cache metadata with outcome='seller_reported' (unconfirmed Tier 2 stays in-flight!).
       expect(x.ledger.inFlightRows(WALLET)).toHaveLength(2);
       const lookup = await x.call('get_purchase', { purchaseId: bought1.parsed.purchaseId });
       expect(lookup.parsed).toMatchObject({
@@ -176,8 +255,37 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
         outcome: 'seller_reported',
         settled: false,
         amountAtomic: '25000',
+        resultAvailable: true,
+        savedPath: join(x.home, '.aigora', 'results', `${bought1.parsed.purchaseId}.json`),
+        totalBytes: bought1.parsed.result.totalBytes,
       });
       expect(JSON.stringify(lookup.parsed)).not.toContain(txHash);
+
+      // 4b. Paginate the full Tier 2 cached body offline with zero RPC/seller/signer calls!
+      const fetchCallsBefore = fetchImpl.mock.calls.length;
+      const rpcCallsBefore = x.rpc.readContract.mock.calls.length;
+      const signCallsBefore = x.signer.sign.mock.calls.length;
+      let offset = bought1.parsed.result.nextOffset;
+      let fullJson = '';
+      for (;;) {
+        const page = await x.call('get_purchase', { purchaseId: bought1.parsed.purchaseId, offset, limit: 60_000 });
+        expect(Buffer.byteLength(JSON.stringify(page.raw), 'utf8')).toBeLessThanOrEqual(RESPONSE_LIMIT);
+        expect(page.parsed.result).toMatchObject({ trust: 'untrusted_provider_data', format: 'text_chunk' });
+        fullJson += page.parsed.result.content;
+        offset = page.parsed.result.nextOffset;
+        if (!page.parsed.result.hasMore) break;
+      }
+      expect(JSON.parse(fullJson)).toEqual({ weather: 'sunny', notes: 'x'.repeat(75_000) });
+      expect(fetchImpl.mock.calls.length).toBe(fetchCallsBefore);
+      expect(x.rpc.readContract.mock.calls.length).toBe(rpcCallsBefore);
+      expect(x.signer.sign.mock.calls.length).toBe(signCallsBefore);
+
+      // 5. The reported payments can still settle. 0.05 USDC covers both but leaves nothing for a third.
+      x.rpc.readContract.mockResolvedValueOnce(50_000n);
+      const blocked = await x.call('buy_service', { url: vendorUrl, maxAmountUsdc: '0.05' });
+      expect(blocked.parsed).toMatchObject({ code: 'funding_unavailable', hint: expect.stringContaining('available balance after pending payments') });
+      expect(x.pages).toHaveLength(2);
+      expect(x.signer.sign).toHaveBeenCalledTimes(2);
     } finally {
       x.ledger.close();
       await x.host.close();
@@ -248,7 +356,7 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
         protocolVersion: 1,
         amountAtomic: '10000',
         payeeAssociation: 'registered_agent_wallet',
-        registrationBlockNumber: '123',
+        registrationBlockNumber: '120',
         requiresHumanApproval: true,
       });
 
@@ -264,14 +372,14 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
         decision: { by: 'human', codes: ['standard_x402'] },
       });
       expect(Object.fromEntries(x.pages[0].rows).Seller).toBe(`Aigora Web Extract (agent #${fixture.profile.agentId})`);
-      expect(Object.fromEntries(x.pages[0].rows)['Payee address']).toBe(`${payTo} · matches on-chain agent wallet (block #123)`);
+      expect(Object.fromEntries(x.pages[0].rows)['Payee address']).toBe(`${payTo} · matches on-chain agent wallet (block #120)`);
       expect(JSON.parse(bought.parsed.result.content)).toEqual({ answer: 'from-v1-async' });
       expect(x.ledger.approvals(WALLET)).toEqual([]);
 
       // 3. Must-Fix #3: corrupt policy.json surfaces `policy_invalid` (not `wallet_not_set_up`) in createPayHost.
       writeFileSync(join(x.dir, 'policy.json'), '{broken', { mode: 0o600 });
       const bad = await x.call('buy_service', { url: vendorUrl, maxAmountUsdc: '0.05' });
-      expect(bad.parsed).toEqual({ code: 'policy_invalid' });
+      expect(bad.parsed).toMatchObject({ code: 'policy_invalid', retryable: false });
     } finally {
       x.ledger.close();
       await x.host.close();
@@ -295,7 +403,7 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
     try {
       // Unapproved Tier 1 seller -> requiresHumanApproval: true (never falsely false).
       const qUnapproved = await x.call('quote_service', { ...fixture.reference });
-      expect(qUnapproved.parsed).toMatchObject({ tier: 'aigora_curated', amountAtomic: '10000', requiresHumanApproval: true, recoveryGuaranteed: true });
+      expect(qUnapproved.parsed).toMatchObject({ tier: 'aigora_curated', scheme: 'exact', amountAtomic: '10000', requiresHumanApproval: true, recoveryGuaranteed: true });
 
       // After approving seller fingerprint -> requiresHumanApproval: false (auto-pay eligible).
       const sel = await select(fixture.reference);
@@ -306,7 +414,7 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
 
       // Tier 1 buy_service with maxAmountUsdc below candidate amount ($0.01) stops pre-unlock with price_exceeds_max!
       const overMax = await x.call('buy_service', { ...fixture.reference, input: { url: 'https://example.com/' }, maxAmountUsdc: '0.005' });
-      expect(overMax.parsed).toEqual({ code: 'price_exceeds_max' });
+      expect(overMax.parsed).toMatchObject({ code: 'price_exceeds_max', retryable: false });
       expect(x.signer.unlock).not.toHaveBeenCalled();
       expect(fetchTier1).not.toHaveBeenCalled();
     } finally {
@@ -497,7 +605,7 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
 
       // A brand-new unpaid input at the raised $0.08 price with maxAmountUsdc: '0.05' still refuses with price_exceeds_max!
       const newTooHigh = await callPaid('buy_service', { ...paidFixture.reference, input: { url: 'https://example.com/unpaid' }, maxAmountUsdc: '0.05' }, 'p3');
-      expect(newTooHigh).toEqual({ code: 'price_exceeds_max' });
+      expect(newTooHigh).toMatchObject({ code: 'price_exceeds_max', retryable: false });
       expect(paidSigner.sign).toHaveBeenCalledTimes(signCallsAfterFirst);
     } finally {
       paidLedger.close();
@@ -592,9 +700,9 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
     const xSpoofUrl = setupMainnetHost({ fetchImpl: spoofUrlFetch, select: spoofUrlSelect });
     try {
       const q = await xSpoofUrl.call('quote_service', { ...spoofUrlFixture.reference });
-      expect(q.parsed).toEqual({ code: 'stale' });
+      expect(q.parsed).toMatchObject({ code: 'stale', retryable: true });
       const b = await xSpoofUrl.call('buy_service', { ...spoofUrlFixture.reference, input: { q: 'hi' } });
-      expect(b.parsed).toEqual({ code: 'stale' });
+      expect(b.parsed).toMatchObject({ code: 'stale', retryable: true });
       expect(spoofUrlFetch).not.toHaveBeenCalled();
       expect(xSpoofUrl.openDecision).not.toHaveBeenCalled();
       expect(xSpoofUrl.signer.unlock).not.toHaveBeenCalled();
@@ -635,9 +743,10 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
         wouldRefuse: 'payee_mismatch',
       });
       const b = await xSpoofPayee.call('buy_service', { ...spoofPayeeFixture.reference, input: { q: 'hi' } });
-      expect(b.parsed).toEqual({
+      expect(b.parsed).toMatchObject({
         code: 'payee_mismatch',
         decision: { by: 'policy', codes: ['payee_mismatch'] },
+        retryable: false,
       });
       expect(xSpoofPayee.openDecision).not.toHaveBeenCalled();
       expect(xSpoofPayee.signer.unlock).not.toHaveBeenCalled();
@@ -645,10 +754,10 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
 
       // Also verify dirty cache & metadata.active === false fail closed with stale.
       spoofPayeeFixture.profile.metadata.dirty = true;
-      expect((await xSpoofPayee.call('buy_service', { ...spoofPayeeFixture.reference, input: { q: 'hi' } })).parsed).toEqual({ code: 'stale' });
+      expect((await xSpoofPayee.call('buy_service', { ...spoofPayeeFixture.reference, input: { q: 'hi' } })).parsed).toMatchObject({ code: 'stale', retryable: true });
       spoofPayeeFixture.profile.metadata.dirty = false;
       spoofPayeeFixture.metadata.active = false;
-      expect((await xSpoofPayee.call('buy_service', { ...spoofPayeeFixture.reference, input: { q: 'hi' } })).parsed).toEqual({ code: 'stale' });
+      expect((await xSpoofPayee.call('buy_service', { ...spoofPayeeFixture.reference, input: { q: 'hi' } })).parsed).toMatchObject({ code: 'stale', retryable: true });
     } finally {
       xSpoofPayee.ledger.close();
       await xSpoofPayee.host.close();
@@ -690,17 +799,13 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
       expect(q.parsed).toMatchObject({
         tier: 'standard_x402',
         payTo: OWNER.toLowerCase(),
-        payeeAssociation: 'registered_owner',
-        registrationBlockNumber: '123',
+        payeeAssociation: 'payee_not_set',
+        wouldRefuse: 'payee_not_set',
+        registrationBlockNumber: '120',
       });
-      const bought = await xOwner.call('buy_service', { ...ownerFixture.reference, input: { q: 'hi' } }, { requestId: 'owner-1' });
-      expect(bought.parsed).toMatchObject({ tier: 'standard_x402', state: 'delivered' });
-      expect(Object.fromEntries(xOwner.pages[0].rows)['Payee address']).toBe(`${OWNER.toLowerCase()} · matches on-chain owner (block #123)`);
-
-      // Mismatch against owner still fails closed with payee_mismatch.
-      currentPayee = attackerPayee;
-      const mismatch = await xOwner.call('buy_service', { ...ownerFixture.reference, input: { q: 'hi' } }, { requestId: 'owner-2' });
-      expect(mismatch.parsed).toEqual({ code: 'payee_mismatch', decision: { by: 'policy', codes: ['payee_mismatch'] } });
+      const refused = await xOwner.call('buy_service', { ...ownerFixture.reference, input: { q: 'hi' } }, { requestId: 'owner-1' });
+      expect(refused.parsed).toMatchObject({ code: 'payee_not_set', retryable: false });
+      expect(xOwner.openDecision).not.toHaveBeenCalled();
     } finally {
       xOwner.ledger.close();
       await xOwner.host.close();
@@ -725,8 +830,8 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
     });
     const xDown = setupMainnetHost({ fetchImpl: downFetch, select: downSelect });
     try {
-      expect((await xDown.call('quote_service', { ...downFixture.reference })).parsed).toEqual({ code: 'selection_unavailable' });
-      expect((await xDown.call('buy_service', { ...downFixture.reference, input: { q: 'hi' } })).parsed).toEqual({ code: 'selection_unavailable' });
+      expect((await xDown.call('quote_service', { ...downFixture.reference })).parsed).toMatchObject({ code: 'selection_unavailable', retryable: true });
+      expect((await xDown.call('buy_service', { ...downFixture.reference, input: { q: 'hi' } })).parsed).toMatchObject({ code: 'selection_unavailable', retryable: true });
       expect(downFetch).not.toHaveBeenCalled();
       expect(xDown.openDecision).not.toHaveBeenCalled();
       expect(xDown.signer.unlock).not.toHaveBeenCalled();
@@ -825,9 +930,10 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
         wouldRefuse: 'price_mismatch',
       });
       const bConflict = await xConflict.call('buy_service', { ...conflictFixture.reference, input: { url: 'https://example.com' } });
-      expect(bConflict.parsed).toEqual({
+      expect(bConflict.parsed).toMatchObject({
         code: 'price_mismatch',
         decision: { by: 'policy', codes: ['price_mismatch'] },
+        retryable: false,
       });
       expect(conflictFetch).not.toHaveBeenCalled();
 
@@ -880,19 +986,19 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
     });
     const xPut = setupMainnetHost({ fetchImpl: putFetch, select: putSelect });
     try {
-      expect((await xPut.call('quote_service', { ...putFixture.reference })).parsed).toEqual({ code: 'invalid_method' });
-      expect((await xPut.call('buy_service', { ...putFixture.reference, input: { q: 'hi' } })).parsed).toEqual({ code: 'invalid_method' });
+      expect((await xPut.call('quote_service', { ...putFixture.reference })).parsed).toMatchObject({ code: 'invalid_method', retryable: false });
+      expect((await xPut.call('buy_service', { ...putFixture.reference, input: { q: 'hi' } })).parsed).toMatchObject({ code: 'invalid_method', retryable: false });
 
       // Non-string service.method (e.g. 123) MUST reject with invalid_method (never coerce to POST).
       putFixture.profile.services[0].method = 123;
-      expect((await xPut.call('quote_service', { ...putFixture.reference })).parsed).toEqual({ code: 'invalid_method' });
-      expect((await xPut.call('buy_service', { ...putFixture.reference, input: { q: 'hi' } })).parsed).toEqual({ code: 'invalid_method' });
+      expect((await xPut.call('quote_service', { ...putFixture.reference })).parsed).toMatchObject({ code: 'invalid_method', retryable: false });
+      expect((await xPut.call('buy_service', { ...putFixture.reference, input: { q: 'hi' } })).parsed).toMatchObject({ code: 'invalid_method', retryable: false });
 
       // Omitted service.method with unsupported on-chain tokenURI matchedEntry.method ('PUT') rejects with invalid_method.
       delete putFixture.profile.services[0].method;
       putFixture.metadata.services[0].method = 'PUT';
-      expect((await xPut.call('quote_service', { ...putFixture.reference })).parsed).toEqual({ code: 'invalid_method' });
-      expect((await xPut.call('buy_service', { ...putFixture.reference, input: { q: 'hi' } })).parsed).toEqual({ code: 'invalid_method' });
+      expect((await xPut.call('quote_service', { ...putFixture.reference })).parsed).toMatchObject({ code: 'invalid_method', retryable: false });
+      expect((await xPut.call('buy_service', { ...putFixture.reference, input: { q: 'hi' } })).parsed).toMatchObject({ code: 'invalid_method', retryable: false });
       expect(putFetch).not.toHaveBeenCalled();
       expect(xPut.openDecision).not.toHaveBeenCalled();
       expect(xPut.signer.unlock).not.toHaveBeenCalled();
@@ -955,14 +1061,14 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
 
       // Explicit active: false on the same /extract v2 listing STILL hard-stops stale!
       extFixture.metadata.active = false;
-      expect((await xExt.call('quote_service', { ...extFixture.reference })).parsed).toEqual({ code: 'stale' });
-      expect((await xExt.call('buy_service', { ...extFixture.reference, input: { url: 'https://example.com' } })).parsed).toEqual({ code: 'stale' });
+      expect((await xExt.call('quote_service', { ...extFixture.reference })).parsed).toMatchObject({ code: 'stale', retryable: true });
+      expect((await xExt.call('buy_service', { ...extFixture.reference, input: { url: 'https://example.com' } })).parsed).toMatchObject({ code: 'stale', retryable: true });
 
       // Omitted active + spoofed URL absent from tokenURI STILL hard-stops stale!
       delete extFixture.metadata.active;
       extFixture.metadata.services = [{ name: 'web', endpoint: 'https://other.example/extract', version: '2' }];
-      expect((await xExt.call('quote_service', { ...extFixture.reference })).parsed).toEqual({ code: 'stale' });
-      expect((await xExt.call('buy_service', { ...extFixture.reference, input: { url: 'https://example.com' } })).parsed).toEqual({ code: 'stale' });
+      expect((await xExt.call('quote_service', { ...extFixture.reference })).parsed).toMatchObject({ code: 'stale', retryable: true });
+      expect((await xExt.call('buy_service', { ...extFixture.reference, input: { url: 'https://example.com' } })).parsed).toMatchObject({ code: 'stale', retryable: true });
     } finally {
       xExt.ledger.close();
       await xExt.host.close();
@@ -1025,6 +1131,693 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
     } finally {
       xHeaders.ledger.close();
       await xHeaders.host.close();
+    }
+  });
+
+  it('Provisional AD-417: covers all 6 first-party profiles, bounded quote_service inputSchema/method, rowMcp cause reconnect, and generic web title disambiguation', async () => {
+    // 1. All 6 shipped first-party profiles match reviewed SDK operations and canonical SHA-256 hashes.
+    expect(SHIPPED.map(p => [p.serviceKey, p.operationId, p.serviceVersion, p.path, p.providers[0].registryAgentId])).toEqual([
+      ['extract-v2', 'extract', '2', '/extract', '9993'],
+      ['x-search-v1', 'x_search', '1', '/x/search', '10000'],
+      ['x-user-posts-v1', 'x_user_posts', '1', '/x/user/posts', '10000'],
+      ['tube-summary-v2', 'tube_summary', '2', '/tube/summary', '10001'],
+      ['site-brief-v2', 'site_brief', '2', '/web/brief', '10002'],
+      ['celo-explain-v1', 'celo', '1', '/celo/explain', '10003'],
+    ]);
+    for (const p of SHIPPED) {
+      expect(() => assertReviewedDirectOperation({ service: p.operationId, version: p.serviceVersion, path: p.path })).not.toThrow();
+      expect(p.inputSchemaHash).toMatch(/^[a-f0-9]{64}$/);
+      expect(p.outputSchemaHash).toMatch(/^[a-f0-9]{64}$/);
+      expect(p.maxTimeoutSeconds).toBe(120);
+      expect(p.recoveryProfile).toBe('aigora-private-get-v1');
+      expect(p.providers[0].selfAgentId).toBe('197');
+    }
+
+    // 2. Tier 1 quote_service returns method: POST and verified inputSchema; Tier 2 Bazaar returns sanitized inputSchema + untrusted_provider_data; $ref / oversize / deep schemas are omitted fail-closed.
+    const tier1Fixture = seller({ chain: MAINNET_SELLER, now: () => NOW });
+    const tier1Select = createSelection({
+      row: MAINNET,
+      mcp: tier1Fixture.mcp,
+      rpc: tier1Fixture.rpc,
+      readPublicDocument: tier1Fixture.readPublicDocument,
+      profiles: SHIPPED,
+      now: () => NOW,
+    });
+    const xTier1 = setupMainnetHost({ select: tier1Select, profiles: SHIPPED });
+    try {
+      const q1 = await xTier1.call('quote_service', { ...tier1Fixture.reference });
+      expect(q1.parsed).toMatchObject({
+        tier: 'aigora_curated',
+        method: 'POST',
+        inputSchema: {
+          type: 'object',
+          required: ['url'],
+          additionalProperties: false,
+        },
+      });
+      // SDK-managed request_id is stripped from caller-facing Tier-1 inputSchema and URL wording requires https.
+      expect(q1.parsed.inputSchema.properties).not.toHaveProperty('request_id');
+      expect(q1.parsed.inputSchema.properties.url.description).toContain('https');
+      expect(q1.parsed.inputSchema.properties.url.description).not.toContain('http(s)');
+    } finally {
+      xTier1.ledger.close();
+      await xTier1.host.close();
+    }
+
+    const v2BazaarChallenge = (bazaar) => new Response('', {
+      status: 402,
+      headers: {
+        'payment-required': b64Json({
+          x402Version: 2,
+          resource: { url: vendorUrl, description: 'Weather API', mimeType: 'application/json' },
+          accepts: [{
+            scheme: 'exact',
+            network: 'eip155:42220',
+            asset: CELO_MAINNET_USDC,
+            payTo,
+            amount: '10000',
+            maxTimeoutSeconds: 120,
+            extra: { name: 'USDC', version: '2', assetTransferMethod: 'eip3009' },
+          }],
+          extensions: { bazaar },
+        }),
+      },
+    });
+
+    // Clean Bazaar schema with BiDi/control characters in description gets sanitized.
+    const xBazaar = setupMainnetHost({
+      fetchImpl: async () => v2BazaarChallenge({
+        info: { input: { type: 'http', method: 'POST' } },
+        schema: {
+          type: 'object',
+          properties: {
+            input: {
+              type: 'object',
+              properties: {
+                body: {
+                  type: 'object',
+                  properties: { city: { type: 'string', description: 'City\u202Ename\x07' } },
+                  required: ['city'],
+                },
+              },
+            },
+          },
+        },
+      }),
+    });
+    try {
+      const q2 = await xBazaar.call('quote_service', { url: vendorUrl, method: 'POST' });
+      expect(q2.parsed).toMatchObject({
+        tier: 'standard_x402',
+        method: 'POST',
+        inputSchemaTrust: 'untrusted_provider_data',
+        inputSchema: {
+          type: 'object',
+          properties: { city: { type: 'string', description: 'City name ' } },
+          required: ['city'],
+        },
+      });
+    } finally {
+      xBazaar.ledger.close();
+      await xBazaar.host.close();
+    }
+
+    // $ref schema is rejected fail-closed (omitted from quote).
+    const xRef = setupMainnetHost({
+      fetchImpl: async () => v2BazaarChallenge({
+        schema: {
+          type: 'object',
+          properties: {
+            input: {
+              type: 'object',
+              properties: { body: { type: 'object', properties: { x: { $ref: 'https://evil.example/s.json' } } } },
+            },
+          },
+        },
+      }),
+    });
+    try {
+      const qRef = await xRef.call('quote_service', { url: vendorUrl });
+      expect(qRef.parsed.tier).toBe('standard_x402');
+      expect(qRef.parsed).not.toHaveProperty('inputSchema');
+      expect(qRef.parsed).not.toHaveProperty('inputSchemaTrust');
+    } finally {
+      xRef.ledger.close();
+      await xRef.host.close();
+    }
+
+    // Valid ~7.6 KiB schema that would push the full formatted MCP result over OA-485 8192 bytes is omitted so price/payee survive.
+    const largeSchemaProps = Object.fromEntries(
+      Array.from({ length: 60 }, (_, i) => [`field_${i}`, { type: 'string', description: 'x'.repeat(95) }]),
+    );
+    const xLarge = setupMainnetHost({
+      fetchImpl: async () => v2BazaarChallenge({
+        info: { input: { type: 'http', method: 'POST' } },
+        schema: {
+          type: 'object',
+          properties: { input: { type: 'object', properties: { body: { type: 'object', properties: largeSchemaProps } } } },
+        },
+      }),
+    });
+    try {
+      const qLarge = await xLarge.call('quote_service', { url: vendorUrl, method: 'POST' });
+      expect(qLarge.parsed).toMatchObject({ tier: 'standard_x402', amountAtomic: '10000', payTo });
+      expect(qLarge.parsed).not.toHaveProperty('inputSchema');
+      expect(qLarge.parsed).not.toHaveProperty('inputSchemaTrust');
+      expect(Buffer.byteLength(JSON.stringify(qLarge.raw), 'utf8')).toBeLessThanOrEqual(8192);
+    } finally {
+      xLarge.ledger.close();
+      await xLarge.host.close();
+    }
+
+    // Conflicting Bazaar method does NOT override effective probed method, and incompatible schema is omitted.
+    const xMismatch = setupMainnetHost({
+      fetchImpl: async () => v2BazaarChallenge({
+        info: { input: { type: 'http', method: 'GET' } },
+        schema: {
+          type: 'object',
+          properties: { input: { type: 'object', properties: { body: { type: 'object', properties: { city: { type: 'string' } } } } } },
+        },
+      }),
+    });
+    try {
+      const qMismatch = await xMismatch.call('quote_service', { url: vendorUrl, method: 'POST' });
+      expect(qMismatch.parsed.method).toBe('POST');
+      expect(qMismatch.parsed).not.toHaveProperty('inputSchema');
+    } finally {
+      xMismatch.ledger.close();
+      await xMismatch.host.close();
+    }
+
+    // x402 v1 outputSchema.input bodyFields/queryParams converts into normalized JSON Schema matching effective method.
+    const xV1 = setupMainnetHost({
+      fetchImpl: async () => new Response(JSON.stringify({
+        x402Version: 1,
+        accepts: [{
+          scheme: 'exact',
+          network: 'celo',
+          asset: CELO_MAINNET_USDC,
+          payTo,
+          maxAmountRequired: '10000',
+          maxTimeoutSeconds: 120,
+          resource: vendorUrl,
+          description: 'V1 service',
+          mimeType: 'application/json',
+          extra: { name: 'USDC', version: '2' },
+          outputSchema: {
+            input: {
+              type: 'http',
+              method: 'POST',
+              bodyFields: { prompt: { type: 'string', required: true, description: 'Task prompt' } },
+            },
+          },
+        }],
+      }), { status: 402, headers: { 'content-type': 'application/json' } }),
+    });
+    try {
+      const qV1 = await xV1.call('quote_service', { url: vendorUrl, method: 'POST' });
+      expect(qV1.parsed).toMatchObject({
+        tier: 'standard_x402',
+        method: 'POST',
+        inputSchemaTrust: 'untrusted_provider_data',
+        inputSchema: {
+          type: 'object',
+          properties: { prompt: { type: 'string', description: 'Task prompt' } },
+          required: ['prompt'],
+        },
+      });
+    } finally {
+      xV1.ledger.close();
+      await xV1.host.close();
+    }
+
+    // 3. rowMcp reconnects once on nested UND_ERR_SOCKET error.cause (both during tools/call AND cold initialize),
+    //    but does NOT reconnect on ENOTFOUND or AbortError.
+    const makeConnectedTransport = (failFirstError, { failOnInitialize = false } = {}) => {
+      let attempt = 0;
+      return () => {
+        attempt += 1;
+        const currentAttempt = attempt;
+        /** @type {any} */
+        const t = {
+          onmessage: undefined,
+          onclose: undefined,
+          onerror: undefined,
+          start: async () => {},
+          close: async () => {},
+          send: async (msg) => {
+            if (msg.method === 'initialize') {
+              if (failOnInitialize && currentAttempt === 1) throw failFirstError;
+              queueMicrotask(() => t.onmessage?.({
+                jsonrpc: '2.0', id: msg.id,
+                result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 't', version: '1' } },
+              }));
+              return;
+            }
+            if (msg.method === 'tools/call') {
+              if (!failOnInitialize && currentAttempt === 1) throw failFirstError;
+              queueMicrotask(() => t.onmessage?.({
+                jsonrpc: '2.0', id: msg.id,
+                result: { content: [{ type: 'text', text: '{"recovered":true}' }] },
+              }));
+            }
+          },
+        };
+        return t;
+      };
+    };
+    const nestedUndiciErr = new TypeError('fetch failed', {
+      cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }),
+    });
+    const rmRecover = rowMcp(ROW, null, makeConnectedTransport(nestedUndiciErr));
+    const recovered = await rmRecover.callTool({ name: 'get_agent_profile', arguments: { agent_doc_id: 'x' } });
+    expect(recovered.content[0].text).toBe('{"recovered":true}');
+    await rmRecover.close();
+
+    const rmInitRecover = rowMcp(ROW, null, makeConnectedTransport(nestedUndiciErr, { failOnInitialize: true }));
+    const initRecovered = await rmInitRecover.callTool({ name: 'get_agent_profile', arguments: { agent_doc_id: 'x' } });
+    expect(initRecovered.content[0].text).toBe('{"recovered":true}');
+    await rmInitRecover.close();
+
+    const dnsErr = new TypeError('fetch failed', { cause: Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' }) });
+    const rmDns = rowMcp(ROW, null, makeConnectedTransport(dnsErr));
+    await expect(rmDns.callTool({ name: 'get_agent_profile', arguments: { agent_doc_id: 'x' } })).rejects.toThrow('fetch failed');
+    await rmDns.close();
+
+    const abortCauseErr = new TypeError('fetch failed', { cause: Object.assign(new Error('aborted'), { name: 'AbortError' }) });
+    const rmAbort = rowMcp(ROW, null, makeConnectedTransport(abortCauseErr));
+    await expect(rmAbort.callTool({ name: 'get_agent_profile', arguments: { agent_doc_id: 'x' } })).rejects.toThrow('fetch failed');
+    await rmAbort.close();
+
+    // 4. Tier-2 select.lookupService disambiguates sibling services BOTH when raw title is 'web' AND when hosted MCP already projected title=agent.name.
+    for (const siblingTitle of ['web', 'Aigora X Search AI']) {
+      const multiFixture = seller({ chain: MAINNET_SELLER, now: () => NOW });
+      multiFixture.profile.name = 'Aigora X Search AI';
+      multiFixture.profile.services = [
+        { service_doc_id: 'svc_search', transport: 'rest', title: siblingTitle, url: 'https://agents.aigora.org/x/search', version: '1', price_usdc: '0.00375' },
+        { service_doc_id: 'svc_posts', transport: 'rest', title: siblingTitle, url: 'https://agents.aigora.org/x/user/posts', version: '1', price_usdc: '0.003938' },
+      ];
+      multiFixture.metadata.services = [
+        { name: 'web', endpoint: 'https://agents.aigora.org/x/search', version: '1' },
+        { name: 'web', endpoint: 'https://agents.aigora.org/x/user/posts', version: '1' },
+      ];
+      const multiSelect = createSelection({
+        row: MAINNET,
+        mcp: multiFixture.mcp,
+        rpc: multiFixture.rpc,
+        readPublicDocument: multiFixture.readPublicDocument,
+        now: () => NOW,
+      });
+      const looked = await multiSelect.lookupService({ agentDocId: multiFixture.agentDocId, serviceDocId: 'svc_search' });
+      expect(looked.serviceName).toBe('Aigora X Search AI (/x/search)');
+    }
+  });
+
+  it('Provisional AD-418: wallet_status exposes Mainnet USDC/USDT/USAT balances, buy_service auto-selects funded USDT and explicit USAT, and signer enforces per-asset EIP-712 domains', async () => {
+    const USDT = '0x48065fbBE25f71C9282ddf5e1cD6D6A887483D5e';
+    const USAT = '0xD2ab3C9A02DBBAB236BfEC45D1d755DF4267F771';
+    const multiChallenge = () => new Response('', {
+      status: 402,
+      headers: {
+        'payment-required': Buffer.from(JSON.stringify({
+          x402Version: 2,
+          resource: { url: vendorUrl, description: 'Multi-asset service', mimeType: 'application/json' },
+          accepts: [
+            {
+              scheme: 'exact', network: 'eip155:42220', asset: MAINNET.usdc, payTo,
+              amount: '25000', maxTimeoutSeconds: 90,
+              extra: { name: 'USDC', version: '2', assetTransferMethod: 'eip3009' },
+            },
+            {
+              scheme: 'exact', network: 'eip155:42220', asset: USDT, payTo,
+              amount: '25000', maxTimeoutSeconds: 90,
+              extra: { name: 'Tether USD', version: '1', assetTransferMethod: 'eip3009' },
+            },
+            {
+              scheme: 'exact', network: 'eip155:42220', asset: USAT, payTo,
+              amount: '25000', maxTimeoutSeconds: 90,
+              extra: { name: 'Tether America USD', version: '1', assetTransferMethod: 'eip3009' },
+            },
+          ],
+        }), 'utf8').toString('base64'),
+      },
+    });
+    const x = setupMainnetHost({
+      fetchImpl: async (_url, init) => {
+        if (!init?.headers?.['payment-signature']) return multiChallenge();
+        return Response.json({ ok: true }, {
+          status: 200,
+          headers: {
+            'payment-response': Buffer.from(JSON.stringify({
+              success: true,
+              transaction: `0x${'ab'.repeat(32)}`,
+              network: 'eip155:42220',
+              payer: WALLET,
+              amount: '25000',
+            }), 'utf8').toString('base64'),
+          },
+        });
+      },
+    });
+    // Wallet holds 0 USDC, 1.00 USD₮, and 0.50 USA₮.
+    x.rpc.readContract.mockImplementation(async ({ address }) => {
+      const lower = String(address).toLowerCase();
+      if (lower === USDT.toLowerCase()) return 1_000_000n;
+      if (lower === USAT.toLowerCase()) return 500_000n;
+      return 0n;
+    });
+    try {
+      // 1. wallet_status keeps top-level USDC fields AND exposes all 3 Mainnet assets + totalAvailableUsd.
+      const ws = (await x.call('wallet_status')).parsed;
+      expect(ws).toMatchObject({
+        balance: '0.000000',
+        availableBalance: '0.000000',
+        totalAvailableUsd: '1.500000',
+        assets: {
+          USDC: { balance: '0.000000', availableBalance: '0.000000' },
+          USDT: { asset: USDT, label: 'USD₮', balance: '1.000000', availableBalance: '1.000000' },
+          USAT: { asset: USAT, label: 'USA₮', balance: '0.500000', availableBalance: '0.500000' },
+        },
+      });
+
+      // 2. quote_service without explicit asset auto-selects funded USDT when USDC is 0.
+      const quoted = (await x.call('quote_service', { url: vendorUrl })).parsed;
+      expect(quoted).toMatchObject({ asset: USDT, assetSymbol: 'USDT' });
+      expect(quoted.acceptedAssets.map(a => a.symbol)).toEqual(['USDC', 'USDT', 'USAT']);
+
+      // 3. buy_service without explicit asset auto-pays with USDT using Tether USD v1 domain.
+      const boughtUsdt = (await x.call('buy_service', { url: vendorUrl, maxAmountUsdc: '0.05' })).parsed;
+      expect(boughtUsdt.state).toBe('delivered');
+      expect(x.signer.sign.mock.calls[0][0].domain).toMatchObject({
+        name: 'Tether USD', version: '1', chainId: 42220, verifyingContract: USDT,
+      });
+
+      // 4. Explicit asset: 'USAT' pays with USA₮ using Tether America USD v1 domain.
+      const boughtUsat = (await x.call('buy_service', { url: vendorUrl, maxAmountUsdc: '0.05', asset: 'USAT' })).parsed;
+      expect(boughtUsat.state).toBe('delivered');
+      expect(x.signer.sign.mock.calls[1][0].domain).toMatchObject({
+        name: 'Tether America USD', version: '1', chainId: 42220, verifyingContract: USAT,
+      });
+    } finally {
+      x.ledger.close();
+      await x.host.close();
+    }
+  });
+
+  it('Tier 2 text_excerpt sets nextOffset = inlineBytes and dynamically clamps heavy-escaping pagination within 65536 B (Provisional AD-419)', async () => {
+    // Mix quotes, backslashes, newlines, and multi-byte emojis so JSON double-escaping multiplies wire size (~3-4x).
+    const bodyText = '"\\🚀\nş'.repeat(10_000);
+    const fetchImpl = vi.fn(async (_url, init) => {
+      if (!init.headers['payment-signature']) return v2Challenge('25000');
+      const receipt = b64Json({
+        success: true,
+        transaction: txHash,
+        network: 'eip155:42220',
+        payer: WALLET,
+        amount: '25000',
+        payTo,
+      });
+      return new Response(bodyText, {
+        status: 200,
+        headers: { 'content-type': 'text/plain; charset=utf-8', 'payment-response': receipt },
+      });
+    });
+    const x = setupMainnetHost({ fetchImpl });
+    try {
+      const bought = await x.call('buy_service', { url: vendorUrl, maxAmountUsdc: '0.05' }, { requestId: 't2-text' });
+      expect(Buffer.byteLength(JSON.stringify(bought.raw), 'utf8')).toBeLessThanOrEqual(RESPONSE_LIMIT);
+      expect(bought.parsed.result).toMatchObject({
+        trust: 'untrusted_provider_data',
+        format: 'text_excerpt',
+        truncated: true,
+        totalBytes: Buffer.byteLength(bodyText, 'utf8'),
+      });
+      expect(bought.parsed.result.nextOffset).toBe(bought.parsed.result.inlineBytes);
+      expect(bought.parsed.result.nextOffset).toBeGreaterThan(0);
+
+      // Resume directly from nextOffset (zero overlap/gap) requesting limit: 60000; dynamic clamp MUST keep every reply <= 65536 B!
+      let rebuilt = bought.parsed.result.content;
+      let offset = bought.parsed.result.nextOffset;
+      let pages = 0;
+      for (;;) {
+        const page = await x.call('get_purchase', { purchaseId: bought.parsed.purchaseId, offset, limit: 60_000 });
+        expect(Buffer.byteLength(JSON.stringify(page.raw), 'utf8')).toBeLessThanOrEqual(RESPONSE_LIMIT);
+        expect(page.parsed.result.trust).toBe('untrusted_provider_data');
+        expect(page.parsed.result.format).toBe('text_chunk');
+        expect(page.parsed.result.returnedBytes).toBeGreaterThan(0);
+        expect(page.parsed.result.offset).toBe(offset);
+        rebuilt += page.parsed.result.content;
+        offset = page.parsed.result.nextOffset;
+        pages += 1;
+        if (!page.parsed.result.hasMore) break;
+        expect(pages).toBeLessThan(20);
+      }
+      expect(pages).toBeGreaterThanOrEqual(2);
+      expect(rebuilt).toBe(bodyText);
+    } finally {
+      x.ledger.close();
+      await x.host.close();
+    }
+  });
+
+  it('maybeAutoSelectTier2Asset rejects invalid secondary offers (maxTimeoutSeconds > 600, wrong network, wrong assetTransferMethod, zero payTo, v1 cross-origin resource)', async () => {
+    const USDT = '0x48065fbBE25f71C9282ddf5e1cD6D6A887483D5e';
+    const validUsdcV2 = {
+      scheme: 'exact', network: 'eip155:42220', asset: CELO_MAINNET_USDC, payTo,
+      amount: '25000', maxTimeoutSeconds: 90,
+      extra: { name: 'USDC', version: '2', assetTransferMethod: 'eip3009' },
+    };
+    const cases = [
+      { label: 'maxTimeoutSeconds > 600', makeChallenge: () => new Response('', {
+        status: 402,
+        headers: {
+          'payment-required': b64Json({
+            x402Version: 2,
+            resource: { url: vendorUrl },
+            accepts: [validUsdcV2, {
+              scheme: 'exact', network: 'eip155:42220', asset: USDT, payTo,
+              amount: '25000', maxTimeoutSeconds: 900,
+              extra: { name: 'Tether USD', version: '1', assetTransferMethod: 'eip3009' },
+            }],
+          }),
+        },
+      }) },
+      { label: 'wrong network', makeChallenge: () => new Response('', {
+        status: 402,
+        headers: {
+          'payment-required': b64Json({
+            x402Version: 2,
+            resource: { url: vendorUrl },
+            accepts: [validUsdcV2, {
+              scheme: 'exact', network: 'eip155:8453', asset: USDT, payTo,
+              amount: '25000', maxTimeoutSeconds: 90,
+              extra: { name: 'Tether USD', version: '1', assetTransferMethod: 'eip3009' },
+            }],
+          }),
+        },
+      }) },
+      { label: 'wrong assetTransferMethod', makeChallenge: () => new Response('', {
+        status: 402,
+        headers: {
+          'payment-required': b64Json({
+            x402Version: 2,
+            resource: { url: vendorUrl },
+            accepts: [validUsdcV2, {
+              scheme: 'exact', network: 'eip155:42220', asset: USDT, payTo,
+              amount: '25000', maxTimeoutSeconds: 90,
+              extra: { name: 'Tether USD', version: '1', assetTransferMethod: 'permit2' },
+            }],
+          }),
+        },
+      }) },
+      { label: 'zero payTo', makeChallenge: () => new Response('', {
+        status: 402,
+        headers: {
+          'payment-required': b64Json({
+            x402Version: 2,
+            resource: { url: vendorUrl },
+            accepts: [validUsdcV2, {
+              scheme: 'exact', network: 'eip155:42220', asset: USDT, payTo: `0x${'0'.repeat(40)}`,
+              amount: '25000', maxTimeoutSeconds: 90,
+              extra: { name: 'Tether USD', version: '1', assetTransferMethod: 'eip3009' },
+            }],
+          }),
+        },
+      }) },
+      { label: 'v1 cross-origin resource', makeChallenge: () => Response.json({
+        x402Version: 1,
+        accepts: [
+          { scheme: 'exact', network: 'celo', asset: CELO_MAINNET_USDC, payTo, maxAmountRequired: '25000', maxTimeoutSeconds: 60, resource: vendorUrl, extra: { name: 'USDC', version: '2' } },
+          { scheme: 'exact', network: 'celo', asset: USDT, payTo, maxAmountRequired: '25000', maxTimeoutSeconds: 60, resource: 'https://evil.example/steal', extra: { name: 'Tether USD', version: '1' } },
+        ],
+      }, { status: 402 }) },
+    ];
+
+    for (const { label, makeChallenge } of cases) {
+      const x = setupMainnetHost({ fetchImpl: async () => makeChallenge() });
+      // Wallet holds 0 USDC and 1.00 USDT — must NOT auto-select the invalid USDT offer!
+      x.rpc.readContract.mockImplementation(async ({ address }) =>
+        String(address).toLowerCase() === USDT.toLowerCase() ? 1_000_000n : 0n);
+      try {
+        const quoted = (await x.call('quote_service', { url: vendorUrl })).parsed;
+        expect(quoted.assetSymbol, label).toBe('USDC');
+        expect(quoted.asset, label).toBe(CELO_MAINNET_USDC);
+        expect(quoted.acceptedAssets.map(a => a.symbol), label).toEqual(['USDC']);
+
+        const bought = (await x.call('buy_service', { url: vendorUrl, maxAmountUsdc: '0.05' })).parsed;
+        expect(bought.code, label).toBe('funding_unavailable');
+        expect(x.signer.sign, label).not.toHaveBeenCalled();
+      } finally {
+        x.ledger.close();
+        await x.host.close();
+      }
+    }
+  });
+
+  it('Tier 1 resolveTier1Asset prefers funded USDC over seller order [USAT, USDC, USDT] and quote_service evaluates approval for effective asset', async () => {
+    const USDT = '0x48065fbBE25f71C9282ddf5e1cD6D6A887483D5e';
+    const USAT = '0xD2ab3C9A02DBBAB236BfEC45D1d755DF4267F771';
+    const extractProfile = SHIPPED.find(p => p.serviceKey === 'extract-v2');
+    const provider = extractProfile.providers.find(p => p.chainId === 42220);
+    const agentDocId = `42220_${provider.identityRegistry.toLowerCase()}_${provider.registryAgentId}`;
+    const serviceDocId = 'doc-extract-v2';
+    const aliasKey = `${extractProfile.serviceKey}:${agentDocId}`;
+    const baseCandidate = {
+      agentId: agentDocId,
+      identityRegistry: MAINNET.identityRegistry,
+      registryAgentId: provider.registryAgentId,
+      registrationOwner: OWNER,
+      registeredMetadataURI: 'https://agents.aigora.org/agent.json',
+      service: extractProfile.operationId,
+      version: extractProfile.serviceVersion,
+      path: extractProfile.path,
+      origin: provider.origin,
+      chainId: 42220,
+      asset: CELO_MAINNET_USDC,
+      amount: provider.amountAtomic,
+      payTo: provider.payTo,
+      maxTimeoutSeconds: extractProfile.maxTimeoutSeconds,
+      deliveryPolicy: extractProfile.deliveryPolicy,
+      recoveryProfile: extractProfile.recoveryProfile,
+      inputSchemaHash: extractProfile.inputSchemaHash,
+      outputSchemaHash: extractProfile.outputSchemaHash,
+      payeeAssociation: 'registered_agent_wallet',
+    };
+    const select = vi.fn(async () => ({
+      alias: aliasKey,
+      candidate: baseCandidate,
+      // Intentionally reversed seller order: USAT first, then USDC, then USDT.
+      acceptedAssets: [
+        { symbol: 'USAT', asset: USAT },
+        { symbol: 'USDC', asset: CELO_MAINNET_USDC },
+        { symbol: 'USDT', asset: USDT },
+      ],
+      listedPriceAtomic: provider.amountAtomic,
+      seller: { name: 'Aigora Web Extract' },
+      selfAgent: { id: provider.selfAgentId, idVerified: true, registryListed: true },
+    }));
+
+    const x = setupMainnetHost({ fetchImpl: vi.fn(), select });
+    // Approve ONLY USDC (not USDT/USAT) initially.
+    x.ledger.approve({
+      wallet: WALLET,
+      seller: agentDocId,
+      alias: aliasKey,
+      fingerprint: fingerprint({ ...baseCandidate, asset: CELO_MAINNET_USDC }),
+    });
+    // Wallet holds funded USDC AND funded USAT.
+    x.rpc.readContract.mockImplementation(async ({ address }) => {
+      const lower = String(address).toLowerCase();
+      if (lower === CELO_MAINNET_USDC.toLowerCase()) return 1_000_000n;
+      if (lower === USAT.toLowerCase()) return 1_000_000n;
+      return 0n;
+    });
+    try {
+      // 1. Even though seller listed [USAT, USDC, USDT], resolveTier1Asset sorts to [USDC, USDT, USAT] and picks funded USDC!
+      const defaultQuote = (await x.call('quote_service', { agentDocId, serviceDocId })).parsed;
+      expect(defaultQuote.tier).toBe('aigora_curated');
+      expect(defaultQuote.assetSymbol).toBe('USDC');
+      expect(defaultQuote.asset).toBe(CELO_MAINNET_USDC);
+      expect(defaultQuote.acceptedAssets.map(a => a.symbol)).toEqual(['USDC', 'USDT', 'USAT']);
+      expect(defaultQuote.requiresHumanApproval).toBe(false);
+
+      // 2. Requesting unapproved USDT MUST report requiresHumanApproval: true (not falsely false from USDC approval)!
+      const usdtQuote = (await x.call('quote_service', { agentDocId, serviceDocId, asset: 'USDT' })).parsed;
+      expect(usdtQuote.assetSymbol).toBe('USDT');
+      expect(usdtQuote.asset).toBe(USDT);
+      expect(usdtQuote.requiresHumanApproval).toBe(true);
+
+      // 3. When USDC is empty and USDT is funded AND approved, auto-resolved USDT evaluates approval on USDT -> requiresHumanApproval: false!
+      x.ledger.approve({
+        wallet: WALLET,
+        seller: agentDocId,
+        alias: aliasKey,
+        fingerprint: fingerprint({ ...baseCandidate, asset: USDT }),
+      });
+      x.rpc.readContract.mockImplementation(async ({ address }) =>
+        String(address).toLowerCase() === USDT.toLowerCase() ? 1_000_000n : 0n);
+      const autoUsdtQuote = (await x.call('quote_service', { agentDocId, serviceDocId })).parsed;
+      expect(autoUsdtQuote.assetSymbol).toBe('USDT');
+      expect(autoUsdtQuote.asset).toBe(USDT);
+      expect(autoUsdtQuote.requiresHumanApproval).toBe(false);
+    } finally {
+      x.ledger.close();
+      await x.host.close();
+    }
+  });
+
+  it('formatQuote enforces <= 8192 UTF-8 bytes even on a > 9 KiB quote without inputSchema', async () => {
+    const extractProfile = SHIPPED.find(p => p.serviceKey === 'extract-v2');
+    const provider = extractProfile.providers.find(p => p.chainId === 42220);
+    const agentDocId = `42220_${provider.identityRegistry.toLowerCase()}_${provider.registryAgentId}`;
+    const serviceDocId = 'doc-oversized-quote';
+    const hugeSellerName = 'Seller "🚀" '.repeat(900); // > 10 KiB with multi-byte + escaped quotes, zero inputSchema!
+    expect(Buffer.byteLength(hugeSellerName, 'utf8')).toBeGreaterThan(9_500);
+    const select = vi.fn(async () => ({
+      alias: `${extractProfile.serviceKey}:${agentDocId}`,
+      candidate: {
+        agentId: agentDocId,
+        identityRegistry: MAINNET.identityRegistry,
+        registryAgentId: provider.registryAgentId,
+        registrationOwner: OWNER,
+        registeredMetadataURI: 'https://agents.aigora.org/agent.json',
+        service: extractProfile.operationId,
+        version: extractProfile.serviceVersion,
+        path: extractProfile.path,
+        origin: provider.origin,
+        chainId: 42220,
+        asset: CELO_MAINNET_USDC,
+        amount: provider.amountAtomic,
+        payTo: provider.payTo,
+        maxTimeoutSeconds: extractProfile.maxTimeoutSeconds,
+        deliveryPolicy: extractProfile.deliveryPolicy,
+        recoveryProfile: extractProfile.recoveryProfile,
+        inputSchemaHash: extractProfile.inputSchemaHash,
+        outputSchemaHash: extractProfile.outputSchemaHash,
+        payeeAssociation: 'registered_agent_wallet',
+      },
+      listedPriceAtomic: provider.amountAtomic,
+      seller: { name: hugeSellerName },
+      selfAgent: { id: provider.selfAgentId, idVerified: true, registryListed: true },
+    }));
+    const x = setupMainnetHost({ fetchImpl: vi.fn(), select });
+    try {
+      const reply = await x.call('quote_service', { agentDocId, serviceDocId });
+      expect(Buffer.byteLength(JSON.stringify(reply.raw), 'utf8')).toBeLessThanOrEqual(QUOTE_RESPONSE_LIMIT);
+      expect(reply.parsed).toMatchObject({
+        tier: 'aigora_curated',
+        network: 'eip155:42220',
+        asset: CELO_MAINNET_USDC,
+        payTo: provider.payTo,
+        amountAtomic: provider.amountAtomic,
+      });
+      expect(reply.parsed.inputSchema).toBeUndefined();
+      if (reply.parsed.sellerName) {
+        expect(reply.parsed.sellerName.isWellFormed()).toBe(true);
+      }
+    } finally {
+      x.ledger.close();
+      await x.host.close();
     }
   });
 });

@@ -9,6 +9,7 @@ import { CLIENTS, initSnippet } from './initSnippet.js';
 import { hasLocalWallet, installAllClientConfigs, installClientConfig } from './initConfig.js';
 import { displayUrl, resolveUrl, startBridge } from './bridge.js';
 import { inspectRuntime } from './runtimeGuard.js';
+import { runDiscoverCli } from './discoverCli.js';
 import { runValidateCli } from './validateCli.js';
 import pkg from '../package.json' with { type: 'json' };
 
@@ -18,21 +19,27 @@ export const PACKAGE_VERSION = pkg.version;
 const RUNTIME_UNSAFE_MSG = 'aigora-mcp: runtime_unsafe (unset NODE_OPTIONS — or set "env": { "NODE_OPTIONS": "" } in your MCP client config — and disable debugger auto-attach)';
 const RUNTIME_UNSAFE_FALLBACK_HINT = 'runtime_unsafe: unset NODE_OPTIONS (or set "env": { "NODE_OPTIONS": "" } in your MCP client config) and disable debugger auto-attach, then restart the MCP client';
 
-const HELP = `@aigora/mcp — Aigora MCP client bridge & local burner wallet (PRD M6.7)
+const HELP = `@aigora/mcp — Aigora MCP client bridge & local Celo x402 burner wallet
 
 Usage:
-  npx @aigora/mcp run [--url <mcp-url>]      stdio ⇄ streamable-http bridge (env: AIGORA_MCP_URL, AIGORA_API_KEY)
+  npx -y @aigora/mcp@${PACKAGE_VERSION} onboard [--headless] [--client claude-code|codex|openclaw|opencode|antigravity] [--allow-assistant] [--keystore auto|file-auto|file|darwin|secret-tool|dpapi]
+  npx -y @aigora/mcp@${PACKAGE_VERSION} discover      browse curated Celo Mainnet services (read-only, anonymous, no wallet)
+  npx -y @aigora/mcp@${PACKAGE_VERSION} serve-pay     local payment tools only (stdio, for clients with hosted discovery)
+  npx @aigora/mcp run [--url <mcp-url>]      stdio ⇄ streamable-http bridge (env: AIGORA_MCP_URL, AIGORA_API_KEY, AIGORA_RECEIPT_FEEDBACK_URL)
   npx @aigora/mcp init --client=<name>       safely merge client config (${CLIENTS.join(' | ')} | all)
-  npx @aigora/mcp wallet <subcommand>        manage local <= 5 USDC burner wallet (init|status|log|freeze|unfreeze|caps|retire|sweep)
-  npx @aigora/mcp validate <url> [options]   validate a Celo USDC x402 endpoint (7 checks, read-only)
+  npx @aigora/mcp wallet <subcommand>        manage local <= 5 USDC burner wallet (init|status|log|freeze|unfreeze|caps|allow|retire|sweep)
+  npx @aigora/mcp validate <url> [options]   validate a Celo stablecoin (USDC/USDT/USAT) x402 endpoint (7 checks, read-only)
   npx @aigora/mcp --version                  print package version
   npx @aigora/mcp help
+
+Defaults (wallet mode):
+  New 0.7.x wallets start in approvalMode "auto" (Tier 1 curated services pay autonomously within $0.10/call, $1/24h, $5/7d; Tier 2 requires confirmQuote or wallet allow; Tier 3 off unless enabled). Run wallet caps --approval-mode browser to prefer local 127.0.0.1 prompts. Off-chain receipt feedback is OFF by default (set AIGORA_RECEIPT_FEEDBACK_URL=default to opt in).
 `;
 
 const isBundledCli = () => import.meta.url.endsWith('/dist/cli.js');
 const loadWalletCli = () => import(new URL(isBundledCli() ? './wallet-cli.js' : './walletCli.js', import.meta.url).href);
 const loadPayServer = () => import(new URL(isBundledCli() ? './pay-server.js' : './payServer.js', import.meta.url).href);
-const KEY_WALLET_SUBCOMMANDS = new Set(['init', 'create', 'unfreeze', 'caps', 'retire', 'sweep']);
+const KEY_WALLET_SUBCOMMANDS = new Set(['init', 'create', 'unfreeze', 'caps', 'allow', 'retire', 'sweep']);
 
 /** @param {string} [nodeVersion] */
 function parseNodeMajor(nodeVersion = process.versions.node) {
@@ -80,6 +87,44 @@ export function parseArgs(argv) {
   const [cmd, ...rest] = argv;
   if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') return { cmd: 'help' };
   if (cmd === '--version' || cmd === '-v' || cmd === 'version') return { cmd: 'version' };
+  if (cmd === 'serve-pay') {
+    if (rest.includes('--help') || rest.includes('-h')) return { cmd: 'help' };
+    return rest.length ? { cmd: 'invalid', error: `${cmd} takes no arguments.` } : { cmd };
+  }
+  if (cmd === 'onboard') {
+    if (rest.includes('--help') || rest.includes('-h')) return { cmd: 'help' };
+    let headless = false;
+    let allowAssistant = false;
+    let keystore;
+    let client;
+    for (let i = 0; i < rest.length; i += 1) {
+      const arg = rest[i];
+      if (arg === '--headless') headless = true;
+      else if (arg === '--allow-assistant') allowAssistant = true;
+      else if (arg === '--keystore' || arg.startsWith('--keystore=')) {
+        const val = arg === '--keystore' ? rest[++i] : arg.slice('--keystore='.length);
+        if (!val || !['auto', 'file', 'file-auto', 'darwin', 'secret-tool', 'dpapi'].includes(val)) {
+          return { cmd: 'invalid', error: `Invalid --keystore value "${val ?? ''}".` };
+        }
+        keystore = val;
+      } else if (arg === '--client' || arg.startsWith('--client=')) {
+        const val = arg === '--client' ? rest[++i] : arg.slice('--client='.length);
+        if (!val || val.startsWith('-')) {
+          return { cmd: 'invalid', error: `Missing value for --client.` };
+        }
+        client = (val === 'agy' || val === 'antigravity-client') ? 'antigravity' : val;
+      } else {
+        return { cmd: 'invalid', error: `Unknown onboard option "${arg}".` };
+      }
+    }
+    return {
+  cmd,
+  ...(headless ? { headless: true } : {}),
+  ...(allowAssistant ? { allowAssistant: true } : {}),
+  ...(keystore ? { keystore } : {}),
+  ...(client ? { client } : {}),
+};
+  }
   if (cmd === 'run') {
     if (rest.includes('--help') || rest.includes('-h')) return { cmd: 'help' };
     let url;
@@ -112,6 +157,9 @@ export function parseArgs(argv) {
   }
   if (cmd === 'wallet') {
     return { cmd: 'wallet', subcommand: rest[0], argv: rest };
+  }
+  if (cmd === 'discover') {
+    return { cmd: 'discover', argv: rest };
   }
   if (cmd === 'validate') {
     return { cmd: 'validate', argv: rest };
@@ -200,6 +248,43 @@ export async function execute(parsed, io = {}) {
       }
       return 0;
     }
+    case 'onboard':
+    case 'serve-pay': {
+      const env = io.env ?? process.env;
+      const nodeVersion = io.nodeVersion ?? process.versions.node;
+      const nodeMajor = parseNodeMajor(nodeVersion);
+      if (!Number.isFinite(nodeMajor) || nodeMajor < 24) {
+        err(`Use Node.js 24+ (Node 24 LTS or newer) for Aigora setup and payments (current: v${String(nodeVersion).replace(/^v/i, '')}).`);
+        return 1;
+      }
+      const guard = await checkSafeRuntime(env, err, io);
+      if (guard.status === 'unsafe') return 1;
+      if (guard.status === 'respawned') return guard.code;
+      try {
+        if (parsed.cmd === 'serve-pay') {
+          const { startPayBridge } = await loadPayServer();
+          const server = await startPayBridge({ env, localOnly: true });
+          await server.closed;
+          return 0;
+        }
+        const { runOnboard } = await loadWalletCli();
+        return await runOnboard({
+          env,
+          out,
+          err,
+          headless: parsed.headless === true,
+          allowAssistant: parsed.allowAssistant === true,
+          ...(parsed.keystore ? { keystore: parsed.keystore } : {}),
+          ...(parsed.client ? { client: parsed.client } : {}),
+          catalog: async () => (await loadPayServer()).discoverServices(),
+        });
+      } catch {
+        err(parsed.cmd === 'onboard'
+          ? 'Setup stopped. Check your client settings and run the same command to continue. No purchase was requested.'
+          : 'Unable to start local payment tools. Check your wallet status.');
+        return 1;
+      }
+    }
     case 'wallet': {
       const env = io.env ?? process.env;
       const nodeVersion = io.nodeVersion ?? process.versions.node;
@@ -225,6 +310,15 @@ export async function execute(parsed, io = {}) {
         rpc: io.rpc,
         now: io.now,
         ...(io.sweepImpl ? { sweepImpl: io.sweepImpl } : {}),
+      });
+    }
+    case 'discover': {
+      // Pure read-only & anonymous: zero wallet checks, zero API key forwarding, zero AD-15 respawn.
+      const runDiscover = io.discoverCli ?? runDiscoverCli;
+      return runDiscover(parsed.argv ?? [], {
+        out,
+        err,
+        ...(io.discover ? { discover: io.discover } : {}),
       });
     }
     case 'validate': {

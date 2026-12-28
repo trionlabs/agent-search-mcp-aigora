@@ -17,4 +17,5 @@ export {
   pinnedHttpsRequest,
 } from './directNodeDocuments.js';
 export { createDirectContinuation } from './directContinuation.js';
-export { payStandardX402, probeStandardX402 } from './standardX402Buyer.js';
+export { checkUptoAllowance, validateUptoAuthorization, verifiedUptoCharge, verifiedUptoUnused } from './upto.js';
+export { payStandardX402, probeStandardX402, selectStandardX402QuoteAsset } from './standardX402Buyer.js';

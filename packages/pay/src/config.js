@@ -32,10 +32,10 @@ export const APPROVALS_END_WITH_WINDOW = true;
 /** Env names that mark an assistant, CI, or sandbox shell for the AD-10 gate (OA-453 Rule 2). */
 export const MARKERS = Object.freeze(['CLAUDECODE', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SESSION_ID',
   'CLAUDE_PID', 'AI_AGENT', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CODEX_SANDBOX', 'CODEX_SANDBOX_NETWORK_DISABLED',
-  'OPENCLAW_SHELL', 'OPENCLAW_CLI', 'CI', 'DOCKER_CONTAINER', 'CODESPACES', 'GITPOD_WORKSPACE_ID']);
+  'OPENCODE', 'OPENCODE_PID', 'OPENCLAW_SHELL', 'OPENCLAW_CLI', 'ANTIGRAVITY_AGENT', 'CI', 'DOCKER_CONTAINER', 'CODESPACES', 'GITPOD_WORKSPACE_ID']);
 
-/** MCP clientInfo names that may use the paying tools (OA-453 + Provisional AD-405). Self-reported. */
-export const CLIENTS = Object.freeze(['claude-code', 'codex-mcp-client', 'openclaw']);
+/** MCP clientInfo names that may use the paying tools (OA-453 + Provisional AD-405 + OA-771). Self-reported. */
+export const CLIENTS = Object.freeze(['claude-code', 'codex-mcp-client', 'openclaw', 'openclaw-bundle-mcp', 'opencode', 'antigravity-client', 'antigravity']);
 
 /** Explicitly excluded hosts (OA-453 Rule 1): never admitted even when custom clients are injected. */
 export const REFUSED_CLIENTS = Object.freeze(['claude-ai', 'claude-desktop']);

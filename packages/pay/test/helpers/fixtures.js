@@ -30,11 +30,12 @@ export const PROFILES = [{ serviceKey: 'extract', operationId: 'extract', servic
   providers: [{ chainId: 11142220, identityRegistry: REGISTRY, registryAgentId: '1', origin: ORIGIN }] }];
 
 export function policy(overrides = {}) {
-  return { version: 1, network: 'celo-sepolia-rc', chainId: 11142220, wallet: WALLET,
+  return { version: 2, network: 'celo-sepolia-rc', chainId: 11142220, wallet: WALLET,
     walletEpoch: '6f1c2b8e-0d4a-4c5e-9a7b-3e2f1d0c9b8a', mainWallet: `0x${'2'.repeat(40)}`,
     caps: { perCallAtomic: '100000', dailyAtomic: '1000000', totalAtomic: '5000000' },
     validFromMs: NOW - 3_600_000, validUntilMs: NOW - 3_600_000 + 7 * DAY, burst: { count: 5, windowSeconds: 60 },
-    keychain: { service: 'org.aigora.pay', account: WALLET }, ...overrides };
+    keychain: { service: 'org.aigora.pay', account: WALLET },
+    tier2Policy: 'model_confirm', tier3Enabled: true, approvalMode: 'browser', ...overrides };
 }
 export const bytes = value => Buffer.from(JSON.stringify(value));
 

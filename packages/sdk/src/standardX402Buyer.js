@@ -6,6 +6,7 @@
 // - Async jobs: HTTP 202 Accepted + same-origin HTTPS `Location` + bounded `Retry-After` polling (max 10 polls).
 // Enforces SSRF protection (assertHttpsUrl + DNS-pinned HTTPS via pinnedHttpsRequest when using Node transport,
 // zero redirects), bounded body reads, and OA-485 <= 8192 UTF-8 byte untrusted_provider_data envelopes.
+import { acceptsUpto, uptoPayload } from './upto.js';
 import { performance } from 'node:perf_hooks';
 import { getAddress } from 'viem';
 import {
@@ -17,6 +18,8 @@ import {
   decodePaymentRequired,
   decodePaymentResponse,
   encodePaymentSignature,
+  findCeloX402Asset,
+  selectCeloX402Offer,
   validateSettlement,
 } from './x402.js';
 import {
@@ -54,6 +57,24 @@ const CELO_NETWORKS = Object.freeze({
   'celo-sepolia': Object.freeze({ chainId: 11142220, caip2: 'eip155:11142220', usdc: CELO_SEPOLIA_USDC, defaultV1: 'celo-sepolia' }),
 });
 
+/** Drop an incomplete trailing UTF-8 multi-byte sequence when a byte-capped buffer cuts mid-code-point. */
+function trimIncompleteTrailingUtf8(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) return buf;
+  let end = buf.length;
+  // Walk back past at most 3 UTF-8 continuation bytes (0b10xxxxxx).
+  let cont = 0;
+  while (end > 0 && cont < 3 && (buf[end - 1] & 0xc0) === 0x80) {
+    end -= 1;
+    cont += 1;
+  }
+  if (end === 0) return buf.subarray(0, 0);
+  const lead = buf[end - 1];
+  const expected = lead < 0x80 ? 1 : (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 1;
+  const available = buf.length - (end - 1);
+  return available < expected ? buf.subarray(0, end - 1) : buf;
+}
+
+/** @returns {never} */
 function fail(code) {
   throw Object.assign(new Error(code), { code });
 }
@@ -253,16 +274,31 @@ function parsePaymentReceipt(headers, quote, expectedPayer) {
   // Normalize x402 v1 network aliases ('celo' / 'celo-sepolia') before validating settlement.
   const mappedNet = resolveCeloNetwork(decoded.network, true);
   const normalizedSettlement = mappedNet ? { ...decoded, network: mappedNet.caip2 } : decoded;
+  // A variable settlement header is only a hint to find the on-chain transfer.
+  const upto = quote.requirement?.scheme === 'upto';
+  if (upto && decoded.amount !== undefined && (!POSITIVE_ATOMIC_RE.test(String(decoded.amount))
+    || BigInt(decoded.amount) > BigInt(quote.amount))) return { settled:false, txHash:null };
   const checked = validateSettlement(
     normalizedSettlement,
-    { network: quote.network, amount: quote.amount },
+    { network: quote.network, amount: upto ? String(decoded.amount) : quote.amount },
     expectedPayer,
   );
-  if (!checked.ok) return { settled: false, txHash: null };
   for (const field of ['payTo', 'recipient']) {
     if (decoded[field] !== undefined && !sameAddress(decoded[field], quote.payTo)) {
       return { settled: false, txHash: null };
     }
+  }
+  if (!checked.ok) {
+    // Preserve an unverified broadcast hash hint for upto (settlement_pending or successful receipt
+    // omitting optional payer per @x402/core) so finalized on-chain lookup can reconcile.
+    const hintHash = upto
+      && (decoded.success === false || (decoded.success === true && decoded.payer === undefined))
+      && normalizedSettlement.network === quote.network
+      && (decoded.payer === undefined || sameAddress(decoded.payer, expectedPayer))
+      && TX_HASH_RE.test(String(decoded.transaction ?? ''))
+      ? String(decoded.transaction).toLowerCase()
+      : null;
+    return { settled: false, txHash: hintHash };
   }
   const txHash = TX_HASH_RE.test(String(decoded.transaction ?? '')) ? String(decoded.transaction).toLowerCase() : null;
   return { settled: txHash !== null, txHash };
@@ -295,25 +331,29 @@ function abortableSleep(ms, signal) {
 
 function matchChallengeEntry(entry, { allowV1, expectedChainId }) {
   if (!entry || typeof entry !== 'object') return null;
-  if (entry.scheme !== X402_SCHEME) return null;
+  const upto = !allowV1 && acceptsUpto(entry);
+  if (!upto && entry.scheme !== X402_SCHEME) return null;
   const net = resolveCeloNetwork(entry.network, allowV1);
   if (!net) return null;
   if (expectedChainId !== undefined && net.chainId !== expectedChainId) return null;
-  if (!sameAddress(entry.asset, net.usdc)) return null;
+  if (!normalizeAddress(entry.asset)) return null;
+  const assetInfo = findCeloX402Asset(net.chainId, entry.asset);
+  if (!assetInfo) return null;
+  if (upto && assetInfo.symbol !== 'USDC') return null;
   const payTo = normalizeAddress(entry.payTo);
   if (!payTo) return null;
   const rawAmount = allowV1 ? entry.maxAmountRequired : entry.amount;
   const amount = String(rawAmount ?? '');
   if (!POSITIVE_ATOMIC_RE.test(amount)) return null;
   const transferMethod = entry.extra?.assetTransferMethod ?? X402_ASSET_TRANSFER_METHOD;
-  if (transferMethod !== X402_ASSET_TRANSFER_METHOD) return null;
-  const tokenName = allowV1 ? (entry.extra?.name ?? 'USDC') : entry.extra?.name;
-  const tokenVersion = allowV1 ? (entry.extra?.version ?? '2') : entry.extra?.version;
-  if (tokenName !== 'USDC' || tokenVersion !== '2') return null;
+  if (!upto && transferMethod !== X402_ASSET_TRANSFER_METHOD) return null;
+  const tokenName = allowV1 ? (entry.extra?.name ?? assetInfo.eip712Name) : entry.extra?.name;
+  const tokenVersion = allowV1 ? (entry.extra?.version ?? assetInfo.eip712Version) : entry.extra?.version;
+  if (!upto && (tokenName !== assetInfo.eip712Name || tokenVersion !== assetInfo.eip712Version)) return null;
   if (!Number.isSafeInteger(entry.maxTimeoutSeconds) || entry.maxTimeoutSeconds < 1 || entry.maxTimeoutSeconds > 600) {
     return null;
   }
-  return { net, payTo, amount };
+  return { net, assetInfo, payTo, amount };
 }
 
 /**
@@ -325,6 +365,9 @@ function matchChallengeEntry(entry, { allowV1, expectedChainId }) {
  *   body?: unknown,
  *   headers?: Record<string, string>,
  *   chainId?: number,
+ *   preferredAsset?: string,
+ *   balancesByAsset?: Record<string, string | bigint>,
+ *   allowUpto?: boolean,
  *   fetchImpl?: typeof fetch, // @internal Test-only transport override; production callers MUST omit it to enforce DNS-pinned HTTPS via pinnedHttpsRequest.
  *   dnsLookup?: Function,
  *   signal?: AbortSignal,
@@ -338,6 +381,9 @@ export async function probeStandardX402({
   body = undefined,
   headers = undefined,
   chainId = undefined,
+  preferredAsset = undefined,
+  balancesByAsset = undefined,
+  allowUpto = false,
   fetchImpl = undefined,
   dnsLookup = undefined,
   signal = undefined,
@@ -381,28 +427,78 @@ export async function probeStandardX402({
     const parsedResource = assertHttpsUrl(resourceUrl);
     if (!parsedResource || parsedResource.origin !== parsedUrl.origin) fail('challenge_mismatch');
 
-    const matches = [];
+    const exactMatches = [];
+    const uptoMatches = [];
     for (const entry of decoded.accepts) {
+      if (!allowUpto && entry?.scheme === 'upto') continue;
       const matched = matchChallengeEntry(entry, { allowV1: false, expectedChainId: chainId });
-      if (matched) matches.push({ entry, ...matched });
+      if (!matched) continue;
+      if (entry?.scheme === 'upto') uptoMatches.push({ entry, ...matched });
+      else exactMatches.push({ entry, ...matched });
     }
-    if (matches.length === 0) fail('unsupported_network');
-    if (matches.length > 1) fail('ambiguous_payment_requirement');
-    const [{ entry, net, payTo, amount }] = matches;
+    if (exactMatches.length === 0 && uptoMatches.length === 0) {
+      fail(allowUpto && decoded.accepts.some(e => e?.scheme === 'upto') ? 'upto_unsupported' : 'unsupported_network');
+    }
+    let chosenOffer;
+    let orderedOffers;
+    if (exactMatches.length > 0) {
+      const picked = selectCeloX402Offer(exactMatches, { preferredAsset, balancesByAsset });
+      if ('code' in picked) fail(picked.code);
+      chosenOffer = picked.selected;
+      orderedOffers = picked.ordered;
+    } else {
+      if (uptoMatches.length > 1) fail('ambiguous_payment_requirement');
+      const pickedUpto = selectCeloX402Offer(uptoMatches, { preferredAsset, balancesByAsset });
+      if ('code' in pickedUpto) fail(pickedUpto.code);
+      chosenOffer = pickedUpto.selected;
+      orderedOffers = pickedUpto.ordered;
+    }
+    const { entry, net, assetInfo, payTo, amount } = chosenOffer;
+    const acceptedAssets = orderedOffers.map((o) => ({
+      symbol: o.assetInfo.symbol,
+      asset: o.assetInfo.address,
+      amount: o.amount,
+    }));
     const quotedAtMs = now();
+    const description = typeof decoded.resource?.description === 'string' ? decoded.resource.description.slice(0, 512) : '';
+    const mimeType = typeof decoded.resource?.mimeType === 'string' ? decoded.resource.mimeType.slice(0, 128) : 'application/json';
+    const bazaar = decoded.extensions && typeof decoded.extensions === 'object' && !Array.isArray(decoded.extensions)
+      && decoded.extensions.bazaar && typeof decoded.extensions.bazaar === 'object' && !Array.isArray(decoded.extensions.bazaar)
+      ? decoded.extensions.bazaar
+      : null;
+    const validatedOffers = orderedOffers.map((o) => Object.freeze({
+      network: o.net.caip2,
+      v1Network: undefined,
+      chainId: o.net.chainId,
+      asset: o.assetInfo.address,
+      assetSymbol: o.assetInfo.symbol,
+      payTo: o.payTo,
+      amount: o.amount,
+      maxTimeoutSeconds: o.entry.maxTimeoutSeconds,
+      resourceUrl: parsedResource.href,
+      description,
+      mimeType,
+      bazaar,
+      requirement: o.entry,
+      expiresAt: Math.floor(quotedAtMs / 1000) + Math.min(600, o.entry.maxTimeoutSeconds),
+    }));
     return {
       protocolVersion: 2,
+      bazaar,
       network: net.caip2,
       v1Network: undefined,
       chainId: net.chainId,
-      asset: net.usdc,
+      asset: assetInfo.address,
+      assetSymbol: assetInfo.symbol,
+      acceptedAssets,
+      validatedOffers,
       payTo,
       amount,
       maxTimeoutSeconds: entry.maxTimeoutSeconds,
       requestUrl: parsedUrl.href,
       resourceUrl: parsedResource.href,
-      description: typeof decoded.resource?.description === 'string' ? decoded.resource.description.slice(0, 512) : '',
-      mimeType: typeof decoded.resource?.mimeType === 'string' ? decoded.resource.mimeType.slice(0, 128) : 'application/json',
+      description,
+      mimeType,
       rawChallenge: decoded,
       requirement: entry,
       quotedAtMs,
@@ -418,23 +514,59 @@ export async function probeStandardX402({
     fail('challenge_invalid');
   }
   const matches = [];
+  let hadResourceMismatch = false;
   for (const entry of parsedBody.accepts) {
     const matched = matchChallengeEntry(entry, { allowV1: true, expectedChainId: chainId });
-    if (matched) matches.push({ entry, ...matched });
+    if (!matched) continue;
+    const entryResourceUrl = typeof entry.resource === 'string' && entry.resource.trim() ? entry.resource.trim() : parsedUrl.href;
+    const parsedEntryResource = assertHttpsUrl(entryResourceUrl);
+    if (!parsedEntryResource || parsedEntryResource.origin !== parsedUrl.origin) {
+      hadResourceMismatch = true;
+      continue;
+    }
+    matches.push({ entry, ...matched, parsedResource: parsedEntryResource });
   }
-  if (matches.length === 0) fail('unsupported_network');
-  if (matches.length > 1) fail('ambiguous_payment_requirement');
-  const [{ entry, net, payTo, amount }] = matches;
-  const resourceUrl = typeof entry.resource === 'string' && entry.resource.trim() ? entry.resource.trim() : parsedUrl.href;
-  const parsedResource = assertHttpsUrl(resourceUrl);
-  if (!parsedResource || parsedResource.origin !== parsedUrl.origin) fail('challenge_mismatch');
+  if (matches.length === 0 && hadResourceMismatch) fail('challenge_mismatch');
+  const pickedV1 = selectCeloX402Offer(matches, { preferredAsset, balancesByAsset });
+  if ('code' in pickedV1) fail(pickedV1.code);
+  const { entry, net, assetInfo, payTo, amount, parsedResource } = pickedV1.selected;
+  const acceptedAssets = pickedV1.ordered.map((o) => ({
+    symbol: o.assetInfo.symbol,
+    asset: o.assetInfo.address,
+    amount: o.amount,
+  }));
   const quotedAtMs = now();
+  const validatedOffers = pickedV1.ordered.map((o) => Object.freeze({
+    network: o.net.caip2,
+    v1Network: typeof o.entry.network === 'string' ? o.entry.network.trim() : o.net.defaultV1,
+    chainId: o.net.chainId,
+    asset: o.assetInfo.address,
+    assetSymbol: o.assetInfo.symbol,
+    payTo: o.payTo,
+    amount: o.amount,
+    maxTimeoutSeconds: o.entry.maxTimeoutSeconds,
+    resourceUrl: o.parsedResource.href,
+    description: typeof o.entry.description === 'string' ? o.entry.description.slice(0, 512) : '',
+    mimeType: typeof o.entry.mimeType === 'string' ? o.entry.mimeType.slice(0, 128) : 'application/json',
+    bazaar: o.entry.outputSchema && typeof o.entry.outputSchema === 'object' && !Array.isArray(o.entry.outputSchema)
+      ? o.entry.outputSchema
+      : null,
+    requirement: o.entry,
+    expiresAt: Math.floor(quotedAtMs / 1000) + Math.min(600, o.entry.maxTimeoutSeconds),
+  }));
+  const bazaar = entry.outputSchema && typeof entry.outputSchema === 'object' && !Array.isArray(entry.outputSchema)
+    ? entry.outputSchema
+    : null;
   return {
     protocolVersion: 1,
+    bazaar,
     network: net.caip2,
     v1Network: typeof entry.network === 'string' ? entry.network.trim() : net.defaultV1,
     chainId: net.chainId,
-    asset: net.usdc,
+    asset: assetInfo.address,
+    assetSymbol: assetInfo.symbol,
+    acceptedAssets,
+    validatedOffers,
     payTo,
     amount,
     maxTimeoutSeconds: entry.maxTimeoutSeconds,
@@ -450,10 +582,62 @@ export async function probeStandardX402({
 }
 
 /**
- * Pay a probed standard Celo x402 v1 or v2 quote via EIP-3009 TransferWithAuthorization,
- * verify any returned settlement receipt, and handle HTTP 202 Accepted same-origin HTTPS async polling.
+ * Switch a `probeStandardX402` quote to another SDK-validated offer for `assetOrSymbol`.
+ * Re-verifies every challenge invariant (`network`, `scheme`, `assetTransferMethod`, EIP-712 domain,
+ * `maxTimeoutSeconds <= 600`, `payTo`, and v1 same-origin HTTPS `resource`) before returning the updated quote.
+ * Returns `null` if no valid SDK-validated offer exists for that asset.
+ * @param {any} quote
+ * @param {string} assetOrSymbol
+ */
+export function selectStandardX402QuoteAsset(quote, assetOrSymbol) {
+  if (!quote || (quote.protocolVersion !== 1 && quote.protocolVersion !== 2)) return null;
+  if (!Array.isArray(quote.validatedOffers) || quote.validatedOffers.length === 0) return null;
+  const wanted = findCeloX402Asset(quote.chainId, assetOrSymbol);
+  if (!wanted) return null;
+  const offer = quote.validatedOffers.find(
+    (item) => item && typeof item.asset === 'string' && item.asset.toLowerCase() === wanted.address.toLowerCase(),
+  );
+  if (!offer || !offer.requirement || typeof offer.requirement !== 'object') return null;
+  const allowV1 = quote.protocolVersion === 1;
+  const checked = matchChallengeEntry(offer.requirement, { allowV1, expectedChainId: quote.chainId });
+  if (!checked || checked.assetInfo.address.toLowerCase() !== wanted.address.toLowerCase()) return null;
+  const parsedRequest = assertHttpsUrl(quote.requestUrl ?? quote.resourceUrl);
+  const rawResourceUrl = allowV1
+    ? (typeof offer.requirement.resource === 'string' && offer.requirement.resource.trim()
+      ? offer.requirement.resource.trim()
+      : (quote.requestUrl ?? quote.resourceUrl))
+    : (offer.resourceUrl ?? quote.resourceUrl);
+  const parsedResource = assertHttpsUrl(rawResourceUrl);
+  if (!parsedRequest || !parsedResource || parsedResource.origin !== parsedRequest.origin) return null;
+  const quotedAtMs = Number.isSafeInteger(quote.quotedAtMs) ? quote.quotedAtMs : Date.now();
+  return {
+    ...quote,
+    network: checked.net.caip2,
+    v1Network: allowV1
+      ? (typeof offer.requirement.network === 'string' ? offer.requirement.network.trim() : checked.net.defaultV1)
+      : undefined,
+    chainId: checked.net.chainId,
+    asset: checked.assetInfo.address,
+    assetSymbol: checked.assetInfo.symbol,
+    payTo: checked.payTo,
+    amount: checked.amount,
+    maxTimeoutSeconds: offer.requirement.maxTimeoutSeconds,
+    resourceUrl: parsedResource.href,
+    description: typeof offer.description === 'string' ? offer.description : quote.description,
+    mimeType: typeof offer.mimeType === 'string' ? offer.mimeType : quote.mimeType,
+    bazaar: offer.bazaar !== undefined ? offer.bazaar : quote.bazaar,
+    requirement: offer.requirement,
+    expiresAt: Math.floor(quotedAtMs / 1000) + Math.min(600, offer.requirement.maxTimeoutSeconds),
+  };
+}
+
+/**
+ * Pay a standard Celo x402 v1/v2 exact quote or an explicitly enabled v2 upto quote.
+ * The upto caller must enforce its approved maximum, allowance and proxy checks.
+ * A seller receipt for a variable price is never proof of the actual charge.
  * @param {{
  *   quote: ReturnType<typeof probeStandardX402> extends Promise<infer Q> ? Q : any,
+ *   allowUpto?: boolean,
  *   method?: string,
  *   body?: unknown,
  *   headers?: Record<string, string>,
@@ -469,6 +653,7 @@ export async function probeStandardX402({
  */
 export async function payStandardX402({
   quote,
+  allowUpto = false,
   method = 'POST',
   body = undefined,
   headers = undefined,
@@ -500,12 +685,15 @@ export async function payStandardX402({
   if (serializedBody !== undefined) safeHeaders['content-type'] = 'application/json';
   if (signal?.aborted) fail('request_aborted');
 
-  // Build EIP-3009 authorization via official @x402/evm ExactEvmScheme for both v2 and v1.
+  // Never downgrade a variable-price permit into a fixed transfer.
   let signedPayload;
   let paymentHeaderName;
   let paymentHeaderValue;
+  const upto = quote.requirement?.scheme === 'upto';
+  if (upto && allowUpto !== true) fail('upto_unsupported');
+  if (upto && quote.protocolVersion !== 2) fail('challenge_invalid');
   if (quote.protocolVersion === 2) {
-    signedPayload = await createExactEvmPaymentPayload({
+    signedPayload = upto ? await uptoPayload(quote, signer) : await createExactEvmPaymentPayload({
       paymentRequired: quote.rawChallenge,
       requirement: quote.requirement,
       signer,
@@ -513,16 +701,18 @@ export async function payStandardX402({
     paymentHeaderName = 'payment-signature';
     paymentHeaderValue = encodePaymentSignature(signedPayload);
   } else {
+    const quoteAsset = findCeloX402Asset(quote.chainId, quote.asset);
+    if (!quoteAsset) fail('challenge_invalid');
     const syntheticV2Requirement = {
       scheme: X402_SCHEME,
       network: quote.network,
-      asset: quote.asset,
+      asset: quoteAsset.address,
       amount: quote.amount,
       payTo: quote.payTo,
       maxTimeoutSeconds: quote.maxTimeoutSeconds,
       extra: {
-        name: quote.requirement?.extra?.name ?? 'USDC',
-        version: quote.requirement?.extra?.version ?? '2',
+        name: quote.requirement?.extra?.name ?? quoteAsset.eip712Name,
+        version: quote.requirement?.extra?.version ?? quoteAsset.eip712Version,
         assetTransferMethod: X402_ASSET_TRANSFER_METHOD,
       },
     };
@@ -546,7 +736,9 @@ export async function payStandardX402({
     paymentHeaderValue = Buffer.from(JSON.stringify(v1Wire), 'utf8').toString('base64');
   }
 
-  const auth = /** @type {Record<string, unknown>} */ (signedPayload?.payload?.authorization ?? {});
+  const payload = /** @type {any} */ (signedPayload?.payload);
+  const auth = upto ? { nonce:payload.permit2Authorization.nonce, validBefore:payload.permit2Authorization.deadline }
+    : payload?.authorization ?? {};
   const validBeforeSec = Number(auth.validBefore);
   const remainingAuthMs = Number.isFinite(validBeforeSec) && validBeforeSec > 0
     ? (validBeforeSec - Math.floor(now() / 1000)) * 1000
@@ -603,14 +795,18 @@ export async function payStandardX402({
         allowTruncate: true,
       });
       currentUrl = vettedPollUrl.href;
-      if (!receipt.settled) {
+      if (!receipt.settled || upto) {
         const nextReceipt = parsePaymentReceipt(resp.headers, quote, payerAddress);
-        if (nextReceipt.settled) receipt = nextReceipt;
+        if (nextReceipt.settled) {
+          receipt = { settled: true, txHash: nextReceipt.txHash ?? receipt.txHash };
+        } else if (nextReceipt.txHash && (!receipt.settled || upto)) {
+          receipt = { ...receipt, txHash: nextReceipt.txHash };
+        }
       }
     } catch (error) {
       if (error && typeof error === 'object' && (receipt.settled || receipt.txHash)) {
         Object.assign(error, {
-          payment: receipt.settled ? 'settled' : 'unknown',
+          payment: receipt.settled ? (upto ? 'seller_reported' : 'settled') : 'unknown',
           paymentTransactionHash: receipt.txHash,
         });
       }
@@ -619,14 +815,15 @@ export async function payStandardX402({
   }
 
   const contentType = (headerValue(resp.headers, 'content-type') ?? quote.mimeType ?? 'application/octet-stream').split(';')[0].trim().toLowerCase();
-  const bodyText = resp.bodyBuffer.toString('utf8');
+  const bodyBuf = resp.truncated ? trimIncompleteTrailingUtf8(resp.bodyBuffer) : resp.bodyBuffer;
+  const bodyText = bodyBuf.toString('utf8');
   const delivered = resp.status >= 200 && resp.status < 300 && resp.status !== 202;
   const pending = resp.status === 202;
   return {
     ok: delivered,
     httpStatus: resp.status,
     state: delivered ? 'delivered' : pending ? 'paid_pending' : 'failed',
-    payment: receipt.settled ? 'settled' : 'unknown',
+    payment: receipt.settled ? (upto ? 'seller_reported' : 'settled') : 'unknown',
     paymentTransactionHash: receipt.txHash,
     authorization: {
       nonce: String(auth.nonce ?? ''),

@@ -201,7 +201,8 @@ export function formatValidateReport(result) {
 
   const s = result.summary;
   if (s && s.protocolVersion !== null && s.network && s.amountUsdc && s.payTo) {
-    lines.push(`  x402 v${s.protocolVersion} | ${s.network} | ${s.amountUsdc} USDC (${s.amountAtomic} atomic) | payTo: ${s.payTo}`);
+    const assetLabel = s.assetSymbol ?? 'USDC';
+    lines.push(`  x402 v${s.protocolVersion} | ${s.network} | ${s.amountUsdc} ${assetLabel} (${s.amountAtomic} atomic) | payTo: ${s.payTo}`);
   }
   return lines.join('\n');
 }

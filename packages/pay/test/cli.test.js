@@ -7,13 +7,14 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import { PassThrough } from 'node:stream';
-import { NON_DARWIN_DISCLOSURE, R5, RISK, askSecret, caps, freeze, gate, log, payEntry, payEntryArgv, retire, riskFor, status, sweep, unfreeze, wallet } from '../src/cli.js';
+import { FILE_AUTO_DISCLOSURE, NON_DARWIN_DISCLOSURE, R5, RISK, allow, askSecret, caps, freeze, gate, log, payEntry, payEntryArgv, retire, riskFor, status, sweep, terminalEnvGate, unfreeze, wallet } from '../src/cli.js';
 import { openLedger } from '../src/ledger.js';
 import { fakeSecurity } from './helpers/fakeSecurity.js';
 import { createKeyStore, serviceName } from '../src/keychain.js';
 import { getAddress, keccak256 } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
-import { MAINNET, ROW, ROWS, SWEEP_SEND_TIMEOUT_MS, publicClient, sweepUsdc } from '../src/chain.js';
+import { fromErc8021Suffix } from '@aigora/sdk/direct';
+import { MAINNET, ROW, ROWS, SWEEP_SEND_TIMEOUT_MS, publicClient, sweepToken, sweepUsdc } from '../src/chain.js';
 import { evaluate, readPolicy, recheck } from '../src/policy.js';
 import { AGENT_DOC_ID, ALIAS, NOW, PROFILES, TEST_KEY, WALLET, bytes, context, details, policy, record, seed } from './helpers/fixtures.js';
 
@@ -42,13 +43,14 @@ describe('Stories 1.2 and 1.3: pinned pay entries the human runs', () => {
     }
   });
   it.each(['claude-desktop', 'claude.ai', 'cursor', '', undefined])('refuses %j with a plain reason naming supported hosts and read-only clients', client => {
-    expect(() => payEntry(client)).toThrow(/^host_unsupported: .*claude-code, codex, or openclaw.*read\/intent-only/);
+    expect(() => payEntry(client)).toThrow(/^host_unsupported: .*opencode, claude-code, codex, openclaw, or antigravity.*read\/intent-only/);
   });
 });
 
 const payDir = () => join(realpathSync(mkdtempSync(join(tmpdir(), 'aigora-cli-'))), '.aigora', 'pay');
 const capture = () => { const out = []; return { out, write: text => out.push(text), text: () => out.join('') }; };
 const rpc = (balance = 1_500_000n, celo = 0n) => ({
+  getChainId: async () => ROW.chainId,
   readContract: async () => balance,
   getBalance: async () => celo,
 });
@@ -75,7 +77,7 @@ describe('Story 2.2: aigora-pay status', () => {
     const dir = payDir();
     seed(dir, policy({ network: 'celo-mainnet-trial', chainId: 42220, mainWallet: null }), { now: () => NOW }).close();
     const stdout = capture();
-    expect(await status({ dir, rpc: rpc(2_500_000n), out: stdout, now: () => NOW })).toBe(0);
+    expect(await status({ dir, rpc: { ...rpc(2_500_000n), getChainId: async () => MAINNET.chainId }, out: stdout, now: () => NOW })).toBe(0);
     expect(JSON.parse(stdout.text())).toMatchObject({ address: WALLET, network: 'celo-mainnet-trial', balance: '2.500000' });
   });
 });
@@ -93,8 +95,6 @@ describe('the AD-10 gate', () => {
   });
   it.each([
     ['an unsupported OS', { platform: 'freebsd' }, 'platform_unsupported'],
-    ['an SSH session', { env: { SSH_CONNECTION: '1.2.3.4 1 5.6.7.8 22' } }, 'ssh_session'],
-    ['an SSH tty', { env: { SSH_TTY: '/dev/ttys001' } }, 'ssh_session'],
     ['a piped stdin', { stdinTTY: false }, 'not_a_terminal'],
     ['a piped stdout', { stdoutTTY: false }, 'not_a_terminal'],
     ['Claude Code', { env: { CLAUDECODE: '1' } }, 'agent_shell'],
@@ -103,15 +103,21 @@ describe('the AD-10 gate', () => {
     ['OpenClaw', { env: { OPENCLAW_SHELL: 'exec' } }, 'agent_shell'],
     ['CI', { env: { CI: 'true' } }, 'agent_shell'],
     ['Docker env marker', { env: { DOCKER_CONTAINER: '1' } }, 'agent_shell'],
-    ['container=docker env', { env: { container: 'docker' } }, 'sandbox_environment'],
-    ['SANDBOX env', { env: { SANDBOX: '1' } }, 'sandbox_environment'],
-    ['container marker file', { isSandbox: async () => true }, 'sandbox_environment'],
-    ['no GUI session', { aqua: async () => false }, 'no_gui_session'],
+    ['ephemeral overlayfs container', { env: { container: 'docker' }, fsType: async () => 'overlayfs' }, 'sandbox_environment'],
+    ['ephemeral tmpfs sandbox', { env: { SANDBOX: '1' }, fsType: async () => 'tmpfs' }, 'sandbox_environment'],
+    ['ephemeral container marker file', { isSandbox: async () => true, fsType: async () => 'overlay' }, 'sandbox_environment'],
     ['a wrong code', { prompt: async () => 'nope' }, 'code_mismatch'],
     ['a denied OS read', { presence: async () => false }, 'presence_denied'],
     ['a failing OS read', { presence: async () => { throw new Error('wallet_locked'); } }, 'presence_denied'],
   ])('refuses %s', async (_, overrides, code) => {
     expect(await gate(human(overrides), WALLET)).toBe(code);
+  });
+  it('allows SSH sessions, headless no-GUI sessions, and persistent containers (OA-770)', async () => {
+    expect(await gate(human({ env: { SSH_CONNECTION: '1.2.3.4 1 5.6.7.8 22', SSH_TTY: '/dev/ttys001' } }), WALLET)).toBeNull();
+    expect(await gate(human({ aqua: async () => false }), WALLET)).toBeNull();
+    expect(await gate(human({ isSandbox: async () => true, fsType: async () => 'ext4' }), WALLET)).toBeNull();
+    expect(await terminalEnvGate(human({ stdinTTY: false, stdoutTTY: false }), { headless: true })).toBeNull();
+    expect(await terminalEnvGate(human({ env: { CLAUDECODE: '1' }, stdinTTY: false, stdoutTTY: false }), { headless: true, allowAssistant: true })).toBeNull();
   });
   it('asks for a fresh random code each time', async () => {
     const codes = [];
@@ -247,8 +253,11 @@ describe('Story 2.1: wallet create from my own terminal (mainWallet: null, use-e
 
   it('prints honest English OA-453 R5, no-backup, and non-darwin disclosures without Keychain contradictions (P1)', () => {
     expect(R5).toContain('2–5 USDC');
-    expect(R5).toContain('5 USDC cap');
-    expect(R5).toContain('0 USDC');
+    expect(R5).toContain('5 USDC spending cap');
+    expect(R5).toContain('balance itself is not limited');
+    expect(R5).not.toContain('current spending allowance');
+    expect(R5).toContain('no automatic top-up or renewal');
+    expect(R5).toContain('no absolute loss limit is guaranteed');
     expect(R5).toContain('not a hard security wall');
     expect(R5).toContain('non-custodial');
     expect(RISK.startsWith(R5)).toBe(true);
@@ -277,7 +286,8 @@ describe('Story 2.1: wallet create from my own terminal (mainWallet: null, use-e
     expect(x.stdout.text()).not.toMatch(/Ana cüzdan|mainWallet|main wallet/i);
     const ledger = openLedger(x.dir, { now: () => NOW });
     const created = readPolicy(readFileSync(join(x.dir, 'policy.json'))).value;
-    expect(created).toMatchObject({ version: 1, network: 'celo-mainnet', chainId: 42220, mainWallet: null,
+    expect(created).toMatchObject({ version: 2, network: 'celo-mainnet', chainId: 42220, mainWallet: null,
+      tier2Policy: 'model_confirm', tier3Enabled: false, approvalMode: 'auto',
       caps: { perCallAtomic: '100000', dailyAtomic: '1000000', totalAtomic: '5000000' },
       burst: { count: 5, windowSeconds: 60 }, keychain: { service: expect.stringMatching(OURS), account: created.wallet } });
     // Single now() call guarantees validUntilMs - validFromMs === CAPS.durationMs even with a ticking clock.
@@ -408,11 +418,25 @@ describe('Story 2.1: wallet create from my own terminal (mainWallet: null, use-e
       expect(readdirSync(join(badDir, '..', '..')), label).toEqual([]);
     }
 
-    // Valid linux auto-fallback (GUI present, no D-Bus/secret-tool) creates file keystore and unfreezes via passphrase.
-    const fileDir = payDir(), fileOut = capture();
+    // Valid linux auto-fallback (no D-Bus/secret-tool) creates 0600 file-auto keystore, and explicit --keystore file uses AES-256-GCM.
+    const autoDir = payDir(), autoOut = capture();
     const fileEnv = { DISPLAY: ':0' };
-    const fileCode = await wallet({
+    const autoCode = await wallet({
       argv: ['create', '--client', 'claude-code', '--network', 'celo-mainnet'],
+      dir: autoDir, out: autoOut, now: () => NOW, env: fileEnv, runHost: async () => {},
+      assertLinuxLocalPath: () => {},
+      io: human({ platform: 'linux', env: fileEnv, ask: async () => 'evet' }),
+    });
+    expect(autoCode).toBe(0);
+    const createdAuto = readPolicy(readFileSync(join(autoDir, 'policy.json'))).value;
+    expect(createdAuto.keychain.service).toMatch(/^org\.aigora\.pay\.fa\.[0-9a-f]{16}$/);
+    expect(existsSync(join(autoDir, 'keystore.key.json'))).toBe(true);
+    expect(autoOut.text()).toContain(FILE_AUTO_DISCLOSURE);
+    expect(autoOut.text()).not.toContain('Always Allow');
+
+    const fileDir = payDir(), fileOut = capture();
+    const fileCode = await wallet({
+      argv: ['create', '--client', 'claude-code', '--network', 'celo-mainnet', '--keystore', 'file'],
       dir: fileDir, out: fileOut, now: () => NOW, env: fileEnv, runHost: async () => {},
       assertLinuxLocalPath: () => {},
       io: human({ platform: 'linux', env: fileEnv, ask: async () => 'evet', askSecret: async () => pass }),
@@ -486,9 +510,7 @@ describe('Story 2.1: wallet create from my own terminal (mainWallet: null, use-e
     ['an unknown network', { argv: ['create', '--client', 'codex', '--network', 'ethereum'] }, 'network_unsupported'],
     ['an agent shell', { io: { env: { CLAUDECODE: '1' } } }, 'agent_shell'],
     ['a piped terminal', { io: { stdinTTY: false } }, 'not_a_terminal'],
-    ['an SSH session', { io: { env: { SSH_TTY: '/dev/ttys004' } } }, 'ssh_session'],
-    ['a sandbox container', { io: { isSandbox: async () => true } }, 'sandbox_environment'],
-    ['no GUI session', { io: { aqua: async () => false } }, 'no_gui_session'],
+    ['an ephemeral sandbox container', { io: { isSandbox: async () => true, fsType: async () => 'overlayfs' } }, 'sandbox_environment'],
     ['a wrong code', { io: { prompt: async () => 'nope' } }, 'code_mismatch'],
     ['no acknowledgment', { answers: ['no'] }, 'not_acknowledged'],
   ])('refuses %s with a plain reason and changes no state', async (_, { argv = ['create', '--client', 'codex'], ...options }, code) => {
@@ -566,14 +588,14 @@ describe('Story 2.1: wallet create from my own terminal (mainWallet: null, use-e
     expect(openLedger(dir).currentWallet()).toMatch(/^0x[0-9a-f]{40}$/);
   });
 
-  it('refuses while a wallet exists, or when keystore.json / keystore.dpapi.json already exists under the lock (B4)', async () => {
+  it('refuses creation over an existing wallet, an orphaned policy or a retained keystore (B4)', async () => {
     const x = setup();
     seed(x.dir, policy(), { now: () => NOW }).close();
     expect(await x.run(['create', '--client', 'codex'])).toBe(1);
     expect(last(x)).toEqual({ code: 'wallet_exists' });
     expect(x.fake.calls()).toEqual([]);
 
-    for (const filename of ['keystore.json', 'keystore.dpapi.json']) {
+    for (const filename of ['keystore.json', 'keystore.dpapi.json', 'policy.json']) {
       const dir = payDir(), fake = fakeSecurity(), store = createKeyStore({ bin: fake.bin, keychain: fake.keychain });
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       writeFileSync(join(dir, filename), '{}', { mode: 0o600 });
@@ -582,6 +604,7 @@ describe('Story 2.1: wallet create from my own terminal (mainWallet: null, use-e
         keyStore: store, runHost: async () => {}, io: human({ ask: async () => 'evet' }) });
       expect(code, filename).toBe(1);
       expect(JSON.parse(stdout.out.at(-1)), filename).toEqual({ code: 'wallet_exists' });
+      expect(readFileSync(join(dir, filename), 'utf8')).toBe('{}');
       expect(fake.calls(), filename).toEqual([]);
     }
   });
@@ -653,7 +676,7 @@ describe('CLI log error handling and askSecret EOF hardening', () => {
     const healthyDir = payDir();
     seed(healthyDir, policy(), { now: () => NOW }).close();
     const okOut = capture();
-    expect(await status({ dir: healthyDir, rpc: { readContract: async () => 500_000n }, out: okOut, now: () => NOW })).toBe(0);
+    expect(await status({ dir: healthyDir, rpc: rpc(500_000n), out: okOut, now: () => NOW })).toBe(0);
     const parsedOk = JSON.parse(okOut.out.join(''));
     expect(parsedOk.keychain).toEqual({ service: policy().keychain.service });
 
@@ -1016,8 +1039,9 @@ describe('Provisional AD-410 Q3: wallet retire & wallet sweep (AD-10 gated, Main
     expect(estimateCalls).toHaveLength(1);
     expect(estimateCalls[0].feeCurrency).toBe(MAINNET.usdcFeeAdapter);
     expect(estimateCalls[0].to).toBe(MAINNET.usdc);
-    // 1n encoded as 32-byte uint256 ends in 63 zeros + '1' (never 100% balance!).
-    expect(estimateCalls[0].data.endsWith(`${'0'.repeat(63)}1`)).toBe(true);
+    // 1n encoded as 32-byte uint256 ends at byte 68 (hex char 138) in 63 zeros + '1', followed by ERC-8021 'aigora' suffix.
+    expect(estimateCalls[0].data.slice(0, 138).endsWith(`${'0'.repeat(63)}1`)).toBe(true);
+    expect(fromErc8021Suffix(estimateCalls[0].data)).toEqual({ schemaId: 0, codes: ['aigora'] });
     expect(BigInt(cip64Res.gasLimit)).toBeGreaterThanOrEqual(265_000n);
     expect(BigInt(cip64Res.amountAtomic)).toBeGreaterThan(1_900_000n);
     expect(BigInt(cip64Res.amountAtomic)).toBeLessThan(2_000_000n);
@@ -1263,5 +1287,119 @@ describe('Provisional AD-410 Q3: wallet retire & wallet sweep (AD-10 gated, Main
       sweepImpl: async ({ to, amountAtomic }) => ({ txHash: sweepTxHash, to: to.toLowerCase(), amountAtomic, feeMode: 'cip64_usdc', status: 'confirmed' }),
     })).toBe(0);
     expect(json(outLowerDest)[0]).toMatchObject({ swept: true, to: validChecksumDest.toLowerCase() });
+  });
+
+  it('Provisional AD-418: sweeps USD₮ and USA₮ via their CIP-64 adapters with ERC-8021 aigora suffix and blocks retire on non-zero USD₮/USA₮', async () => {
+    const USDT = '0x48065fbBE25f71C9282ddf5e1cD6D6A887483D5e';
+    const USAT = '0xD2ab3C9A02DBBAB236BfEC45D1d755DF4267F771';
+    const USDT_ADAPTER = '0x0E2A3e05bc9A16F5292A6170456A710cb89C6f72';
+    const USAT_ADAPTER = '0x0357EE22278c922e1D36cFe6b899269b161880C4';
+    const account = privateKeyToAccount(TEST_KEY);
+    const txHash = `0x${'cd'.repeat(32)}`;
+    const seen = [];
+    const multiRpc = {
+      readContract: async ({ address }) => (address.toLowerCase() === USDT.toLowerCase() ? 1_500_000n : address.toLowerCase() === USAT.toLowerCase() ? 2_000_000n : 0n),
+      getBalance: async () => 0n,
+      getTransactionCount: async () => 3,
+      request: async ({ method, params }) => {
+        if (method === 'eth_gasPrice') {
+          seen.push({ method, adapter: params?.[0] });
+          return '0x5d21dba00';
+        }
+        if (method === 'eth_estimateGas') {
+          seen.push({ method, ...params[0] });
+          return '0x30000';
+        }
+        throw new Error(`unexpected ${method}`);
+      },
+      sendRawTransaction: async () => txHash,
+      waitForTransactionReceipt: async () => ({ status: 'success', transactionHash: txHash }),
+    };
+
+    const usdtSweep = await sweepToken({ rpc: multiRpc, account, to: dest, row: MAINNET, asset: 'USDT' });
+    expect(usdtSweep).toMatchObject({ asset: USDT, assetSymbol: 'USDT', feeMode: 'cip64_usdt', status: 'confirmed' });
+    expect(seen[0]).toEqual({ method: 'eth_gasPrice', adapter: USDT_ADAPTER });
+    expect(seen[1].to).toBe(USDT);
+    expect(seen[1].feeCurrency).toBe(USDT_ADAPTER);
+    expect(fromErc8021Suffix(seen[1].data)).toEqual({ schemaId: 0, codes: ['aigora'] });
+
+    const usatSweep = await sweepToken({ rpc: multiRpc, account, to: dest, row: MAINNET, asset: 'USAT' });
+    expect(usatSweep).toMatchObject({ asset: USAT, assetSymbol: 'USAT', feeMode: 'cip64_usat', status: 'confirmed' });
+    expect(seen[2]).toEqual({ method: 'eth_gasPrice', adapter: USAT_ADAPTER });
+    expect(seen[3].to).toBe(USAT);
+    expect(seen[3].feeCurrency).toBe(USAT_ADAPTER);
+    expect(fromErc8021Suffix(seen[3].data)).toEqual({ schemaId: 0, codes: ['aigora'] });
+
+    // wallet retire refuses when USDC=0 and CELO=0 but USDT>0, naming --asset USDT in the hint.
+    const dir = payDir();
+    seed(dir, policy({ network: 'celo-mainnet', chainId: 42220, mainWallet: null }), { now: () => NOW }).close();
+    const outRetire = capture();
+    const usdtOnlyRpc = {
+      readContract: async ({ address }) => (address.toLowerCase() === USDT.toLowerCase() ? 500_000n : 0n),
+      getBalance: async () => 0n,
+    };
+    expect(await retire({ dir, out: outRetire, now: () => NOW, io: human(), rpc: usdtOnlyRpc })).toBe(1);
+    expect(json(outRetire)[0]).toMatchObject({
+      code: 'balance_nonzero',
+      usdcBalance: '0.000000',
+      usdtBalance: '0.500000',
+      usatBalance: '0.000000',
+      celoBalance: '0',
+    });
+    expect(json(outRetire)[0].hint).toContain('--asset USDT');
+
+    // wallet sweep rejects unsupported_asset (e.g. USDT on Celo Sepolia).
+    const sepDir = payDir();
+    seed(sepDir, policy({ network: 'celo-sepolia-rc', chainId: 11142220, mainWallet: null }), { now: () => NOW }).close();
+    const outBadAsset = capture();
+    expect(await sweep({ argv: ['--to', dest, '--asset', 'USDT'], dir: sepDir, out: outBadAsset, now: () => NOW, io: human() })).toBe(1);
+    expect(json(outBadAsset)[0]).toEqual({ code: 'unsupported_asset' });
+
+    // wallet retire with multiple positive tokens lists --asset <SYM> sweep hints for each positive non-USDC token.
+    const multiRetireDir = payDir();
+    const multiItem = { service: serviceName('file', '7766554433221100'), account: WALLET };
+    seed(multiRetireDir, policy({ network: 'celo-mainnet', chainId: 42220, mainWallet: null, keychain: multiItem }), { now: () => NOW }).close();
+    const outMultiUsdcUsdt = capture();
+    const usdcAndUsdtRpc = {
+      readContract: async ({ address }) => {
+        const lower = address.toLowerCase();
+        if (lower === MAINNET.usdc.toLowerCase()) return 250_000n;
+        if (lower === USDT.toLowerCase()) return 500_000n;
+        return 0n;
+      },
+      getBalance: async () => 0n,
+    };
+    expect(await retire({ dir: multiRetireDir, out: outMultiUsdcUsdt, now: () => NOW, io: human(), rpc: usdcAndUsdtRpc })).toBe(1);
+    expect(json(outMultiUsdcUsdt)[0].hint).toContain('wallet sweep --to <0xAddress>');
+    expect(json(outMultiUsdcUsdt)[0].hint).toContain('wallet sweep --to <0xAddress> --asset USDT');
+
+    const outMultiUsdtUsat = capture();
+    const usdtAndUsatRpc = {
+      readContract: async ({ address }) => {
+        const lower = address.toLowerCase();
+        if (lower === USDT.toLowerCase()) return 500_000n;
+        if (lower === USAT.toLowerCase()) return 300_000n;
+        return 0n;
+      },
+      getBalance: async () => 100_000_000_000_000_000n,
+    };
+    expect(await retire({ dir: multiRetireDir, out: outMultiUsdtUsat, now: () => NOW, io: human(), rpc: usdtAndUsatRpc })).toBe(1);
+    expect(json(outMultiUsdtUsat)[0].hint).toContain('wallet sweep --to <0xAddress> --asset USDT');
+    expect(json(outMultiUsdtUsat)[0].hint).toContain('wallet sweep --to <0xAddress> --asset USAT');
+
+    // wallet retire --force deletion guidance confirms zero USDC, USD₮, USA₮, and native CELO balances.
+    const outForceGuidance = capture();
+    expect(await retire({
+      argv: ['--force'],
+      dir: multiRetireDir,
+      out: outForceGuidance,
+      now: () => NOW,
+      io: human(),
+      rpc: usdtAndUsatRpc,
+      keyStore: createKeyStore({ backend: 'file', dir: multiRetireDir }),
+    })).toBe(0);
+    const forceRes = json(outForceGuidance)[0];
+    expect(forceRes.keystorePreserved).toBe(true);
+    expect(forceRes.hint).toContain('USDC, USD₮, USA₮, and native CELO');
   });
 });

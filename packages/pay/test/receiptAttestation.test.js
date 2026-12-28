@@ -17,6 +17,7 @@ import {
   verifyReceiptFeedbackAttestation,
 } from '@aigora/sdk/direct';
 import { createServer } from '../src/server.js';
+import { RESPONSE_LIMIT } from '../src/payHost.js';
 import { createSelection } from '../src/selection.js';
 import {
   buildSuggestedX402CycleId,
@@ -380,7 +381,7 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
     const h = await harness({ amountAtomic: '10000', receiptFeedbackUrl: endpoint, childSigner: true });
     try {
       const { parsed, rawBytes } = await h.buy();
-      expect(rawBytes).toBeLessThanOrEqual(8192);
+      expect(rawBytes).toBeLessThanOrEqual(RESPONSE_LIMIT);
       expect(parsed.state).toBe('delivered');
       expect(parsed.feedbackPrompt).toBeUndefined(); // Routine $0.01 call NEVER prompts (Layer B).
       expect(parsed.receiptAttestation).toEqual({
@@ -432,7 +433,7 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
     }
   }, 15_000);
 
-  it('surfaces Layer B exception-only prompt on high-value (> $0.50) purchases with user-funded CELO only and stays within OA-485 8192 B', async () => {
+  it('surfaces Layer B exception-only prompt on high-value (> $0.50) purchases with user-funded CELO only and stays within OA-485 65536 B', async () => {
     const submitted = [];
     const h = await harness({
       amountAtomic: '500001',
@@ -446,7 +447,7 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
     });
     try {
       const { parsed, rawBytes } = await h.buy();
-      expect(rawBytes).toBeLessThanOrEqual(8192);
+      expect(rawBytes).toBeLessThanOrEqual(RESPONSE_LIMIT);
       expect(parsed.state).toBe('delivered');
       expect(parsed.receiptAttestation).toMatchObject({ status: 'queued', value: 100, valueDecimals: 0, tag1: 'starred', tag2: 'service' });
       expect(parsed.feedbackPrompt).toEqual({
@@ -500,7 +501,7 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
       await hDup.close();
     }
 
-    // HTTP 500 + oversized markdown near 8192 B -> delivery preserved and clamped <= 8192 B
+    // HTTP 500 + oversized markdown > 65536 B -> delivery preserved and clamped <= RESPONSE_LIMIT
     const endpoint = 'https://feedback.aigora.example/receiptFeedback';
     const h500 = await harness({
       amountAtomic: '500001',
@@ -508,12 +509,12 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
       autoApprove: true,
       receiptFeedbackUrl: endpoint,
       feedbackStatus: 500,
-      markdown: 'A'.repeat(12_000),
+      markdown: 'A'.repeat(75_000),
       childSigner: false,
     });
     try {
       const { parsed, rawBytes } = await h500.buy();
-      expect(rawBytes).toBeLessThanOrEqual(8192);
+      expect(rawBytes).toBeLessThanOrEqual(RESPONSE_LIMIT);
       expect(parsed.state).toBe('delivered');
       expect(parsed.result?.truncated).toBe(true);
       expect(parsed.receiptAttestation?.status).toBe('queued');
@@ -729,7 +730,7 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
         const { parsed, rawBytes } = await h.buy();
         const elapsed = Date.now() - started;
         expect(elapsed, label).toBeLessThan(1_500);
-        expect(rawBytes, label).toBeLessThanOrEqual(8192);
+        expect(rawBytes, label).toBeLessThanOrEqual(RESPONSE_LIMIT);
         expect(parsed.state, label).toBe('delivered');
         expect(parsed.result?.trust, label).toBe('untrusted_provider_data');
         expect(parsed.receiptAttestation?.status, label).toBe('queued');
@@ -762,7 +763,7 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
     }
   });
 
-  it('applies signer-free Layer B feedbackPrompt parity in get_purchase (silent on paid_pending/unpaid/routine; prompts on settled > $0.50 or settled failure, within 8192 B)', async () => {
+  it('applies signer-free Layer B feedbackPrompt parity in get_purchase (silent on paid_pending/unpaid/routine; prompts on settled > $0.50 or settled failure, within 65536 B)', async () => {
     // Routine <= $0.50 recovered after dropped paid response -> delivered, silent
     const hRoutine = await harness({
       amountAtomic: '10000',
@@ -773,7 +774,7 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
       const first = await hRoutine.buy();
       expect(first.parsed.payment).toBe('unknown');
       const rec = await hRoutine.getPurchase();
-      expect(rec.rawBytes).toBeLessThanOrEqual(8192);
+      expect(rec.rawBytes).toBeLessThanOrEqual(RESPONSE_LIMIT);
       expect(rec.parsed.state).toBe('delivered');
       expect(rec.parsed.payment).toBe('canonical');
       expect(rec.parsed.feedbackPrompt).toBeUndefined();
@@ -788,13 +789,13 @@ describe('Provisional AD-406 — buy_service Layer A & Layer B integration', () 
       perCallAtomic: '100000',
       autoApprove: true,
       paidResponse: () => { throw new Error('dropped'); },
-      markdown: 'B'.repeat(12_000),
+      markdown: 'B'.repeat(75_000),
       childSigner: false,
     });
     try {
       await hHigh.buy();
       const rec = await hHigh.getPurchase();
-      expect(rec.rawBytes).toBeLessThanOrEqual(8192);
+      expect(rec.rawBytes).toBeLessThanOrEqual(RESPONSE_LIMIT);
       expect(rec.parsed.state).toBe('delivered');
       expect(rec.parsed.payment).toBe('canonical');
       expect(rec.parsed.result?.truncated).toBe(true);

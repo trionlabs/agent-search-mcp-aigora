@@ -1,14 +1,19 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   celoNetwork,
+  CELO_MAINNET_USDC,
+  CELO_MAINNET_USDT,
+  CELO_MAINNET_USAT,
   CELO_SEPOLIA_USDC,
   CELO_USDC_DECIMALS,
   createExactEvmPaymentPayload,
   decodePaymentRequired,
   decodePaymentResponse,
   encodePaymentSignature,
+  findCeloX402Asset,
   matchPaymentRequired,
   proposalPaymentExpectation,
+  selectCeloX402Offer,
   validatePaymentPayload,
   validateSettlement,
   X402_ASSET_TRANSFER_METHOD,
@@ -180,5 +185,81 @@ describe('x402 settlement validation', () => {
       success: false, transaction: '', network: expected.network, payer: PAYER,
       amount: expected.amount,
     }, expected, PAYER)).toMatchObject({ ok: false, settled: 'unknown' });
+  });
+});
+
+describe('Celo multi-stablecoin EIP-3009 allowlist and @celo/buy selection (Provisional AD-418)', () => {
+  it('resolves USDC, USDT, and USAT on Celo Mainnet and USDC-only on Celo Sepolia', () => {
+    expect(findCeloX402Asset(42220, 'USDC')).toMatchObject({
+      symbol: 'USDC', address: CELO_MAINNET_USDC, eip712Name: 'USDC', eip712Version: '2',
+    });
+    expect(findCeloX402Asset(42220, 'USD₮')).toMatchObject({
+      symbol: 'USDT', address: CELO_MAINNET_USDT, eip712Name: 'Tether USD', eip712Version: '1',
+    });
+    expect(findCeloX402Asset(42220, CELO_MAINNET_USAT.toLowerCase())).toMatchObject({
+      symbol: 'USAT', address: CELO_MAINNET_USAT, eip712Name: 'Tether America USD', eip712Version: '1',
+    });
+    expect(findCeloX402Asset(11142220, 'USDC')?.address).toBe(CELO_SEPOLIA_USDC);
+    expect(findCeloX402Asset(11142220, 'USDT')).toBeNull();
+    expect(findCeloX402Asset(11142220, 'USAT')).toBeNull();
+    expect(findCeloX402Asset(42220, '0x765DE816845861e75A25fCA122bb6898B8B1282a')).toBeNull(); // USDm out of scope
+  });
+
+  it('prefers USDC by default, auto-falls back to funded USDT/USAT, honors explicit asset, and rejects duplicate same-asset offers', () => {
+    const usdcOffer = { net: { chainId: 42220 }, assetInfo: findCeloX402Asset(42220, 'USDC'), amount: '10000' };
+    const usdtOffer = { net: { chainId: 42220 }, assetInfo: findCeloX402Asset(42220, 'USDT'), amount: '10000' };
+    const usatOffer = { net: { chainId: 42220 }, assetInfo: findCeloX402Asset(42220, 'USAT'), amount: '10000' };
+
+    // Default without balances prefers USDC even when seller lists USDT/USAT first.
+    const def = selectCeloX402Offer([usatOffer, usdtOffer, usdcOffer]);
+    expect(def.ok).toBe(true);
+    if (def.ok) expect(def.selected.assetInfo.symbol).toBe('USDC');
+
+    // Auto-fallback to USDT when USDC is 0 and USDT covers the price.
+    const autoUsdt = selectCeloX402Offer([usdcOffer, usdtOffer, usatOffer], {
+      balancesByAsset: { USDC: '0', USDT: '50000', USAT: '50000' },
+    });
+    expect(autoUsdt.ok && autoUsdt.selected.assetInfo.symbol).toBe('USDT');
+
+    // Auto-fallback to USAT when only USAT covers the price.
+    const autoUsat = selectCeloX402Offer([usdcOffer, usdtOffer, usatOffer], {
+      balancesByAsset: { USDC: '0', USDT: '5000', USAT: '10000' },
+    });
+    expect(autoUsat.ok && autoUsat.selected.assetInfo.symbol).toBe('USAT');
+
+    // Explicit asset selection succeeds when offered and fails closed with asset_not_offered when absent.
+    const pinned = selectCeloX402Offer([usdcOffer, usdtOffer], { preferredAsset: 'USDT' });
+    expect(pinned.ok && pinned.selected.assetInfo.symbol).toBe('USDT');
+    expect(selectCeloX402Offer([usdcOffer, usdtOffer], { preferredAsset: 'USAT' })).toEqual({
+      ok: false, code: 'asset_not_offered',
+    });
+
+    // Duplicate offers for the same asset remain ambiguous.
+    expect(selectCeloX402Offer([usdcOffer, { ...usdcOffer, amount: '20000' }])).toEqual({
+      ok: false, code: 'ambiguous_payment_requirement',
+    });
+  });
+
+  it('derives exact EIP-712 Tether domain parameters for USDT and USAT proposals', () => {
+    const usdtExpected = proposalPaymentExpectation({
+      proposal: proposal({ price: { amount: '1.50', currency: 'USDT', chainId: 42220, tokenAddress: CELO_MAINNET_USDT } }),
+      payTo: PAY_TO,
+    });
+    expect(usdtExpected).toMatchObject({
+      asset: CELO_MAINNET_USDT.toLowerCase(),
+      tokenName: 'Tether USD',
+      tokenVersion: '1',
+      amount: '1500000',
+    });
+    const usatExpected = proposalPaymentExpectation({
+      proposal: proposal({ price: { amount: '0.05', currency: 'USAT', chainId: 42220, tokenAddress: CELO_MAINNET_USAT } }),
+      payTo: PAY_TO,
+    });
+    expect(usatExpected).toMatchObject({
+      asset: CELO_MAINNET_USAT.toLowerCase(),
+      tokenName: 'Tether America USD',
+      tokenVersion: '1',
+      amount: '50000',
+    });
   });
 });

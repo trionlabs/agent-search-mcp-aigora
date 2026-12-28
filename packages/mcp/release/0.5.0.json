@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "status": "published",
+  "published_at": "2026-12-14T12:48:04.368Z",
+  "publish_method": "owner-2fa-no-provenance",
+  "package": "@aigora/mcp@0.5.0",
+  "filename": "aigora-mcp-0.5.0.tgz",
+  "sha256": "00a6c6a8392ccffa817f3f9553cf873a939c2fc5859dcb52b56063f063112bce",
+  "integrity": "sha512-PBAny17uXE1D9cbQOPJK+ddtGEAysPw+SHDjtgXOBMgvJiljtrufVJ8xdKNQh0GPwtxjIn0LJZthKL0yT+Ypaw==",
+  "packed_bytes": 727222,
+  "unpacked_bytes": 2501540,
+  "runtime_dependencies": 0,
+  "default_mcp_url": "https://mcp.aigora.org/mcp",
+  "registry_preflight": {
+    "checked_on": "2026-12-12",
+    "result": "404_not_published"
+  },
+  "files": [
+    "LICENSE",
+    "README.md",
+    "RELEASE_NOTES.md",
+    "bin/mcp.js",
+    "dist/THIRD_PARTY_LICENSES.txt",
+    "dist/cli.js",
+    "dist/pay-server.js",
+    "dist/pay-signer.js",
+    "dist/wallet-cli.js",
+    "docs/index.md",
+    "package.json",
+    "skills/aigora-mcp.md"
+  ]
+}

@@ -345,7 +345,7 @@ describe('open and reopen', () => {
     expect(settings.busyTimeout).toBeGreaterThanOrEqual(10_000);
     if (process.platform === 'darwin') expect(settings.fullfsync).toBe(1);
   });
-  it.each([['application_id', 1], ['user_version', 2]])('refuses a %s mismatch without migrating', (pragma, value) => {
+  it.each([['application_id', 1], ['user_version', 99]])('refuses a %s mismatch without migrating', (pragma, value) => {
     const { dir, ledger } = open();
     ledger.close();
     const db = new DatabaseSync(join(dir, 'ledger.sqlite')); db.exec(`PRAGMA ${pragma}=${value}`); db.close();

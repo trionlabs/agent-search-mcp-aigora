@@ -12,6 +12,7 @@ import { CLIENTS, initSnippet } from '../src/initSnippet.js';
 import { installAllClientConfigs, installClientConfig, initTarget, restrictToOwnerOnWindows } from '../src/initConfig.js';
 import {
   DEFAULT_MCP_URL,
+  DEFAULT_RECEIPT_FEEDBACK_URL,
   LOCAL_PAY_TOOLS,
   displayUrl,
   formatBridgeError,
@@ -189,7 +190,7 @@ describe('execute', () => {
   it('supports --version/-v, run --help (without hanging), invalid --url exit 2, and clean Node < 24 check for wallet/wallet-run', async () => {
     const outVer = vi.fn();
     expect(await execute(parseArgs(['--version']), { out: outVer, err: vi.fn() })).toBe(0);
-    expect(outVer).toHaveBeenCalledWith('@aigora/mcp 0.4.2');
+    expect(outVer).toHaveBeenCalledWith('@aigora/mcp 0.7.4');
 
     const errUrl = vi.fn();
     const bridgeSpy = vi.fn();
@@ -222,9 +223,11 @@ describe('execute', () => {
     const bin = fileURLToPath(new URL('../bin/mcp.js', import.meta.url));
     const execFileAsync = promisify(execFile);
     const verRes = await execFileAsync(process.execPath, [bin, '--version']);
-    expect(verRes.stdout.trim()).toBe('@aigora/mcp 0.4.2');
+    expect(verRes.stdout.trim()).toBe('@aigora/mcp 0.7.4');
     const runHelpRes = await execFileAsync(process.execPath, [bin, 'run', '--help']);
     expect(runHelpRes.stdout).toContain('Usage:');
+    expect(runHelpRes.stdout).toContain('approvalMode "auto"');
+    expect(runHelpRes.stdout).toContain('AIGORA_RECEIPT_FEEDBACK_URL=default');
     const badUrlRes = await execFileAsync(process.execPath, [bin, 'run', '--url']).catch((e) => e);
     expect(badUrlRes.code).toBe(2);
     expect(badUrlRes.stderr).toContain('--url');
@@ -659,7 +662,7 @@ describe('installClientConfig', () => {
       }
 
       // 7) When a local burner wallet exists (either under outer HOME or aigora.env.HOME) and no pin is set yet,
-      //    init auto-pins `@aigora/mcp@0.4.2` instead of `@latest` and prints a 1-line notice.
+      //    init auto-pins `@aigora/mcp@0.6.0` instead of `@latest` and prints a 1-line notice.
       const customWalletHome = await mkdtemp(join(tmpdir(), 'aigora-mcp-env-wallet-'));
       try {
         await mkdir(join(customWalletHome, '.aigora', 'pay'), { recursive: true });
@@ -675,10 +678,10 @@ describe('installClientConfig', () => {
         })).toBe(0);
         expect(JSON.parse(await readFile(target.path, 'utf8')).mcpServers.aigora).toEqual({
           command: 'npx',
-          args: ['@aigora/mcp@0.4.2', 'run'],
+          args: ['@aigora/mcp@0.7.4', 'run'],
           env: { HOME: customWalletHome },
         });
-        expect(envPinOut.join('\n')).toContain('Pinned @aigora/mcp@0.4.2 because a local burner wallet was detected.');
+        expect(envPinOut.join('\n')).toContain('Pinned @aigora/mcp@0.7.4 because a local burner wallet was detected.');
       } finally {
         await rm(customWalletHome, { recursive: true, force: true });
       }
@@ -687,10 +690,10 @@ describe('installClientConfig', () => {
       await writeFile(join(home, '.aigora', 'pay', 'policy.json'), '{}');
       await writeFile(target.path, JSON.stringify({ mcpServers: { existing: { command: 'x' } } }));
       const pinResult = await installClientConfig('claude-code', { env: { HOME: home } });
-      expect(pinResult).toMatchObject({ ok: true, path: target.path, autoPinned: '@aigora/mcp@0.4.2' });
+      expect(pinResult).toMatchObject({ ok: true, path: target.path, autoPinned: '@aigora/mcp@0.7.4' });
       expect(JSON.parse(await readFile(target.path, 'utf8')).mcpServers.aigora).toEqual({
         command: 'npx',
-        args: ['@aigora/mcp@0.4.2', 'run'],
+        args: ['@aigora/mcp@0.7.4', 'run'],
       });
     } finally {
       await rm(home, { recursive: true, force: true });
@@ -1061,7 +1064,7 @@ describe('startBridge (fake transports)', () => {
     local.onmessage({ jsonrpc: '2.0', id: 7, method: 'tools/list' });
     local.onmessage({ jsonrpc: '2.0', method: 'notifications/initialized' });
     await vi.waitFor(() => expect(errors).toEqual(['remote send', 'remote send']));
-    expect(local.sent).toEqual([{ jsonrpc: '2.0', id: 7, error: { code: -32603, message: 'Aigora MCP request failed (HTTP 401)' } }]);
+    expect(local.sent).toEqual([{ jsonrpc: '2.0', id: 7, error: { code: -32603, message: 'Aigora MCP cannot reach x.example (HTTP 401)' } }]);
     expect(JSON.stringify(local.sent)).not.toContain('reflected-secret-token');
   });
 
@@ -1070,7 +1073,7 @@ describe('startBridge (fake transports)', () => {
     const remote = fakeTransport();
     remote.start = vi.fn(async () => { throw Object.assign(new Error('connect failed https://secret@host?k=1'), { code: 502 }); });
     await expect(startBridge({ url: 'https://x.example/mcp', env: {}, makeLocal: () => local, makeRemote: () => remote }))
-      .rejects.toThrow('Could not start the Aigora MCP bridge: request failed (HTTP 502)');
+      .rejects.toThrow('Could not start the Aigora MCP bridge: cannot reach x.example (HTTP 502)');
   });
 
   // Codex pre-publish P2: the SDK stdio transport ignores stdin EOF, so `run` never settled and Node exited 13.
@@ -1473,7 +1476,7 @@ describe('startBridge (fake transports)', () => {
     expect(local.sent[6]).toEqual({
       jsonrpc: '2.0',
       id: 16,
-      error: { code: -32603, message: 'Aigora MCP request failed' },
+      error: { code: -32603, message: 'Aigora MCP cannot reach x.example' },
     });
 
     const allSentJson = JSON.stringify(local.sent);
@@ -1612,4 +1615,66 @@ describe('validate CLI subcommand (@aigora/mcp@0.4.1)', () => {
     expect(ssrfJson.checks[0]).toMatchObject({ id: 'https_ssrf', status: 'fail', code: 'blocked_host' });
     expect(ssrfRes.stderr).not.toContain('runtime_unsafe');
   }, 20_000);
+
+  it('parses onboard --headless --keystore file-auto --client, rejects invalid onboard flags, and keeps live receipt feedback OFF unless opted in (AD-425)', async () => {
+    expect(parseArgs(['onboard', '--headless', '--keystore', 'file-auto', '--client', 'codex', '--allow-assistant'])).toEqual({
+      cmd: 'onboard',
+      headless: true,
+      allowAssistant: true,
+      keystore: 'file-auto',
+      client: 'codex',
+    });
+    expect(parseArgs(['onboard', '--bogus']).cmd).toBe('invalid');
+    expect(DEFAULT_RECEIPT_FEEDBACK_URL).toBe('https://europe-west3-aigora-dev.cloudfunctions.net/prdReceiptFeedback');
+
+    const { resolveReceiptFeedbackUrl } = await import('../src/payServer.js');
+    expect(resolveReceiptFeedbackUrl({}, {})).toBeNull();
+    expect(resolveReceiptFeedbackUrl({}, { AIGORA_RECEIPT_FEEDBACK_URL: 'default' })).toBe(DEFAULT_RECEIPT_FEEDBACK_URL);
+    expect(resolveReceiptFeedbackUrl({}, { AIGORA_RECEIPT_FEEDBACK_URL: '1' })).toBe(DEFAULT_RECEIPT_FEEDBACK_URL);
+    expect(resolveReceiptFeedbackUrl({}, { AIGORA_RECEIPT_FEEDBACK_URL: 'true' })).toBe(DEFAULT_RECEIPT_FEEDBACK_URL);
+    expect(resolveReceiptFeedbackUrl({}, { AIGORA_RECEIPT_FEEDBACK_URL: '' })).toBeNull();
+    expect(resolveReceiptFeedbackUrl({}, { AIGORA_RECEIPT_FEEDBACK_URL: 'false' })).toBeNull();
+    expect(resolveReceiptFeedbackUrl({}, { AIGORA_RECEIPT_FEEDBACK_URL: 'off' })).toBeNull();
+    expect(resolveReceiptFeedbackUrl({}, { AIGORA_RECEIPT_FEEDBACK_URL: 'https://custom.example/fb' })).toBe('https://custom.example/fb');
+    expect(parseArgs(['onboard', '--client', 'agy'])).toEqual({
+      cmd: 'onboard',
+      client: 'antigravity',
+    });
+    expect(resolveReceiptFeedbackUrl({ receiptFeedbackUrl: '' }, {})).toBeNull();
+    expect(resolveReceiptFeedbackUrl({ receiptFeedbackUrl: 'default' }, {})).toBe(DEFAULT_RECEIPT_FEEDBACK_URL);
+  });
+
+  it('formatBridgeError classifies safe transport categories and redacts raw messages (AD-425)', () => {
+    expect(formatBridgeError(Object.assign(new Error('secret-leak'), { cause: { code: 'ENOTFOUND' } }), 'mcp.aigora.org'))
+      .toBe('cannot reach mcp.aigora.org: offline or DNS lookup failed');
+    expect(formatBridgeError(Object.assign(new Error('secret-leak'), { code: 'ECONNREFUSED' }), '127.0.0.1'))
+      .toBe('cannot reach 127.0.0.1: connection refused');
+    expect(formatBridgeError(Object.assign(new Error('secret-leak'), { name: 'AbortError' }), 'mcp.aigora.org'))
+      .toBe('cannot reach mcp.aigora.org: request timed out');
+    expect(formatBridgeError(Object.assign(new Error('secret-leak'), { cause: { code: 'ERR_TLS_CERT_ALTNAME_INVALID' } })))
+      .toBe('TLS error');
+  });
+
+  it('installClientConfig handles 0-byte mcp.json cleanly and rejects legacy serverUrl HTTP entries', async () => {
+    const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const dir = mkdtempSync(join(tmpdir(), 'aigora-init-empty-'));
+    try {
+      const cfgDir = join(dir, '.cursor');
+      mkdirSync(cfgDir, { recursive: true });
+      const cfgPath = join(cfgDir, 'mcp.json');
+      writeFileSync(cfgPath, '');
+      const { installClientConfig } = await import('../src/initConfig.js');
+      const res = await installClientConfig('cursor', { env: { ...process.env, USERPROFILE: dir, HOME: dir }, platform: 'linux' });
+      expect(res).toMatchObject({ ok: true, path: cfgPath });
+      expect(JSON.parse(readFileSync(cfgPath, 'utf8')).mcpServers.aigora).toBeTruthy();
+
+      writeFileSync(cfgPath, JSON.stringify({ mcpServers: { aigora: { serverUrl: 'https://mcp.aigora.org/mcp' } } }));
+      await expect(installClientConfig('cursor', { env: { ...process.env, USERPROFILE: dir, HOME: dir }, platform: 'linux' }))
+        .rejects.toThrow(/existing hosted HTTP\/SSE aigora entry/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

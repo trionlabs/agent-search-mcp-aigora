@@ -1,6 +1,6 @@
 // Direct HTTP purchase ownership. This module does not import the XMTP/DM payer.
 import {
-  CELO_CHAIN_IDS, CELO_MAINNET_USDC, CELO_SEPOLIA_USDC, decodePaymentRequired, matchPaymentRequired,
+  CELO_CHAIN_IDS, decodePaymentRequired, findCeloX402Asset, matchPaymentRequired,
   createExactEvmPaymentPayload, encodePaymentSignature, validatePaymentPayload,
   decodePaymentResponse, validateSettlement,
 } from './x402.js';
@@ -68,7 +68,7 @@ function reviewedBinding(value) {
   try { url = new URL(b?.origin); } catch { fail('invalid_binding'); }
   if (url.protocol !== 'https:' || url.origin !== b.origin || typeof b.agentId !== 'string' || !b.agentId
     || !CELO_CHAIN_IDS.includes(b.chainId)
-    || b.asset?.toLowerCase() !== (b.chainId === 42220 ? CELO_MAINNET_USDC : CELO_SEPOLIA_USDC).toLowerCase()
+    || !findCeloX402Asset(b.chainId, b.asset)
     || !address(b.payTo) || !/^[1-9]\d{0,11}$/.test(b.amount)
     || !Number.isSafeInteger(b.maxTimeoutSeconds) || b.maxTimeoutSeconds < 1 || b.maxTimeoutSeconds > 600
     || !['canonical_receipt', 'finalized'].includes(b.deliveryPolicy)) fail('invalid_binding');
@@ -213,9 +213,11 @@ export function createDirectBuyer({ bindings, getOwner, storage, locks, fetchImp
         // preparing it again may refresh terms, under the same purchase lock.
         if (old.payload || old.state !== 'expired' || old.payment !== 'closed_unpaid') return publicView(old);
       }
+      const assetInfo = findCeloX402Asset(binding.chainId, binding.asset);
+      if (!assetInfo) fail('invalid_binding');
       const expected = { resourceUrl: binding.origin + binding.path, network: `eip155:${binding.chainId}`,
         asset: binding.asset, payTo: binding.payTo, amount: binding.amount,
-        tokenName: 'USDC', tokenVersion: '2', expiresAt: Math.floor(now() / 1000) + QUOTE_TTL_SECONDS };
+        tokenName: assetInfo.eip712Name, tokenVersion: assetInfo.eip712Version, expiresAt: Math.floor(now() / 1000) + QUOTE_TTL_SECONDS };
       let response;
       try {
         response = await request(expected.resourceUrl, { method: 'POST',

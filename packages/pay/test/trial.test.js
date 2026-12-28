@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { CELO_MAINNET_USDC } from '@aigora/sdk';
+import { CELO_MAINNET_USDC, CELO_X402_ASSETS_BY_CHAIN } from '@aigora/sdk';
 import { celo } from 'viem/chains';
 import { recoverTypedDataAddress } from 'viem';
 import { MAINNET as MAINNET_ROW, ROW, ROWS } from '../src/chain.js';
@@ -38,7 +38,9 @@ describe('the Mainnet row (chain 42220, general <= 5 USDC burner)', () => {
       const deployment = JSON.parse(readFileSync(deploymentUrl, 'utf8'));
       expect(MAINNET_ROW).toEqual({
         name: 'celo-mainnet', label: 'Celo Mainnet', chainId: deployment.chainId,
-        identityRegistry: deployment.addresses.identityRegistry, usdc: deployment.addresses.usdc, rpcUrl: celo.rpcUrls.default.http[0],
+        identityRegistry: deployment.addresses.identityRegistry, usdc: deployment.addresses.usdc,
+        assets: CELO_X402_ASSETS_BY_CHAIN[42220],
+        rpcUrl: celo.rpcUrls.default.http[0],
         mcpUrl: 'https://mcp.aigora.org/mcp', selfRegistry: deployment.addresses.selfAgentRegistry,
         facilitatorUrl: 'https://api.x402.celo.org',
         usdcFeeAdapter: '0x2F25deB3848C207fc8E0c34035B3Ba7fC157602B',
@@ -47,6 +49,7 @@ describe('the Mainnet row (chain 42220, general <= 5 USDC burner)', () => {
       expect(MAINNET_ROW).toMatchObject({
         name: 'celo-mainnet', label: 'Celo Mainnet', chainId: 42220,
         identityRegistry: '0x8004A169FB4a3325136EB29fA0ceB6D2e539a432',
+        assets: CELO_X402_ASSETS_BY_CHAIN[42220],
         selfRegistry: '0xaC3DF9ABf80d0F5c020C06B04Cced27763355944',
         rpcUrl: celo.rpcUrls.default.http[0], mcpUrl: 'https://mcp.aigora.org/mcp',
         facilitatorUrl: 'https://api.x402.celo.org',
@@ -62,14 +65,15 @@ describe('the Mainnet row (chain 42220, general <= 5 USDC burner)', () => {
 });
 
 describe('the Extract v2 profile', () => {
-  it("pins the operation, Root's schema hashes and one qualified provider (agent 9993, H, 0.01, Self 197)", () => {
+  it("pins the operation, Root's schema hashes and one qualified provider (agent 9993, H, 0.01, Self 197) alongside the 5 AD-417 first-party profiles", () => {
     expect(schemaHash(EXTRACT_V2_INPUT_SCHEMA)).toBe(EXTRACT_V2.inputSha256);
     expect(schemaHash(EXTRACT_V2_OUTPUT_SCHEMA)).toBe(EXTRACT_V2.outputSha256);
-    expect(SHIPPED).toEqual([{ serviceKey: 'extract-v2', operationId: 'extract', serviceVersion: '2', path: '/extract',
+    expect(SHIPPED[0]).toEqual({ serviceKey: 'extract-v2', operationId: 'extract', serviceVersion: '2', path: '/extract',
       inputSchemaHash: EXTRACT_V2.inputSha256, outputSchemaHash: EXTRACT_V2.outputSha256, maxTimeoutSeconds: 120,
       deliveryPolicy: 'canonical_receipt', recoveryProfile: 'aigora-private-get-v1',
       providers: [{ chainId: 42220, identityRegistry: EXTRACT_V2.registry, registryAgentId: '9993', origin: EXTRACT_V2.origin,
-        payTo: EXTRACT_V2.payTo.toLowerCase(), amountAtomic: '10000', selfAgentId: '197' }] }]);
+        payTo: EXTRACT_V2.payTo.toLowerCase(), amountAtomic: '10000', selfAgentId: '197' }] });
+    expect(SHIPPED).toHaveLength(6);
   });
 });
 
@@ -190,7 +194,7 @@ describe('buy_service on the Mainnet row', () => {
   }
   it('routes blank-version/blank-price external listings to Tier 2 (never Tier 1 auto-pay, never signing without browser approval)', async () => {
     const x = await serverFor(f => { f.profile.services[0].version = ''; f.profile.services[0].price_usdc = ''; });
-    expect(x.out).toEqual({ code: 'challenge_transport_failed' });
+    expect(x.out).toMatchObject({ code: 'challenge_transport_failed', retryable: false, message: expect.any(String), nextStep: expect.any(String) });
     expect(x.signer.sign).not.toHaveBeenCalled();
   });
 });
