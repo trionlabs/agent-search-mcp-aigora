@@ -6,9 +6,9 @@ const read = async (path) => JSON.parse(await readFile(new URL(path, import.meta
 
 // AD-372 §2 / OA-102: a published version freezes its default authority. The release evidence records it, so a
 // later bridge.js change (custom domain, recreated service) fails here instead of silently diverging from npm.
-it('the release evidence binds the default MCP URL and preserves 0.1.0..0.7.3 evidence', async () => {
+it('the release evidence binds the default MCP URL and preserves 0.1.0..0.7.4 evidence', async () => {
   const pkg = await read('../package.json');
-  expect(pkg.version).toBe('0.7.4');
+  expect(pkg.version).toBe('0.7.5');
   expect(pkg.engines?.node).toBe('>=24');
   expect(pkg.repository?.directory).toBe('packages/mcp');
   expect(pkg.dependencies).toEqual({});
@@ -134,7 +134,7 @@ it('the release evidence binds the default MCP URL and preserves 0.1.0..0.7.3 ev
   });
   expect(published073.unpacked_bytes).toBeLessThan(3_000_000);
 
-  const published074 = await read(`../release/${pkg.version}.json`);
+  const published074 = await read('../release/0.7.4.json');
   expect(published074).toMatchObject({
     package: '@aigora/mcp@0.7.4',
     status: 'published',
@@ -144,6 +144,19 @@ it('the release evidence binds the default MCP URL and preserves 0.1.0..0.7.3 ev
     default_mcp_url: DEFAULT_MCP_URL,
   });
   expect(published074.unpacked_bytes).toBeLessThan(3_000_000);
+
+  const candidate075 = await read(`../release/${pkg.version}.json`);
+  expect(candidate075).toMatchObject({
+    package: '@aigora/mcp@0.7.5',
+    status: 'candidate',
+    runtime_dependencies: 0,
+    default_mcp_url: DEFAULT_MCP_URL,
+    registry_preflight: {
+      checked_on: '2026-12-28',
+      result: 'not_published',
+    },
+  });
+  expect(candidate075.unpacked_bytes).toBeLessThan(3_000_000);
 
   // Built dist chunks must not leak stale version strings or the retired raw Cloud Run URL, and must carry exact third-party versions.
   const [srcPayServer, distCli, distPayServer, distPaySigner, distWalletCli, licenses] = await Promise.all([
@@ -157,6 +170,8 @@ it('the release evidence binds the default MCP URL and preserves 0.1.0..0.7.3 ev
   expect(srcPayServer).not.toContain('InMemoryTransport');
   expect(distPayServer).not.toContain('InMemoryTransport');
   for (const chunk of [distCli, distPayServer, distPaySigner, distWalletCli]) {
+    expect(chunk).not.toContain('"0.7.4"');
+    expect(chunk).not.toContain('"0.7.3"');
     expect(chunk).not.toContain('"0.7.2"');
     expect(chunk).not.toContain('"0.6.0"');
     expect(chunk).not.toContain('"0.5.3"');

@@ -19,6 +19,7 @@ import SHIPPED from '../src/profiles.json' with { type: 'json' };
 import { NOW, OWNER, PROFILES, TEST_KEY, WALLET, candidate, policy, seed } from './helpers/fixtures.js';
 import { MAINNET as MAINNET_SELLER, seller } from './helpers/seller.js';
 import { challenge, delivered, paymentRequired, result as extractResult } from '../../sdk/test/helpers/direct.fixtures.js';
+import coreSelectedFixtures from '../../sdk/test/helpers/core-selected-operations-v1.json' with { type: 'json' };
 
 const b64Json = v => Buffer.from(JSON.stringify(v), 'utf8').toString('base64');
 const payTo = '0x3333333333333333333333333333333333333333';
@@ -1819,5 +1820,118 @@ describe('Provisional AD-410: createPayHost, quote_service, Tier 2 Standard x402
       x.ledger.close();
       await x.host.close();
     }
+  });
+
+  it('dual-hash compatibility: SHIPPED profiles accept BOTH old live and new open-sales tube-summary-v2 hashes (plus unchanged site-brief-v2) and fail closed on tampered schemas', async () => {
+    const OLD_TUBE_HASH = '0e26bd801acb9b704464c694aa52d9f0ef2148ce2d8c358b3531a78acc7bf4d3';
+    const NEW_TUBE_HASH = '2fdc1917a6dc34b40e07c501d50edb839e182ceca511f082492b792fcaae01fe';
+    const SITE_BRIEF_HASH = '141fc68449e1b3aa90c0d928856c0829434eb9e4a0185b3bff651c70091938a6';
+
+    const tubeProfile = SHIPPED.find(p => p.serviceKey === 'tube-summary-v2');
+    const siteProfile = SHIPPED.find(p => p.serviceKey === 'site-brief-v2');
+    expect(tubeProfile.outputSchemaHash).toBe(OLD_TUBE_HASH);
+    expect(tubeProfile.outputSchemaHashes).toEqual([OLD_TUBE_HASH, NEW_TUBE_HASH]);
+    expect(siteProfile.outputSchemaHash).toBe(SITE_BRIEF_HASH);
+
+    const tubeFixture = coreSelectedFixtures.fixtures.find(f => f.operationId === 'tube_summary' && f.serviceVersion === '2');
+    const siteFixture = coreSelectedFixtures.fixtures.find(f => f.operationId === 'site_brief' && f.serviceVersion === '2');
+
+    const runSelect = async (profileEntry, baseCard, outputSchema, inputSchemaOverride = undefined) => {
+      const provider = profileEntry.providers[0];
+      const agentDocId = `42220_${provider.identityRegistry.toLowerCase()}_${provider.registryAgentId}`;
+      const serviceDocId = `svc-${profileEntry.serviceKey}`;
+      const endpoint = `${provider.origin}${profileEntry.path}`;
+      const card = {
+        ...structuredClone(baseCard),
+        url: endpoint,
+        input_schema: inputSchemaOverride ?? structuredClone(baseCard.input_schema),
+        output_schema: outputSchema,
+        seller_declaration: {
+          ...structuredClone(baseCard.seller_declaration),
+          origin: provider.origin,
+          registration: {
+            chain_id: 42220,
+            identity_registry: provider.identityRegistry,
+            agent_id: provider.registryAgentId,
+          },
+          payment: {
+            ...structuredClone(baseCard.seller_declaration.payment),
+            network: 'eip155:42220',
+            asset: CELO_MAINNET_USDC,
+            amount_atomic: provider.amountAtomic,
+            pay_to: provider.payTo,
+          },
+          observed_at: Math.floor(NOW / 1000),
+        },
+      };
+      const metadata = {
+        active: true,
+        x402Support: true,
+        services: [{ name: 'web', endpoint, version: profileEntry.serviceVersion }],
+      };
+      const mcp = {
+        callTool: vi.fn(async () => ({
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              agent_doc_id: agentDocId,
+              agentId: provider.registryAgentId,
+              chainId: 42220,
+              contract_addr: provider.identityRegistry,
+              name: `Aigora ${profileEntry.serviceKey}`,
+              owner: OWNER,
+              agent_wallet: provider.payTo,
+              metadata: { dirty: false },
+              self_agent_identity: { self_agent_id: provider.selfAgentId, verified: true, registry: MAINNET.selfRegistry },
+              services: [{
+                service_doc_id: serviceDocId,
+                transport: 'rest',
+                url: endpoint,
+                version: profileEntry.serviceVersion,
+                price_usdc: String(Number(provider.amountAtomic) / 1_000_000),
+              }],
+            }),
+          }],
+        })),
+      };
+      const rpc = {
+        getChainId: vi.fn(async () => 42220),
+        getBlock: vi.fn(async q => ({ number: q?.blockNumber ?? 123n, hash: `0x${'d'.repeat(64)}`, timestamp: BigInt(Math.floor(NOW / 1000)) })),
+        readContract: vi.fn(async ({ functionName }) => {
+          if (functionName === 'ownerOf') return OWNER;
+          if (functionName === 'tokenURI') return 'https://agents.aigora.org/agent.json';
+          return provider.payTo;
+        }),
+      };
+      const readPublicDocument = vi.fn(async ({ kind }) => {
+        const text = JSON.stringify(kind === 'metadata' ? metadata : card);
+        return { text, fetchedAt: NOW, integrity: 'https', contentHash: createHash('sha256').update(text, 'utf8').digest('hex') };
+      });
+      const select = createSelection({ row: MAINNET, mcp, rpc, readPublicDocument, profiles: SHIPPED, now: () => NOW });
+      return select({ agentDocId, serviceDocId });
+    };
+
+    // Tube v2 input schema pinned in profiles.json uses ["en","tr"] published language enum.
+    const tubeInputSchema = structuredClone(tubeFixture.card.input_schema);
+    tubeInputSchema.properties.language.enum = ['en', 'tr'];
+    const tubeOldOutput = structuredClone(tubeFixture.card.output_schema);
+    const tubeNewOutput = structuredClone(tubeFixture.card.output_schema);
+    tubeNewOutput.properties.limitations.const[2] = 'Audio and visuals were not inspected. Exact passages do not prove semantic support; quality and billing remain unaccepted.';
+    const tubeTamperedOutput = structuredClone(tubeFixture.card.output_schema);
+    tubeTamperedOutput.properties.limitations.const[2] = 'Tampered limitation line.';
+
+    const tubeLive = await runSelect(tubeProfile, tubeFixture.card, tubeOldOutput, tubeInputSchema);
+    expect(tubeLive.candidate?.outputSchemaHash).toBe(OLD_TUBE_HASH);
+    const tubeOpen = await runSelect(tubeProfile, tubeFixture.card, tubeNewOutput, tubeInputSchema);
+    expect(tubeOpen.candidate?.outputSchemaHash).toBe(NEW_TUBE_HASH);
+    const tubeTampered = await runSelect(tubeProfile, tubeFixture.card, tubeTamperedOutput, tubeInputSchema);
+    expect(tubeTampered).toEqual({ code: 'unsupported' });
+
+    const siteOk = await runSelect(siteProfile, siteFixture.card, structuredClone(siteFixture.card.output_schema));
+    expect(siteOk.candidate?.outputSchemaHash).toBe(SITE_BRIEF_HASH);
+    const siteTamperedSchema = structuredClone(siteFixture.card.output_schema);
+    siteTamperedSchema.properties.warnings.maxItems = 4;
+    const siteTampered = await runSelect(siteProfile, siteFixture.card, siteTamperedSchema);
+    expect(siteTampered).toEqual({ code: 'unsupported' });
   });
 });

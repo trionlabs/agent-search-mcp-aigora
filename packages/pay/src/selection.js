@@ -314,7 +314,7 @@ export function createSelection({ row = ROW, mcp, rpc, readPublicDocument, profi
       const profile = await getAgentProfile(mcp, agentDocId, signal);
       if (!profile || profile.registration_pending === true || profile.listed === false) return null;
       observedProfile = profile;
-      // S5 (OA-314 / OA-453 Rule 3 on Mainnet): the profile's Self Agent ID, verified, in this row's Self registry.
+      // On Mainnet, verify the profile's Self Agent ID in this row's Self registry.
       const identity = profile.self_agent_identity;
       seller = { name: sanitizeDisplayText(profile.name, 120) };
       selfAgent = { id: typeof identity?.self_agent_id === 'string' ? identity.self_agent_id : null,
@@ -401,7 +401,7 @@ export function createSelection({ row = ROW, mcp, rpc, readPublicDocument, profi
     };
   }
   /**
-   * Verified catalog lookup for Tier 2 standard x402 fallback (Provisional AD-410 @aigora/mcp@0.4.1):
+   * Verified catalog lookup for Tier 2 standard x402 fallback:
    * validates `agentDocId` against `row.chainId`/`row.identityRegistry`, rejects `metadata.dirty === true`,
    * reads single-block on-chain `ownerOf`/`tokenURI`/`getAgentWallet` via Forno `rpc`, verifies cached
    * `owner`/`agent_wallet` and on-chain `tokenURI` metadata (`active !== false` + `service.url` presence),
@@ -586,7 +586,7 @@ export function createSelectionSession({ select, row, reference, initial, prefer
 }
 
 /** The continuation's `revalidate`: re-resolve this call's reference, keep the context current, compare by alias,
- * and require the listed price to still match. On a row that requires Self (Mainnet, OA-314), every revalidation, including the last one before signing, also
+ * and require the listed price to still match. On a row that requires Self (Mainnet), every revalidation, including the last one before signing, also
  * requires the seller's Self Agent ID to stay verified, in the row's registry, and unchanged. */
 export const revalidator = (select, context) => async (opts = undefined) => {
   const fresh = await select(context.reference, opts?.signal ? { signal: opts.signal } : undefined);

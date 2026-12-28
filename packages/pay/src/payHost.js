@@ -1,6 +1,6 @@
-// In-process local payment host (Provisional AD-410 + AD-419): owns the 4 model-facing payment tools
+// In-process local payment host: owns the 4 model-facing payment tools
 // (`wallet_status`, `quote_service`, `buy_service`, `get_purchase`), Tier 1 curated auto-pay,
-// Tier 2 universal standard Celo x402 v1/v2 mandatory-approval flow, OA-485 65536 B boundary (8192 B quotes),
+// Tier 2 universal standard Celo x402 v1/v2 mandatory-approval flow, 65536 B response boundary (8192 B quotes),
 // isolated ~/.aigora/results/ 0600 cache + offline pagination, lazy retryable unlock across all keystores,
 // and background Layer A feedback.
 // Never imports cli.js, signer.js or keychain.js; never holds key material; never writes to stdout; never reads ambient globals.
@@ -74,7 +74,7 @@ const MAX_PURCHASE_CHUNK_LIMIT = 60_000;
 const REFUSAL_GUIDANCE = Object.freeze({
   wallet_not_set_up: Object.freeze({
     message: 'No local Aigora burner wallet is set up on this computer.',
-    nextStep: 'Ask the user to run `npx -y @aigora/mcp@0.7.4 onboard` (or `wallet init`) in their own terminal, then restart the MCP client.',
+    nextStep: 'Ask the user to run `npx -y @aigora/mcp@0.7.5 onboard` (or `wallet init`) in their own terminal, then restart the MCP client.',
     retryable: false,
   }),
   wallet_locked: Object.freeze({
@@ -137,17 +137,17 @@ const REFUSAL_GUIDANCE = Object.freeze({
     nextStep: 'Re-run `quote_service` and review current limits before attempting a new call.',
     retryable: true,
   }),
-  per_call_cap_exceeded: Object.freeze({
+  over_per_call_cap: Object.freeze({
     message: 'Service price exceeds the per-call spending cap.',
     nextStep: 'Choose a cheaper service or ask the user to adjust limits in their own terminal (`wallet caps`).',
     retryable: false,
   }),
-  daily_cap_exceeded: Object.freeze({
+  daily_cap_reached: Object.freeze({
     message: 'Payment would exceed the rolling 24-hour spending cap.',
     nextStep: 'Wait for the rolling daily window to free capacity or ask the user to inspect `wallet status`.',
     retryable: false,
   }),
-  total_cap_exceeded: Object.freeze({
+  total_cap_reached: Object.freeze({
     message: 'Payment would exceed the total window spending cap.',
     nextStep: 'Ask the user to renew/adjust limits in their own interactive terminal (`wallet caps --renew`).',
     retryable: false,
@@ -177,7 +177,7 @@ const REFUSAL_GUIDANCE = Object.freeze({
     nextStep: 'Choose a Self-verified catalog service, or ask the user to explicitly enable Tier 3 in their own interactive terminal (`wallet caps --tier3`).',
     retryable: false,
   }),
-  allow_unverified_required: Object.freeze({
+  unverified_opt_in_required: Object.freeze({
     message: 'Unverified Tier 3 payment requires `allowUnverified: true` after explicit user confirmation.',
     nextStep: 'Warn the user that this endpoint is unverified, get explicit approval, then pass `allowUnverified: true` with `confirmQuote`.',
     retryable: false,
@@ -408,8 +408,8 @@ function report(status, context = {}) {
 /** Bytes of what the MCP client receives after text() wraps and escapes it. */
 const responseBytes = value => Buffer.byteLength(JSON.stringify(text(value)), 'utf8');
 
-/** Clamp an already-disclosed envelope together with status/decision/feedback within OA-485 65536 UTF-8 bytes
- * (Provisional AD-419). Reuses SDK `splitExcerptQualifiers` so `json_excerpt` clamping preserves qualifiers and valid JSON. */
+/** Clamp an already-disclosed envelope together with status/decision/feedback within 65536 UTF-8 bytes.
+ * Reuses SDK `splitExcerptQualifiers` so `json_excerpt` clamping preserves qualifiers and valid JSON. */
 function clampEnvelope(shown, envelope, { fallbackToText = false, savedMeta = null } = {}) {
   if (envelope.error) return { ...shown, resultCode: envelope.error };
   const fullTotalBytes = Number.isSafeInteger(savedMeta?.totalBytes)
@@ -1425,7 +1425,7 @@ export function createPayHost({
     return out;
   }
 
-  /** Format a normalized read-only quote_service response bounded to OA-485 8192 UTF-8 bytes. */
+  /** Format a normalized read-only quote_service response bounded to 8192 UTF-8 bytes. */
   function formatQuote({
     tier,
     quote,
@@ -1478,7 +1478,7 @@ export function createPayHost({
       recoveryGuaranteed,
       ...(wouldRefuse ? { wouldRefuse } : {}),
     };
-    // Enforce OA-485 8192 B quote cap on the complete formatted MCP result so oversized optional fields never exceed the cap.
+    // Enforce the 8192 B quote cap on the complete formatted MCP result so oversized optional fields never exceed the cap.
     if (responseBytes(out) > QUOTE_RESPONSE_LIMIT && out.inputSchema !== undefined) {
       delete out.inputSchema;
       delete out.inputSchemaTrust;
@@ -1509,7 +1509,7 @@ export function createPayHost({
     return out;
   }
 
-  /** quote_service (Provisional AD-410): read-only price/tier/network inspection with zero signing or spending. */
+  /** quote_service: read-only price/tier/network inspection with zero signing or spending. */
   async function quoteService(args, signal, clientName) {
     if (!isAdmittedHost(clientName)) return { code: 'host_unsupported' };
     const hasUrl = typeof args.url === 'string';

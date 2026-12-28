@@ -76,7 +76,7 @@ it('shows a real free listing before offering payments and never touches a walle
   expect(options.keyStore.add).not.toHaveBeenCalled();
   expect(options.rpc.readContract).not.toHaveBeenCalled();
   expect(text()).toContain('list_services');
-  expect(text()).toContain('npx -y @aigora/mcp@0.7.4 discover');
+  expect(text()).toContain('npx -y @aigora/mcp@0.7.5 discover');
 });
 
 it('offers setup independently of unavailable, variable or untrusted example prices', async ctx => {
@@ -551,7 +551,7 @@ it('prints secret-free conflict details and offers opt-in [y/N] legacy upgrades 
   const cancelledCodex = {
     ensure: vi.fn(async () => ({
       discovery: true, payments: true, paymentIssue: 'pin_required',
-      paymentDetail: 'MCP entry "aigora" uses @aigora/mcp@0.4.2 run instead of @aigora/mcp@0.7.4.',
+      paymentDetail: 'MCP entry "aigora" uses @aigora/mcp@0.4.2 run instead of @aigora/mcp@0.7.5.',
     })),
     planUpgrade: vi.fn(async phase => (phase === 'payments' ? {
       client: 'codex',
@@ -578,7 +578,7 @@ it('prints secret-free conflict details and offers opt-in [y/N] legacy upgrades 
       if (kind === 'discovery') {
         return upgradedForPay
           ? { discovery: true, payments: true, paymentIssue: undefined }
-          : { discovery: true, payments: true, paymentIssue: 'pin_required', paymentDetail: 'MCP entry "aigora" uses @aigora/mcp@0.4.2 run instead of @aigora/mcp@0.7.4.' };
+          : { discovery: true, payments: true, paymentIssue: 'pin_required', paymentDetail: 'MCP entry "aigora" uses @aigora/mcp@0.4.2 run instead of @aigora/mcp@0.7.5.' };
       }
       return { discovery: true, payments: true, paymentIssue: undefined };
     }),
@@ -658,7 +658,7 @@ it('offers inline [y/N] upgrade for a clean outdated unselected client sharing t
       if (!ocUpgraded) {
         throw Object.assign(Error('pin_required'), {
           code: 'pin_required',
-          detail: 'MCP entry "aigora-pay" uses @aigora/mcp@0.5.0 instead of @aigora/mcp@0.7.4.',
+          detail: 'MCP entry "aigora-pay" uses @aigora/mcp@0.5.0 instead of @aigora/mcp@0.7.5.',
         });
       }
       return { sharesWallet: true };
@@ -666,7 +666,7 @@ it('offers inline [y/N] upgrade for a clean outdated unselected client sharing t
     planUpgrade: vi.fn(async phase => (upgradeable && phase === 'discovery' ? {
       client: 'opencode',
       ops: [{ action: 'set', name: 'aigora-pay', kind: 'payments', exists: true }],
-      summary: ['Update "aigora-pay" (@aigora/mcp@0.5.0 serve-pay) to @aigora/mcp@0.7.4 serve-pay with 330s timeout.'],
+      summary: ['Update "aigora-pay" (@aigora/mcp@0.5.0 serve-pay) to @aigora/mcp@0.7.5 serve-pay with 330s timeout.'],
     } : null)),
     applyUpgrade: ocApply,
   });
@@ -692,13 +692,13 @@ it('offers inline [y/N] upgrade for a clean outdated unselected client sharing t
     inspectOtherWalletAccess: vi.fn(async () => {
       throw Object.assign(Error('pin_required'), {
         code: 'pin_required',
-        detail: 'MCP entry "aigora-pay" uses @aigora/mcp@0.5.0 instead of @aigora/mcp@0.7.4.',
+        detail: 'MCP entry "aigora-pay" uses @aigora/mcp@0.5.0 instead of @aigora/mcp@0.7.5.',
       });
     }),
     planUpgrade: vi.fn(async phase => (phase === 'discovery' ? {
       client: 'opencode',
       ops: [{ action: 'set', name: 'aigora-pay', kind: 'payments', exists: true }],
-      summary: ['Update "aigora-pay" (@aigora/mcp@0.5.0 serve-pay) to @aigora/mcp@0.7.4 serve-pay with 330s timeout.'],
+      summary: ['Update "aigora-pay" (@aigora/mcp@0.5.0 serve-pay) to @aigora/mcp@0.7.5 serve-pay with 330s timeout.'],
     } : null)),
     applyUpgrade: ocApplyOnDeclinedShare,
   };
@@ -1103,7 +1103,7 @@ it('supports 5-client selection including antigravity skill root and auto-upgrad
       client: 'antigravity',
       phase: 'discovery',
       ops: [{ action: 'set', name: 'aigora-pay', kind: 'payments', exists: true }],
-      summary: ['Update aigora-pay to @aigora/mcp@0.7.4'],
+      summary: ['Update aigora-pay to @aigora/mcp@0.7.5'],
     }),
     applyUpgrade,
   });

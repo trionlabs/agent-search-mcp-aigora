@@ -1,4 +1,4 @@
-// Pure read-only anonymous catalog discovery CLI (`npx -y @aigora/mcp@0.7.4 discover`).
+// Pure read-only anonymous catalog discovery CLI (`npx -y @aigora/mcp@0.7.5 discover`).
 // Zero keys, zero wallet lookup, zero API key forwarding, zero signing, zero spend;
 // bundles cleanly into dist/cli.js using only @modelcontextprotocol/sdk (no viem/@x402/sqlite).
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';

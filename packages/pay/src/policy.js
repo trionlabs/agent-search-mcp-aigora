@@ -75,7 +75,7 @@ export function readPolicy(bytes) {
   } catch { return { code: 'policy_invalid' }; }
 }
 
-/** The bytes of a gated `caps` change (Story 3.4 + Provisional AD-410 Q4 + OA-770). Caps may be raised or lowered
+/** The bytes of a gated `caps` change. Caps may be raised or lowered
  * within the v1 hard ceilings (`$0.10`/`$1`/`$5`, `1..7` days, burst within `5/60s`), and a renewal starts
  * the window now (which restarts the total and seller approvals). wallet, mainWallet, network, chainId,
  * walletEpoch and keychain always come from `base`. Throws caps_refused. */
@@ -219,7 +219,7 @@ export function decide({ policy, snapshot, row, kind, details = undefined, quote
     alias: context.alias, binding: c };
 }
 
-/** Provisional AD-410 + OA-770 3-Tier decision table for Tier 2 (`verified_external`) & Tier 3 (`unverified_external`).
+/** 3-Tier decision table for Tier 2 (`verified_external`) & Tier 3 (`unverified_external`).
  * In `approvalMode === 'auto'` (default), enforces hard `over_per_call_cap`, checks allowlist / `tier2Policy` / `tier3Enabled`,
  * and returns `model_confirm` (or `auto` when allowlisted) instead of opening a `127.0.0.1` browser window. */
 export function decideTier2({

@@ -190,7 +190,7 @@ describe('execute', () => {
   it('supports --version/-v, run --help (without hanging), invalid --url exit 2, and clean Node < 24 check for wallet/wallet-run', async () => {
     const outVer = vi.fn();
     expect(await execute(parseArgs(['--version']), { out: outVer, err: vi.fn() })).toBe(0);
-    expect(outVer).toHaveBeenCalledWith('@aigora/mcp 0.7.4');
+    expect(outVer).toHaveBeenCalledWith('@aigora/mcp 0.7.5');
 
     const errUrl = vi.fn();
     const bridgeSpy = vi.fn();
@@ -219,11 +219,52 @@ describe('execute', () => {
     expect(errNodeRun.mock.calls[0][0]).toContain('Node.js 24+');
     expect(errNodeRun.mock.calls[0][0]).not.toMatch(/remove\s+~\/\.aigora\/pay/i);
 
+    // `init` emits a non-blocking Node < 24 stderr warning (still exit 0) while staying silent on Node 24+ and invalid clients.
+    const errInitOld = vi.fn();
+    expect(await execute(parseArgs(['init', '--client=cursor']), {
+      out: vi.fn(),
+      err: errInitOld,
+      nodeVersion: '22.14.0',
+      install: vi.fn(async () => ({ ok: true, path: '/tmp/mcp.json' })),
+    })).toBe(0);
+    expect(errInitOld).toHaveBeenCalledTimes(1);
+    expect(errInitOld.mock.calls[0][0]).toContain('Node.js 24+');
+    expect(errInitOld.mock.calls[0][0]).toContain('v22.14.0');
+
+    const errInitAllOld = vi.fn();
+    expect(await execute(parseArgs(['init', '--client=all']), {
+      out: vi.fn(),
+      err: errInitAllOld,
+      nodeVersion: '20.18.0',
+      install: vi.fn(async (c) => ({ ok: true, path: `/tmp/${c}.json` })),
+      onlyDetected: false,
+    })).toBe(0);
+    expect(errInitAllOld).toHaveBeenCalledTimes(1);
+    expect(errInitAllOld.mock.calls[0][0]).toContain('Node.js 24+');
+
+    const errInitNew = vi.fn();
+    expect(await execute(parseArgs(['init', '--client=cursor']), {
+      out: vi.fn(),
+      err: errInitNew,
+      nodeVersion: '24.21.0',
+      install: vi.fn(async () => ({ ok: true, path: '/tmp/mcp.json' })),
+    })).toBe(0);
+    expect(errInitNew).not.toHaveBeenCalled();
+
+    const errInitBad = vi.fn();
+    expect(await execute(parseArgs(['init', '--client=nope']), {
+      out: vi.fn(),
+      err: errInitBad,
+      nodeVersion: '22.14.0',
+    })).toBe(2);
+    expect(errInitBad).toHaveBeenCalledTimes(1);
+    expect(errInitBad.mock.calls[0][0]).toContain('Unknown --client');
+
     // Real bundled CLI: `--version`, `run --help`, and `run --url` (missing) exit immediately without hanging on stdin.
     const bin = fileURLToPath(new URL('../bin/mcp.js', import.meta.url));
     const execFileAsync = promisify(execFile);
     const verRes = await execFileAsync(process.execPath, [bin, '--version']);
-    expect(verRes.stdout.trim()).toBe('@aigora/mcp 0.7.4');
+    expect(verRes.stdout.trim()).toBe('@aigora/mcp 0.7.5');
     const runHelpRes = await execFileAsync(process.execPath, [bin, 'run', '--help']);
     expect(runHelpRes.stdout).toContain('Usage:');
     expect(runHelpRes.stdout).toContain('approvalMode "auto"');
@@ -678,10 +719,10 @@ describe('installClientConfig', () => {
         })).toBe(0);
         expect(JSON.parse(await readFile(target.path, 'utf8')).mcpServers.aigora).toEqual({
           command: 'npx',
-          args: ['@aigora/mcp@0.7.4', 'run'],
+          args: ['@aigora/mcp@0.7.5', 'run'],
           env: { HOME: customWalletHome },
         });
-        expect(envPinOut.join('\n')).toContain('Pinned @aigora/mcp@0.7.4 because a local burner wallet was detected.');
+        expect(envPinOut.join('\n')).toContain('Pinned @aigora/mcp@0.7.5 because a local burner wallet was detected.');
       } finally {
         await rm(customWalletHome, { recursive: true, force: true });
       }
@@ -690,10 +731,10 @@ describe('installClientConfig', () => {
       await writeFile(join(home, '.aigora', 'pay', 'policy.json'), '{}');
       await writeFile(target.path, JSON.stringify({ mcpServers: { existing: { command: 'x' } } }));
       const pinResult = await installClientConfig('claude-code', { env: { HOME: home } });
-      expect(pinResult).toMatchObject({ ok: true, path: target.path, autoPinned: '@aigora/mcp@0.7.4' });
+      expect(pinResult).toMatchObject({ ok: true, path: target.path, autoPinned: '@aigora/mcp@0.7.5' });
       expect(JSON.parse(await readFile(target.path, 'utf8')).mcpServers.aigora).toEqual({
         command: 'npx',
-        args: ['@aigora/mcp@0.7.4', 'run'],
+        args: ['@aigora/mcp@0.7.5', 'run'],
       });
     } finally {
       await rm(home, { recursive: true, force: true });
@@ -1653,6 +1694,101 @@ describe('validate CLI subcommand (@aigora/mcp@0.4.1)', () => {
       .toBe('cannot reach mcp.aigora.org: request timed out');
     expect(formatBridgeError(Object.assign(new Error('secret-leak'), { cause: { code: 'ERR_TLS_CERT_ALTNAME_INVALID' } })))
       .toBe('TLS error');
+  });
+
+  it('default startBridge onError logs accurate diagnostics without blaming mcp.aigora.org for local/reserved/shadow/malformed errors', async () => {
+    const logs = [];
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation((...args) => {
+      logs.push(args.join(' '));
+    });
+    const makeFake = () => {
+      const t = {
+        sent: [],
+        onmessage: null,
+        onerror: null,
+        onclose: null,
+        start: vi.fn(async () => {}),
+        close: vi.fn(async () => { t.onclose?.(); }),
+        send: vi.fn(async (m) => { t.sent.push(m); }),
+        setProtocolVersion: vi.fn(),
+      };
+      return t;
+    };
+    try {
+      // 1) Walletless mode: reserved local tool, remote tool shadow, malformed remote response, stdio error, remote send error.
+      const local1 = makeFake();
+      const remote1 = makeFake();
+      const b1 = await startBridge({
+        url: 'https://mcp.aigora.org/mcp',
+        env: {},
+        makeLocal: () => local1,
+        makeRemote: () => remote1,
+      });
+
+      local1.onmessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'wallet_status', arguments: {} } });
+      expect(logs.at(-1)).toContain('[aigora-mcp] reserved local tool: Local payment tool "wallet_status" is reserved');
+      expect(logs.at(-1)).not.toContain('cannot reach');
+
+      local1.onmessage({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+      remote1.onmessage({ jsonrpc: '2.0', id: 2, result: { tools: [{ name: 'buy_service', inputSchema: { type: 'object' } }] } });
+      expect(logs.at(-1)).toContain('[aigora-mcp] remote tool shadow: Remote MCP server attempted to shadow local payment tool(s): buy_service');
+      expect(logs.at(-1)).not.toContain('cannot reach');
+
+      remote1.send.mockRejectedValueOnce(new SyntaxError('Unexpected token < secret-upstream-body'));
+      local1.onmessage({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'find_agent', arguments: {} } });
+      await vi.waitFor(() => expect(logs.some((l) => l.includes('[aigora-mcp] remote response:'))).toBe(true));
+      const respLog = logs.find((l) => l.includes('[aigora-mcp] remote response:'));
+      expect(respLog).toBe('[aigora-mcp] remote response: Malformed remote JSON-RPC response');
+      expect(respLog).not.toContain('cannot reach');
+      expect(respLog).not.toContain('secret-upstream-body');
+
+      local1.onerror?.(new Error('secret-stdio-detail'));
+      expect(logs.at(-1)).toBe('[aigora-mcp] stdio: request failed');
+      expect(logs.at(-1)).not.toContain('cannot reach');
+      expect(logs.at(-1)).not.toContain('secret-stdio-detail');
+
+      remote1.send.mockRejectedValueOnce(Object.assign(new Error('secret-token-leak'), { cause: { code: 'ECONNREFUSED' } }));
+      local1.onmessage({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'find_agent', arguments: {} } });
+      await vi.waitFor(() => expect(logs.some((l) => l.includes('[aigora-mcp] remote send:'))).toBe(true));
+      const sendLog = logs.find((l) => l.includes('[aigora-mcp] remote send:'));
+      expect(sendLog).toBe('[aigora-mcp] remote send: cannot reach mcp.aigora.org: connection refused');
+      expect(sendLog).not.toContain('secret-token-leak');
+      await b1.close();
+
+      // 2) Local-only (`serve-pay`) mode: spoof collision and local pay call failure never blame mcp.aigora.org, nor does startup failure.
+      const local2 = makeFake();
+      const b2 = await startBridge({
+        localOnly: true,
+        env: {},
+        makeLocal: () => local2,
+        localTools: {
+          listTools: () => [{ name: 'wallet_status', inputSchema: { type: 'object' } }],
+          isAdmittedHost: (name) => name === 'claude-code',
+          callTool: async () => { throw new Error('secret-pay-internal'); },
+        },
+      });
+      local2.onmessage({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', clientInfo: { name: 'claude-code' } } });
+      local2.onmessage({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: ' Wallet_Status ', arguments: {} } });
+      expect(logs.at(-1)).toBe('[aigora-mcp] reserved local tool: Tool name collides with reserved local payment tool "wallet_status"');
+      local2.onmessage({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'wallet_status', arguments: {} } });
+      await vi.waitFor(() => expect(logs.some((l) => l.includes('[aigora-mcp] pay call:'))).toBe(true));
+      const payLog = logs.find((l) => l.includes('[aigora-mcp] pay call:'));
+      expect(payLog).toBe('[aigora-mcp] pay call: request failed');
+      expect(payLog).not.toContain('cannot reach');
+      expect(payLog).not.toContain('secret-pay-internal');
+      await b2.close();
+
+      const failingLocal = makeFake();
+      failingLocal.start = vi.fn(async () => { throw new Error('secret-stdio-startup'); });
+      await expect(startBridge({
+        localOnly: true,
+        env: {},
+        makeLocal: () => failingLocal,
+        localTools: { listTools: () => [], isAdmittedHost: () => true, callTool: async () => ({}) },
+      })).rejects.toThrow('Could not start the Aigora MCP bridge: request failed');
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 
   it('installClientConfig handles 0-byte mcp.json cleanly and rejects legacy serverUrl HTTP entries', async () => {

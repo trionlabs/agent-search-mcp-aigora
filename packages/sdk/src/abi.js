@@ -1,8 +1,7 @@
 import { parseAbi } from 'viem';
 
-// Minimal ABI fragments for the tasksV2 lifecycle (AD-052), matching the deployed interfaces
-// (contracts/src/interfaces/IAigoraFactory.sol / IEscrowBounty.sol / IContestBounty.sol). Human-readable
-// signatures (viem parseAbi) — no forge artifact shipped, mirroring services/mcp/src/intents/abi.js.
+// Minimal ABI fragments for the tasksV2 lifecycle, matching the deployed factory, escrow, and contest
+// interfaces. Human-readable signatures (viem parseAbi) — no forge artifact shipped.
 
 export const ERC20_ABI = parseAbi(['function approve(address spender, uint256 amount) returns (bool)']);
 

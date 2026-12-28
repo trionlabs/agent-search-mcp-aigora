@@ -6,7 +6,7 @@ import { normalizeDirectJudge } from './judgeSelection.js';
 // UNSIGNED tx-builders for the tasksV2 bounty lifecycle (AD-017 / AD-052). Each returns serializable
 // `steps` ({ to, data, value, feeCurrency?, extraGas? }) the wallet signs + broadcasts — the SDK never
 // holds a key.
-// Step shape matches services/mcp/src/intents/buildBatch.js so the M8 UI's signer treats MCP create-intents
+// Step shape matches the MCP server intent builders so wallet signers treat MCP create-intents
 // and SDK lifecycle calls identically. `feeCurrency` is emitted only for an explicitly configured CIP-64
 // fee adapter; native/sponsored paths omit it (AD-018/AD-106/AD-115).
 
@@ -39,7 +39,7 @@ const escrowCall = (taskAddr, fn, args, feeCurrency, extraGas) =>
 const contestCall = (taskAddr, fn, args, feeCurrency, extraGas) =>
   step(taskAddr, encodeFunctionData({ abi: CONTEST_ABI, functionName: fn, args }), feeCurrency, extraGas);
 
-// ── poster: create (mirrors services/mcp buildBatch — the SDK alternative to the MCP create-intent) ──
+// ── poster: create (the SDK alternative to the MCP create-intent) ──
 
 /** Direct: [USDC.approve(factory, escrow+firstTaskFee), AigoraFactory.postTask(params)]. */
 export function buildPostTaskBatch(p, addr) {

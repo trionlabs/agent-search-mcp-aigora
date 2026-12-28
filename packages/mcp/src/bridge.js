@@ -1,17 +1,16 @@
-// M6-17A (#142 · PRD M6.7) + Provisional AD-403..410: unified stdio ⇄ streamable-http bridge behind
-// `npx @aigora/mcp run`. Without `localTools`, read/intent tools pass through with zero payment overhead
-// while reserving local payment tool names fail-closed against remote shadowing or remote forwarding.
-// With `localTools` (`createPayHost` via lazy-loaded `payServer.js`), local payment tools execute directly
-// in-process with zero `InMemoryTransport` hop, target-bound ID collision protection, OA-485 65536 B clamp,
-// and admitted-host remote-outage degradation.
+// Unified stdio ⇄ streamable-http bridge behind `npx @aigora/mcp run`. Without `localTools`,
+// read/intent tools pass through with zero payment overhead while reserving local payment tool names
+// fail-closed against remote shadowing or remote forwarding. With `localTools` (`createPayHost` via
+// lazy-loaded `payServer.js`), local payment tools execute directly in-process with zero
+// `InMemoryTransport` hop, target-bound ID collision protection, 65536 B response clamping, and
+// admitted-host remote-outage degradation.
 
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
-// AD-274 / AD-372 §2 / Provisional AD-408 (P4 lifted in minor 0.3.0): use the canonical custom-domain
-// production MCP endpoint (Cloudflare Streamable HTTP alias over the isolated production Cloud Run
-// service). Any future default URL change still requires a minor+ release; users can always override
-// via `--url` / AIGORA_MCP_URL.
+// Canonical custom-domain production MCP endpoint (Cloudflare Streamable HTTP alias over the
+// isolated production Cloud Run service). Any future default URL change requires a minor+ release;
+// users can always override via `--url` / AIGORA_MCP_URL.
 export const DEFAULT_MCP_URL = 'https://mcp.aigora.org/mcp';
 export const DEFAULT_RECEIPT_FEEDBACK_URL = 'https://europe-west3-aigora-dev.cloudfunctions.net/prdReceiptFeedback';
 
@@ -236,6 +235,31 @@ export function formatBridgeError(err, host = undefined) {
  */
 
 /**
+ * Format the default stderr log line for `startBridge`'s `onError(where, err)` callback so only remote
+ * transport errors blame `host`, malformed remote replies stay redacted without claiming the host is
+ * unreachable, bridge-constructed local/shadow refusals keep their safe diagnostic message, and local
+ * stdio/pay failures stay redacted without a remote host.
+ * @param {string} where
+ * @param {unknown} err
+ * @param {string} [host]
+ * @returns {string}
+ */
+function formatBridgeLogMessage(where, err, host = undefined) {
+  if (where === 'remote send' || where === 'http') {
+    return formatBridgeError(err, host);
+  }
+  if (where === 'remote response') {
+    return malformedRemoteMessage(err);
+  }
+  if (where === 'reserved local tool' || where === 'remote tool shadow' || where === 'remote tools/list') {
+    return err instanceof Error && typeof err.message === 'string' && err.message.length > 0
+      ? err.message
+      : 'request failed';
+  }
+  return formatBridgeError(err);
+}
+
+/**
  * Wire the two transports into a bidirectional pipe and start both ends.
  * When `localTools` is supplied, multiplexes local payment tools in-process without `InMemoryTransport`.
  * @param {{ url?: string, apiKey?: string|null, env?: NodeJS.ProcessEnv,
@@ -252,7 +276,7 @@ export function formatBridgeError(err, host = undefined) {
 export async function startBridge(opts = {}) {
   const env = opts.env ?? process.env;
   const { url, requestInit } = validateBridgeConfig({ url: opts.url, apiKey: opts.apiKey, env });
-  const onError = opts.onError ?? ((where, err) => console.error(`[aigora-mcp] ${where}: ${formatBridgeError(err, url.hostname)}`));
+  const onError = opts.onError ?? ((where, err) => console.error(`[aigora-mcp] ${where}: ${formatBridgeLogMessage(where, err, url.hostname)}`));
   const onWarn = opts.onWarn ?? ((message) => console.error(message));
   const localTools = opts.localTools ?? null;
   const localServerInfo = opts.localServerInfo ?? { name: 'aigora-pay', version: '0.0.0' };
@@ -546,7 +570,18 @@ export async function startBridge(opts = {}) {
             sendLocal({
               jsonrpc: '2.0',
               id: msg.id,
-              result: { content: [{ type: 'text', text: JSON.stringify({ code: 'host_unsupported' }) }] },
+              result: {
+                content: [{
+                  type: 'text',
+                  text: JSON.stringify({
+                    code: 'host_unsupported',
+                    message: 'Local payment tools are disabled for this MCP host client (cursor and claude-desktop are read/intent-only).',
+                    nextStep: 'Use a supported paying client (claude-code, codex, opencode, openclaw, antigravity) for local payments.',
+                    retryable: false,
+                  }),
+                }],
+                isError: true,
+              },
             });
             return;
           }
@@ -555,7 +590,18 @@ export async function startBridge(opts = {}) {
             sendLocal({
               jsonrpc: '2.0',
               id: msg.id,
-              result: { content: [{ type: 'text', text: JSON.stringify({ code: 'target_unavailable' }) }] },
+              result: {
+                content: [{
+                  type: 'text',
+                  text: JSON.stringify({
+                    code: 'target_unavailable',
+                    message: 'Local payment request ID is missing or invalid for binding the payment result target.',
+                    nextStep: 'Retry from a supported paying MCP client (claude-code, codex, opencode, openclaw, antigravity; cursor and claude-desktop are read/intent-only) that sends a valid JSON-RPC request ID.',
+                    retryable: false,
+                  }),
+                }],
+                isError: true,
+              },
             });
             return;
           }
@@ -791,7 +837,7 @@ export async function startBridge(opts = {}) {
       ...(localTools?.close ? [Promise.resolve().then(() => localTools.close())] : []),
       ...(typeof opts.onClose === 'function' ? [Promise.resolve().then(() => opts.onClose())] : []),
     ]);
-    throw new Error(`Could not start the Aigora MCP bridge: ${formatBridgeError(error, url.hostname)}`);
+    throw new Error(`Could not start the Aigora MCP bridge: ${formatBridgeError(error, remote ? url.hostname : undefined)}`);
   }
   // The SDK stdio transport ignores stdin EOF; close on EOF/close/signals so `run` settles and exits 0.
   if (!opts.makeLocal) {

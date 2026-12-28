@@ -734,4 +734,105 @@ describe('Provisional AD-420 (OA-770): file-auto keystore, 3-Tier policy, SQLite
       await hostToctou.host.close();
     }
   });
+
+  it('attaches specific refusal guidance (not generic fallback) for over_per_call_cap, daily_cap_reached, total_cap_reached, and unverified_opt_in_required', async () => {
+    const checkRaw = async (x, args) => {
+      const reply = await x.host.callTool('buy_service', args, { requestId: `req-${Math.random()}`, clientName: 'claude-code' });
+      return { reply, parsed: JSON.parse(reply.content[0].text) };
+    };
+
+    // 1. unverified_opt_in_required (Tier 3 enabled, missing allowUnverified: true)
+    const x1 = makeAutoHost({
+      policyOverrides: { tier3Enabled: true },
+      fetchImpl: async () => v2Challenge('20000', vendorUrl, vendorPayTo),
+    });
+    try {
+      const q1 = await x1.call('quote_service', { url: vendorUrl, method: 'POST', body: { q: 'g1' } });
+      const { reply, parsed } = await checkRaw(x1, {
+        url: vendorUrl, method: 'POST', body: { q: 'g1' }, maxAmountUsdc: '0.05', confirmQuote: q1.quoteHash,
+      });
+      expect(reply.isError).toBe(true);
+      expect(parsed).toMatchObject({ code: 'unverified_opt_in_required', retryable: false });
+      expect(parsed.message).toContain('allowUnverified: true');
+      expect(parsed.message).not.toContain('Payment tool refused');
+      expect(parsed.nextStep).toContain('allowUnverified: true');
+    } finally {
+      x1.ledger.close();
+      await x1.host.close();
+    }
+
+    // 2. over_per_call_cap (amount 20000 > perCallAtomic 10000)
+    const x2 = makeAutoHost({
+      policyOverrides: { tier3Enabled: true, caps: { perCallAtomic: '10000', dailyAtomic: '1000000', totalAtomic: '5000000' } },
+      fetchImpl: async () => v2Challenge('20000', vendorUrl, vendorPayTo),
+    });
+    try {
+      const q2 = await x2.call('quote_service', { url: vendorUrl, method: 'POST', body: { q: 'g2' } });
+      const { reply, parsed } = await checkRaw(x2, {
+        url: vendorUrl, method: 'POST', body: { q: 'g2' }, maxAmountUsdc: '0.05', confirmQuote: q2.quoteHash, allowUnverified: true,
+      });
+      expect(reply.isError).toBe(true);
+      expect(parsed).toMatchObject({ code: 'over_per_call_cap', retryable: false });
+      expect(parsed.message).toContain('per-call spending cap');
+      expect(parsed.message).not.toContain('Payment tool refused');
+      expect(parsed.nextStep).toContain('wallet caps');
+    } finally {
+      x2.ledger.close();
+      await x2.host.close();
+    }
+
+    // 3. daily_cap_reached (amount 20000 > dailyAtomic 15000)
+    const x3 = makeAutoHost({
+      policyOverrides: { tier3Enabled: true, caps: { perCallAtomic: '15000', dailyAtomic: '15000', totalAtomic: '5000000' } },
+      fetchImpl: async () => v2Challenge('20000', vendorUrl, vendorPayTo),
+    });
+    try {
+      const q3 = await x3.call('quote_service', { url: vendorUrl, method: 'POST', body: { q: 'g3' } });
+      const { reply, parsed } = await checkRaw(x3, {
+        url: vendorUrl, method: 'POST', body: { q: 'g3' }, maxAmountUsdc: '0.05', confirmQuote: q3.quoteHash, allowUnverified: true,
+      });
+      expect(reply.isError).toBe(true);
+      expect(parsed).toMatchObject({ code: 'daily_cap_reached', retryable: false });
+      expect(parsed.message).toContain('24-hour spending cap');
+      expect(parsed.message).not.toContain('Payment tool refused');
+      expect(parsed.nextStep).toContain('wallet status');
+    } finally {
+      x3.ledger.close();
+      await x3.host.close();
+    }
+
+    // 4. total_cap_reached (15000 spent 25h ago -> daily resets to 0/20000 while total is 15000/20000, so next 15000 hits total_cap_reached)
+    let clock = NOW;
+    const x4 = makeAutoHost({
+      nowFn: () => clock,
+      policyOverrides: {
+        tier3Enabled: true,
+        caps: { perCallAtomic: '20000', dailyAtomic: '20000', totalAtomic: '20000' },
+      },
+      fetchImpl: async (_u, init) => (!init?.headers?.['payment-signature']
+        ? v2Challenge('15000', vendorUrl, vendorPayTo)
+        : v2Settled('15000', vendorPayTo)),
+    });
+    try {
+      const q4a = await x4.call('quote_service', { url: vendorUrl, method: 'POST', body: { q: 'g4a' } });
+      const paid = await x4.call('buy_service', {
+        url: vendorUrl, method: 'POST', body: { q: 'g4a' }, maxAmountUsdc: '0.05', confirmQuote: q4a.quoteHash, allowUnverified: true,
+      });
+      expect(paid).toMatchObject({ state: 'delivered' });
+
+      clock = NOW + 25 * 3600_000;
+      const q4b = await x4.call('quote_service', { url: vendorUrl, method: 'POST', body: { q: 'g4b' } });
+      const { reply, parsed } = await checkRaw(x4, {
+        url: vendorUrl, method: 'POST', body: { q: 'g4b' }, maxAmountUsdc: '0.05', confirmQuote: q4b.quoteHash, allowUnverified: true,
+      });
+      expect(reply.isError).toBe(true);
+      expect(parsed).toMatchObject({ code: 'total_cap_reached', retryable: false });
+      expect(parsed.message).toContain('total window spending cap');
+      expect(parsed.message).not.toContain('Payment tool refused');
+      expect(parsed.nextStep).toContain('wallet caps --renew');
+    } finally {
+      x4.ledger.close();
+      await x4.host.close();
+    }
+  });
 });

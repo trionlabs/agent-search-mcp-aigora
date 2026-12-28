@@ -16,8 +16,8 @@ import {
 import { hasCodexMcpServerTable, parseCodexAigoraPlugin, readCodexAigoraPlugin, stripCodexMcpServerTables } from '../src/onboardCodex.js';
 
 const url = 'https://mcp.aigora.org/mcp';
-const run = { command: 'npx', args: ['-y', '@aigora/mcp@0.7.4', 'run'] };
-const pay = { command: 'npx', args: ['-y', '@aigora/mcp@0.7.4', 'serve-pay'] };
+const run = { command: 'npx', args: ['-y', '@aigora/mcp@0.7.5', 'run'] };
+const pay = { command: 'npx', args: ['-y', '@aigora/mcp@0.7.5', 'serve-pay'] };
 const http = { type: 'http', url };
 const plugin = { id:'aigora@aigora', enabled:true, scope:'user', mcpServers:{ aigora:http } };
 it.skipIf(process.platform === 'win32')('closes non-interactive client stdin before waiting for a response', async ctx => {
@@ -208,7 +208,7 @@ it('preserves Codex settings, verifies 330 seconds, and refuses edited or disabl
   await client.ensure('payments');
   const connected = await readFile(path, 'utf8');
   expect(connected).toContain('tool_timeout_sec = 330');
-  expect(connected).toContain('@aigora/mcp@0.7.4');
+  expect(connected).toContain('@aigora/mcp@0.7.5');
   await client.ensure('payments');
   expect(await readFile(path, 'utf8')).toBe(connected);
   await writeFile(path, connected.replace('330','60'));
@@ -236,7 +236,7 @@ it.for(['1.18.34','2.0.0'])('writes OpenCode %s in the correct schema without lo
   expect(text.includes('"servers"')).toBe(version.startsWith('2.'));
   expect(text.includes('"execution"')).toBe(version.startsWith('2.'));
   expect(text).toContain('330000');
-  expect(text).toContain('@aigora/mcp@0.7.4');
+  expect(text).toContain('@aigora/mcp@0.7.5');
   await client.ensure('payments');
   expect(await readFile(path,'utf8')).toBe(text);
   await writeFile(path,text.replace('330000','3000'));
@@ -696,7 +696,7 @@ it('plans and applies opt-in atomic upgrades for clean legacy configs across all
       entries.push({ name: 'aigora', enabled: true, transport: { type: 'stdio', command: 'npx', args: ['-y', '@aigora/mcp@0.4.2', 'run'], env: null, env_vars: [], cwd: null }, tool_timeout_sec: null });
     }
     if (file.includes('[mcp_servers.aigora-pay]')) {
-      entries.push({ name: 'aigora-pay', enabled: true, transport: { type: 'stdio', command: 'npx', args: ['-y', '@aigora/mcp@0.7.4', 'serve-pay'], env: null, env_vars: [], cwd: null }, tool_timeout_sec: 330 });
+      entries.push({ name: 'aigora-pay', enabled: true, transport: { type: 'stdio', command: 'npx', args: ['-y', '@aigora/mcp@0.7.5', 'serve-pay'], env: null, env_vars: [], cwd: null }, tool_timeout_sec: 330 });
     }
     return { stdout: JSON.stringify(args[1] === 'get' ? entries.find(e => e.name === args[2]) : entries) };
   });
@@ -729,7 +729,7 @@ it('plans and applies opt-in atomic upgrades for clean legacy configs across all
     if (isRealHome) {
       entries.push({ name: 'aigora', enabled: true, transport: { type: 'streamable_http', url }, tool_timeout_sec: null });
     }
-    if (file.includes('@aigora/mcp@0.7.4')) {
+    if (file.includes('@aigora/mcp@0.7.5')) {
       entries.push({ name: 'aigora-pay', enabled: true, transport: { type: 'stdio', ...pay }, tool_timeout_sec: 330 });
     } else if (file.includes('@aigora/mcp@0.5.0')) {
       entries.push({ name: 'aigora-pay', enabled: true, transport: { type: 'stdio', command: 'npx', args: ['-y', '@aigora/mcp@0.5.0', 'serve-pay'] }, tool_timeout_sec: 330 });
@@ -741,7 +741,7 @@ it('plans and applies opt-in atomic upgrades for clean legacy configs across all
   const codexPluginPlan = await codexPlugin.planUpgrade('discovery');
   expect(codexPluginPlan?.ops).toEqual([{ action: 'set', name: 'aigora-pay', kind: 'payments', exists: true }]);
   await expect(codexPlugin.applyUpgrade(codexPluginPlan)).resolves.toEqual({ discovery: true, payments: true });
-  expect(await readFile(codexPluginToml, 'utf8')).toContain('@aigora/mcp@0.7.4');
+  expect(await readFile(codexPluginToml, 'utf8')).toContain('@aigora/mcp@0.7.5');
 
   // 2c) Codex + stale [plugins."aigora@aigora"] enabled = true (plugin does NOT expose aigora) +
   // [mcp_servers.aigora] + outdated aigora-pay: post-upgrade inspect() fails AND atomically restores config.toml.
@@ -756,7 +756,7 @@ it('plans and applies opt-in atomic upgrades for clean legacy configs across all
     if (file.includes('[mcp_servers.aigora]')) {
       entries.push({ name: 'aigora', enabled: true, transport: { type: 'streamable_http', url }, tool_timeout_sec: null });
     }
-    if (file.includes('@aigora/mcp@0.7.4')) {
+    if (file.includes('@aigora/mcp@0.7.5')) {
       entries.push({ name: 'aigora-pay', enabled: true, transport: { type: 'stdio', ...pay }, tool_timeout_sec: 330 });
     } else if (file.includes('@aigora/mcp@0.5.0')) {
       entries.push({ name: 'aigora-pay', enabled: true, transport: { type: 'stdio', command: 'npx', args: ['-y', '@aigora/mcp@0.5.0', 'serve-pay'] }, tool_timeout_sec: 330 });
@@ -787,7 +787,7 @@ it('plans and applies opt-in atomic upgrades for clean legacy configs across all
     if (isStaging) sawStaging = true;
     const file = await readFile(join(opts.env.CODEX_HOME, 'config.toml'), 'utf8');
     // During post-rename inspect() on real CODEX_HOME, simulate another process editing config.toml and failing verify.
-    if (!isStaging && sawStaging && file.includes('@aigora/mcp@0.7.4')) {
+    if (!isStaging && sawStaging && file.includes('@aigora/mcp@0.7.5')) {
       await writeFile(concurrentToml, concurrentEdit);
       throw Object.assign(Error('codex_failed_mid_inspect'), { code: 2 });
     }
@@ -795,7 +795,7 @@ it('plans and applies opt-in atomic upgrades for clean legacy configs across all
     if (file.includes('[mcp_servers.aigora]')) {
       entries.push({ name: 'aigora', enabled: true, transport: { type: 'streamable_http', url }, tool_timeout_sec: null });
     }
-    if (file.includes('@aigora/mcp@0.7.4')) {
+    if (file.includes('@aigora/mcp@0.7.5')) {
       entries.push({ name: 'aigora-pay', enabled: true, transport: { type: 'stdio', ...pay }, tool_timeout_sec: 330 });
     } else if (file.includes('@aigora/mcp@0.5.0')) {
       entries.push({ name: 'aigora-pay', enabled: true, transport: { type: 'stdio', command: 'npx', args: ['-y', '@aigora/mcp@0.5.0', 'serve-pay'] }, tool_timeout_sec: 330 });
@@ -832,7 +832,7 @@ it('plans and applies opt-in atomic upgrades for clean legacy configs across all
   await expect(opencode.applyUpgrade(ocPlan)).resolves.toEqual({ discovery: true, payments: true });
   const ocFinal = await readFile(ocPath, 'utf8');
   expect(ocFinal).toContain('// user edited while prompt open');
-  expect(ocFinal).toContain('@aigora/mcp@0.7.4');
+  expect(ocFinal).toContain('@aigora/mcp@0.7.5');
   expect(ocFinal).toContain('330000');
 
   // OpenCode v2 with extra startup timeout refuses auto-overwrite.
@@ -953,7 +953,7 @@ it('isolates Codex staging validation in a private empty tmpdir cwd so trusted-H
   expect(plan?.ops).toEqual([{ action: 'set', name: 'aigora-pay', kind: 'payments', exists: true }]);
   await expect(client.applyUpgrade(plan)).resolves.toEqual({ discovery: true, payments: true });
   const updatedText = await readFile(liveToml, 'utf8');
-  expect(updatedText).toContain('@aigora/mcp@0.7.4');
+  expect(updatedText).toContain('@aigora/mcp@0.7.5');
   expect(updatedText).toContain(`[projects.${JSON.stringify(HOME)}]`);
 
   const tmpRoot = await realpath(tmpdir());
@@ -1048,7 +1048,7 @@ it('reports clear staging-validation failure details without modifying Codex con
   const plan = await client.planUpgrade('discovery');
   await expect(client.applyUpgrade(plan)).rejects.toMatchObject({
     code: 'client_conflict',
-    detail: expect.stringMatching(/Codex staging validation failed; config\.toml was not modified\..*@aigora\/mcp@0\.5\.0 instead of @aigora\/mcp@0\.7\.4/),
+    detail: expect.stringMatching(/Codex staging validation failed; config\.toml was not modified\..*@aigora\/mcp@0\.5\.0 instead of @aigora\/mcp@0\.7\.5/),
   });
   expect(await readFile(tomlPath, 'utf8')).toBe(before);
   expect(stageCwds.length).toBeGreaterThan(0);
@@ -1159,7 +1159,7 @@ it.skipIf(process.platform === 'win32')('preserves untrusted launch-cwd PATH-hij
   const plan = await client.planUpgrade('discovery');
   expect(plan?.ops).toEqual([{ action: 'set', name: 'aigora-pay', kind: 'payments', exists: true }]);
   await expect(client.applyUpgrade(plan)).resolves.toEqual({ discovery: true, payments: true });
-  expect(await readFile(tomlPath, 'utf8')).toContain('@aigora/mcp@0.7.4');
+  expect(await readFile(tomlPath, 'utf8')).toContain('@aigora/mcp@0.7.5');
 
   const entries = (await readFile(tracePath, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
   const realProjectDir = await realpath(projectDir);
@@ -1227,7 +1227,7 @@ it('supports Antigravity mcp_config.json (0-byte file, legacy serverUrl detectio
   expect(await client.inspect()).toEqual({ discovery: true, payments: true });
   const written = JSON.parse(await readFile(cfgPath, 'utf8'));
   expect(written.mcpServers.aigora).toEqual({ url: 'https://mcp.aigora.org/mcp' });
-  expect(written.mcpServers['aigora-pay']).toEqual({ command: 'npx', args: ['-y', '@aigora/mcp@0.7.4', 'serve-pay'] });
+  expect(written.mcpServers['aigora-pay']).toEqual({ command: 'npx', args: ['-y', '@aigora/mcp@0.7.5', 'serve-pay'] });
 
   // 2) Legacy `serverUrl` discovery + older pinned `aigora-pay` preserves unrelated keys across upgrade.
   await writeFile(cfgPath, JSON.stringify({
@@ -1246,5 +1246,5 @@ it('supports Antigravity mcp_config.json (0-byte file, legacy serverUrl detectio
   const upgraded = JSON.parse(await readFile(cfgPath, 'utf8'));
   expect(upgraded.theme).toBe('dark');
   expect(upgraded.mcpServers.other).toEqual({ command: 'echo', args: ['hi'] });
-  expect(upgraded.mcpServers['aigora-pay'].args).toEqual(['-y', '@aigora/mcp@0.7.4', 'serve-pay']);
+  expect(upgraded.mcpServers['aigora-pay'].args).toEqual(['-y', '@aigora/mcp@0.7.5', 'serve-pay']);
 });

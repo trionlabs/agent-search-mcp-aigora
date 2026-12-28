@@ -1,4 +1,4 @@
-// Compiled network rows (spine AD-11 + Provisional AD-405). No env var, flag or file can inject an arbitrary chain.
+// Compiled network rows. No env var, flag or file can inject an arbitrary chain.
 import {
   AIGORA_ERC8021_CODE,
   CELO_X402_ASSETS_BY_CHAIN,
@@ -26,8 +26,8 @@ export const ROW = Object.freeze({
   mcpUrl: 'https://aigora-rc-mcp-vfl5n4ujkq-ey.a.run.app/mcp',
 });
 
-/** General bounded <= 5 USDC Mainnet burner row (Provisional AD-405, retiring single-payer OA-484 TRIAL).
- * Requires Self Agent ID verification in `selfRegistry` (OA-453 Rule 3) and `facilitatorUrl`. */
+/** General bounded <= 5 USDC Mainnet burner row.
+ * Requires Self Agent ID verification in `selfRegistry` and `facilitatorUrl`. */
 export const MAINNET = Object.freeze({
   name: 'celo-mainnet',
   label: 'Celo Mainnet',
@@ -36,12 +36,12 @@ export const MAINNET = Object.freeze({
   usdc: '0xcebA9300f2b948710d2653dD7B07f33A8B32118C',
   assets: CELO_X402_ASSETS_BY_CHAIN[42220],
   rpcUrl: 'https://forno.celo.org',
-  // The public Aigora MCP, as @aigora/mcp's bridge defaults to it (AD-408 P4).
+  // The public Aigora MCP, as @aigora/mcp's bridge defaults to it.
   mcpUrl: 'https://mcp.aigora.org/mcp',
-  // OA-314 / OA-453 Rule 3 on Mainnet: a verified Self Agent ID in this registry (S5).
+  // Mainnet Self Agent ID registry for verified sellers.
   selfRegistry: '0xaC3DF9ABf80d0F5c020C06B04Cced27763355944',
   facilitatorUrl: 'https://api.x402.celo.org',
-  // Provisional AD-410: Forno-verified CIP-64 USDC feeCurrency adapter (18-decimal fee unit -> 6-decimal USDC).
+  // Forno-verified CIP-64 USDC feeCurrency adapter (18-decimal fee unit -> 6-decimal USDC).
   usdcFeeAdapter: '0x2F25deB3848C207fc8E0c34035B3Ba7fC157602B',
 });
 
@@ -292,7 +292,7 @@ const fail = (code, extra = undefined) => { throw Object.assign(new Error(code),
 
 /**
  * Sweep an allowlisted Celo stablecoin (`USDC`, `USDT`, or `USAT`) from the local burner EOA to `to`
- * (Provisional AD-410 Q3 + Provisional AD-418, AD-188 user-funded gas).
+ * (user-funded gas).
  * - Appends the ERC-8021 Schema-0 `aigora` app attribution suffix to ERC-20 `transfer` calldata.
  * - Uses native CELO gas when the burner holds enough CELO.
  * - On Celo Mainnet (42220) when CELO is insufficient, uses that token's CIP-64 `feeCurrency` adapter

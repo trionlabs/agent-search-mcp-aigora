@@ -44,7 +44,13 @@ it('serves just the four local tools to admitted clients, with no remote transpo
     send('tools/list');
     expect(last().result.tools).toEqual([]);
     send('tools/call', { name: 'buy_service' });
-    expect(last().result.content[0].text).toContain('host_unsupported');
+    expect(last().result.isError).toBe(true);
+    expect(JSON.parse(last().result.content[0].text)).toMatchObject({
+      code: 'host_unsupported',
+      retryable: false,
+      message: expect.stringMatching(/cursor.*claude-desktop.*read\/intent-only/i),
+      nextStep: expect.stringMatching(/claude-code.*codex.*opencode.*openclaw.*antigravity/i),
+    });
     send('initialize', { clientInfo: { name: 'claude-code' }, protocolVersion: '2025-03-26' });
     expect(last().result.serverInfo.name).toBe('aigora-pay');
     send('tools/list');

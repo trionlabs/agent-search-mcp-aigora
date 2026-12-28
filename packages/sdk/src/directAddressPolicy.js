@@ -1,5 +1,5 @@
 // Pure IPv4 deny table (no node: imports), shared by the Node document reader (directNodeDocuments.js)
-// and the browser's (apps/web directRuntime.js), so the two never drift.
+// and browser callers, so the two never drift.
 export const V4_BLOCKED = [
   [0x00000000, 8], // this network / unspecified
   [0x0a000000, 8], // RFC1918

@@ -40,7 +40,7 @@ export function projectDirectResult(operation, version, rawResult) {
   return Object.fromEntries(fields.filter(key => Object.hasOwn(source, key)).map(key => [key, source[key]]));
 }
 /** Split a parsed reviewed-operation payload into immutable `qualifiers` and a bulk `excerptSource` string.
- * Shared by `directContinuation.resultProjection` and `packages/pay` OA-485 envelope clamping. */
+ * Shared by `directContinuation.resultProjection` and local payment envelope clamping. */
 export function splitExcerptQualifiers(operation, parsed) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     return { qualifiers: {}, excerptSource: JSON.stringify(parsed) };
@@ -59,7 +59,7 @@ export function splitExcerptQualifiers(operation, parsed) {
   const excerptSource = JSON.stringify(Object.fromEntries(bulk.filter(field => Object.hasOwn(parsed, field)).map(field => [field, parsed[field]])));
   return { qualifiers, excerptSource };
 }
-// A second reviewed version per service: Extract v2 (current), Site Brief v1 (recovery of retained records, OA-588).
+// A second reviewed version per service: Extract v2 (current), Site Brief v1 (recovery of retained records).
 const alsoReviewed = { extract: '2', site_brief: '1' };
 const encoder = new TextEncoder();
 const fail = (code = 'invalid_response') => { throw new Error(code); };
@@ -265,7 +265,7 @@ function socialResult(out) {
     sourceUrl(row.source_url); ids.add(row.id); return true;
   }));
 }
-// OA-588 (STRINGS-FOR-WEB24.json): the seller drops its closed-sales wording only after this release is live;
+// The seller drops its closed-sales wording only after this release is live;
 // until then either last line is the contract. Every other fixed line stays byte-identical.
 const fixedLines = (lines, lasts) => lasts.map(last => [...lines, last]);
 const tubeLimitations = fixedLines([
@@ -309,7 +309,7 @@ const siteWarningsV1 = [
   'Exact passage presence and schema checks do not prove semantic support.',
   'Provider billing and real-site quality have not been accepted; sales remain closed.',
 ];
-// Site Brief v2 (OA-588 v5 descriptor) changes only the first line.
+// Site Brief v2 changes only the first line.
 const siteWarnings = fixedLines([
   'This profile reports provider-retrieved site statements; redirect history and source freshness are unverified.',
   'Exact passage presence and schema checks do not prove semantic support.',
@@ -317,7 +317,7 @@ const siteWarnings = fixedLines([
   'Provider billing and real-site quality have not been accepted; sales remain closed.',
   'Provider billing and real-site quality have not been accepted.',
 ]);
-// Same https site with or without exactly one leading "www." label, default port (OA-728). Not m., app. or www.www.
+// Same https site with or without exactly one leading "www." label, default port. Not m., app. or www.www.
 const wwwTwin = (a, b) => a.port === b.port && [[a, b], [b, a]].some(([www, bare]) => www.hostname === `www.${bare.hostname}` && !bare.hostname.startsWith('www.'));
 function siteResult(input, out, version) {
   check(keys(out, ['result', 'sources', 'evidence', 'missing', 'partial', 'unavailable_pages', 'fetched_at', 'warnings']) && keys(out.result, siteFields)
@@ -330,7 +330,7 @@ function siteResult(input, out, version) {
   check(list(out.sources, 5, (source) => {
     check(keys(source, ['id', 'requested_url', 'url', 'sha256', 'fetched_at']));
     const observed = url(source.url, true, true), requested = url(source.requested_url, true, true); origin ??= observed.origin;
-    // OA-588 Amendment OA-728: the first page may land on the requested site's www twin; later pages stay on the observed origin.
+    // The first page may land on the requested site's www twin; later pages stay on the observed origin.
     check(source.id === `page_${ids.size + 1}` && observed.href === source.url && requested.href === source.requested_url
       && observed.origin === origin && (requested.origin === origin || ids.size === 0 && wwwTwin(requested, observed))
       && !urls.has(source.url) && digest(source.sha256) && iso(source.fetched_at));

@@ -1,10 +1,10 @@
-// Cross-OS zero-dep key store adapters (spine AD-3 + Provisional AD-405).
+// Cross-OS zero-dep key store adapters.
 // - darwin: /usr/bin/security with -T "" (per-read OS prompt isolation).
 // - linux: secret-tool (libsecret) via stdin/stdout, or 0600 AES-256-GCM + scrypt (N=2^17) keystore fallback.
 // - win32: PowerShell DPAPI (CurrentUser ProtectedData) via stdin/stdout, or 0600 AES-256-GCM + scrypt fallback.
 // Note: Non-darwin stores lack per-process OS read prompts (same-user processes can read silently); the
-// <= 5 USDC burner balance is the true worst-case bound (OA-453 Rule 5).
-// Sibling packages/sdk/src/directNodeStore.js enforces private local filesystems on darwin, linux, and win32.
+// <= 5 USDC burner balance is the true worst-case bound.
+// `@aigora/sdk/direct/node/fs` enforces private local filesystems on darwin, linux, and win32.
 import { execFile } from 'node:child_process';
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
 import { accessSync, closeSync, constants, existsSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from 'node:fs';
@@ -370,7 +370,7 @@ export function createKeyStore(options = {}) {
       },
     },
     'file-auto': {
-      /** Store a validated 0x private key in a 0600 local keyfile without passphrase encryption (OA-770 headless mode). */
+      /** Store a validated 0x private key in a 0600 local keyfile without passphrase encryption (headless mode). */
       async add(item, key, { exclusive = undefined } = {}) {
         const validKey = normalizeKey(key);
         const record = { version: 1, backend: 'file-auto', service: item.service, account: item.account, key: validKey };

@@ -1,11 +1,11 @@
-// Provisional AD-410 — Universal Standard Celo x402 v1/v2 Buyer (Tier 2).
+// Universal Standard Celo x402 v1/v2 Buyer (Tier 2).
 // Admits any HTTPS non-private/non-loopback Celo USDC (eip3009 exact) endpoint supporting:
 // - x402 v2: HTTP 402 + `PAYMENT-REQUIRED` header, `PAYMENT-SIGNATURE` header, `PAYMENT-RESPONSE` receipt
 // - x402 v1: HTTP 402 + JSON body (`x402Version === 1`, `network: 'celo' | 'celo-sepolia'`, `maxAmountRequired`),
 //   `X-PAYMENT` header (base64 JSON), `X-PAYMENT-RESPONSE` receipt
 // - Async jobs: HTTP 202 Accepted + same-origin HTTPS `Location` + bounded `Retry-After` polling (max 10 polls).
 // Enforces SSRF protection (assertHttpsUrl + DNS-pinned HTTPS via pinnedHttpsRequest when using Node transport,
-// zero redirects), bounded body reads, and OA-485 <= 8192 UTF-8 byte untrusted_provider_data envelopes.
+// zero redirects), bounded body reads, and <= 8192 UTF-8 byte untrusted_provider_data envelopes.
 import { acceptsUpto, uptoPayload } from './upto.js';
 import { performance } from 'node:perf_hooks';
 import { getAddress } from 'viem';

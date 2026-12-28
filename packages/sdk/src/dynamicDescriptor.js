@@ -1,6 +1,6 @@
-// Provisional AD-411 — Dynamic x402 Service Contract v2 (browser-safe, strictly Web APIs only).
+// Dynamic x402 Service Contract v2 (browser-safe, strictly Web APIs only).
 // Single canonical constant table + pure Bazaar descriptor parser, input validator, safe output normalizer,
-// and canonical termsHash v2 computation shared across packages/sdk, apps/web, packages/pay, services/mcp, and functions.
+// and canonical termsHash v2 computation shared across Aigora clients and servers.
 import { isBlockedV4Literal } from './directAddressPolicy.js';
 import { canonicalDirectData, directData, directDigest } from './directConsumerData.js';
 import { CELO_CHAIN_IDS, findCeloX402Asset } from './x402.js';
@@ -1505,7 +1505,7 @@ function normalizeNonZeroAddress(raw) {
 }
 
 /**
- * Compute canonical `termsHash` v2 (Provisional AD-411 §1C) over exact payment/quote terms
+ * Compute canonical `termsHash` v2 over exact payment/quote terms
  * and the exact serialized UTF-8 wire request body SHA-256.
  * Pure WebCrypto (browser-safe, no Node runtime APIs).
  * @param {{
