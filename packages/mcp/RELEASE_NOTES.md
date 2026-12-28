@@ -1,3 +1,86 @@
+# @aigora/mcp 0.7.4 — Partner Hardening Pack, Consent & Human-TTY Wallet Boundaries (`Provisional AD-425`)
+
+- **Opt-in receipt feedback (`payServer.js`, `onboard.js`, `walletCli.js`):** off-chain receipt feedback telemetry defaults to OFF in `0.7.4+` unless opted in via `AIGORA_RECEIPT_FEEDBACK_URL=default` (`1`/`true`) or a custom `https://` URL, matching explicit setup and README disclosures across both interactive and headless paths.
+- **Human-TTY enforcement on policy-loosening wallet actions (`packages/pay` `cli.js`, `ledger.js`):** `--headless` / `--allow-assistant` stay allowed on initial setup and rule-tightening actions (`wallet allow --remove`, lowering caps/days/burstCount, raising burstWindowSeconds, `--no-tier3`, `--approval-mode browser`, `--tier2-policy allowlist`) while `unfreeze`, `sweep`, `allow --add`, and any cap/mode loosening require a live interactive human terminal and typed challenge, protected against concurrent `caps` updates via `policy_changed` CAS inside `writePolicy`.
+- **Actionable payment refusals & Tier 2 confirmation guidance (`payHost.js`):** payment refusals return `isError: true` with `{ message, nextStep, retryable }`; `buy_service` and `confirmation_required` instruct showing seller, price, asset, and `payTo` for explicit human approval before passing `confirmQuote`; 3-Tier multi-stablecoin (`USDC`/`USD₮`/`USA₮`) schemas and transport-category bridge errors (`bridge.js`) are clarified; external `README.md` / `--help` disclose `approvalMode: "auto"` defaults up front.
+
+# @aigora/mcp 0.7.3 — Celo Build Docs in Package README, Docs & Skill
+
+- **Free Celo Docs visibility (`README.md`, `docs/index.md`, `skills/aigora-mcp.md`):** documents the bundled read-only Celo Build doc tools (`celo_search`, `celo_get`, `celo_latest` via `https://mcp.aigora.org/mcp` / `https://celobuild.aigora.org`), citation/`assertions[]`/`freshness_warning` handling, and explicit `include_address: true` usage; aligns pinned setup/discover/wallet snippets across package docs and `apps/web` (`mcpSnippets.js`).
+
+# @aigora/mcp 0.7.2 — `0.7.1` Hardening, `v1` Browser Default Preservation & Antigravity (`agy`) (`Provisional AD-421` / `OA-771`)
+
+- **On-chain Self ownership & provider binding (`selection.js`, `payHost.js`):** verifies `ownerOf(agentId) === reg.owner` and `getProofProvider(agentId) === selfProofProvider()` on-chain alongside `hasHumanProof` and `isProofFresh`, and re-checks live `selfAgent.idVerified` during step-5b pre-sign revalidation.
+- **Zero-GUI & upgrade hardening (`policy.js`, `payHost.js`, `cli.js`, `onboard.js`):** preserves `approvalMode: 'browser'` as default for legacy `version: 1` (`0.6.0` desktop) wallets while new `v2` wallets default to `'auto'`; permits Tier 1 `buy_service({ repeat: true })` in `'auto'` mode within caps/burst; adds `wallet unfreeze --headless [--allow-assistant]`; fixes live `allowlisted` TOCTOU inside `ledger.reserve`, single-use `confirmQuote`, bounded `expiredQuotes`, and non-interactive `onboard --headless` legacy upgrades.
+- **Antigravity (`agy` / `antigravity-client`) paying host (`OA-771`):** admits `antigravity-client` / `antigravity` (`ANTIGRAVITY_AGENT` marker), supports 0-byte `~/.gemini/config/mcp_config.json` and legacy `serverUrl` detection, installs the skill under `~/.gemini/config/skills/aigora-mcp/SKILL.md`, and supports `--client agy`. (`0.7.1` skipped for npm publish; `0.7.2` intermediate release before `0.7.3`.)
+- **One-way ledger v2 upgrade note:** opening an existing wallet with `@aigora/mcp@0.7.2` automatically migrates `~/.aigora/pay/ledger.sqlite` to schema version `2`; older pinned `@aigora/mcp` versions (`<= 0.6.0`) will fail closed with `ledger_schema_mismatch` against a migrated ledger.
+
+# @aigora/mcp 0.7.1 — Zero-GUI 3-Tier x402, `file-auto` Keystore, On-Chain Self Verification & Live Receipt Feedback (`Provisional AD-420` / `OA-770`)
+
+- **Zero-GUI headless wallet & `file-auto` keystore:** adds `--keystore file-auto` (`0600` `~/.aigora/pay/keystore.key.json`, exclusive creation/hardlink/uid checks, direct unlock without `127.0.0.1` passphrase entry) as headless default while keeping desktop Keychain/`secret-tool`/DPAPI and opt-in AES-GCM `--keystore file` unchanged; enables `onboard --headless` and relaxes `ssh_session`/`no_gui_session`/persistent container blocks (preserving `overlayfs`/`tmpfs` ephemeral container refusal).
+- **3-Tier `approvalMode: 'auto'` execution & Ledger `SCHEMA_VERSION` 2:** Tier 1 (`aigora_verified_native`) executes autonomously within hard caps; Tier 2 (`verified_external`, strict `reg.agentWallet` + live on-chain `SelfAgentRegistry` verification) uses `quote_service` `quoteHash` + `buy_service({ confirmQuote })` or `wallet allow` (`allowlist` table); Tier 3 (`unverified_external`) is disabled by default (`tier3_disabled`) and requires explicit `wallet caps --tier3` opt-in + `confirmQuote` + `allowUnverified: true`; `approvalMode: 'browser'` remains opt-in.
+- **Pinned live receipt feedback default:** defaults `AIGORA_RECEIPT_FEEDBACK_URL` in `packages/mcp` to `https://europe-west3-aigora-dev.cloudfunctions.net/prdReceiptFeedback` (`""` opts out cleanly).
+
+# @aigora/mcp 0.6.0 — Celo multi-stablecoin (`USDC`/`USD₮`/`USA₮`), full paid results & verified local funding (`Provisional AD-418` / `AD-419`)
+
+- **Full paid MCP result delivery & offline pagination (`Provisional AD-419`):** raises the local paid MCP wire cap from 6 KiB to 65,536 bytes, persists full untrusted paid outputs (up to 1 MiB Tier-1 / 256 KiB Tier-2) in isolated sibling `~/.aigora/results/<purchaseId>.json` (`0600`, `O_NOFOLLOW`, Windows owner-only ACL, 5-tuple wallet/chain/epoch/client/purchase binding, 24 h TTL, purged on `wallet retire`), and adds offline UTF-8-safe `get_purchase({ purchaseId, offset, limit })` pagination with zero extra seller calls or charges.
+- **Verified local `wallet_status` funding & opt-in curated pre-approval (`Provisional AD-419`):** returns EIP-55 `checksumAddress`, `fundUrl`, and 4 Celo Mainnet funding rails (including MiniPay and Google Cloud × Self USA₮ Faucet) strictly on eligible local wallet states; offers opt-in human-only first-party curated pre-approval during `onboard` with atomic ledger writes.
+- **Celo Mainnet native multi-stablecoin (`Provisional AD-418`):** supports EIP-3009 `USDC`, `USD₮`, and `USA₮` across `quote_service`, `buy_service`, `wallet status`, and `wallet sweep --asset USDC|USDT|USAT` (with optional CIP-64 `feeCurrency` gasless sweeps and ERC-8021 `aigora` attribution), while keeping `USDC`-only canonical receipt finality rules intact.
+- **Seamless Codex & unselected-client onboarding (`Provisional AD-418`):** fixes Codex read-back verification (`toml` staging + rollback) and prompts before upgrading legacy unselected clients instead of failing on stale entries.
+- Records published npm receipt for `@aigora/mcp@0.5.3` (`2026-12-14T18:31:45.941Z`).
+
+# @aigora/mcp 0.5.3 — 6-service Tier-1 profiles, quote schemas, readable discover titles & RPC/MCP reliability (`Provisional AD-417`)
+
+- **All 6 live first-party `agents.aigora.org` operations in Tier-1 `profiles.json`:** keeps `extract-v2` (`#9993`) unchanged and adds `x-search-v1` (`#10000`), `x-user-posts-v1` (`#10000`), `tube-summary-v2` (`#10001`), `site-brief-v2` (`#10002`), and `celo-explain-v1` (`#10003`) with verified canonical schema hashes (`Self #197`, `aigora-private-get-v1`).
+- **Bounded `quote_service` `method` & `inputSchema`:** surfaces HTTP `method` and a bounded (`<= 8192` B, depth `<= 12`, `$ref`-free, proto-safe, BiDi/control-stripped) `inputSchema` from verified Tier-1 descriptors or Tier-2 Bazaar/v1/catalog schemas (`inputSchemaTrust: "untrusted_provider_data"` on Tier 2).
+- **Readable `discover` & approval titles:** resolves generic protocol titles (`web`, `rest`, `x402`, `mcp`, `http`, `https`, `a2a`) to `agent_name` and disambiguates multi-endpoint agents by path (e.g. `Aigora X Search AI (/x/search)` vs `(/x/user/posts)`).
+- **Live Celo Forno RPC & MCP reconnect reliability:** pins ERC-8004 registration reads `3` blocks behind `latest` with block-number + hash reorg verification (eliminating load-balanced `"block is out of range"` failures), and inspects nested `error.cause` chains (`UND_ERR_SOCKET`, `ECONNRESET`, `EPIPE`, `other side closed`) in `rowMcp` auto-reconnect while never retrying `AbortError`.
+- Cleans unlisted `/extract/json` wording from `skills/aigora-mcp.md` and records published npm receipt for `@aigora/mcp@0.5.2` (`2026-12-14T15:56:59.440Z`).
+
+# @aigora/mcp 0.5.2 — Claude Code live upgrade fingerprint fix
+
+- **Fixes false-positive conflict on real Claude Code upgrades (`onboardClient.js`):** real `claude plugin list --json` updates unrelated top-level metadata fields (`firstStartTime`, `machineID`, `seenNotifications`, `numStartups`) inside `~/.claude.json` on each run. Scope Claude Code's pre-apply upgrade snapshot fingerprint strictly to `mcpServers` and Aigora plugin state so real Claude Code `0.5.x` upgrades succeed cleanly while still failing closed if any MCP server, plugin, or project override changes while the confirmation prompt is open.
+- Records published npm receipt for `@aigora/mcp@0.5.1` (`2026-12-14T15:26:02.716Z`).
+
+# @aigora/mcp 0.5.1 — seamless real-CLI onboarding & Node 24+ (`Provisional AD-416`)
+
+- **Fast local Codex plugin inspection:** removes the network-bound `codex plugin list --json` call
+  that timed out after 10 s on real Codex installations; reads `~/.codex/config.toml` `[plugins.*]`
+  locally alongside `codex mcp list --json` while continuing to reject foreign or disabled plugins.
+- **Real Claude Code `2.1.x` plugin compatibility:** accepts active user-scoped `aigora@aigora`
+  plugins with `projectEnabled: false` and coexisting enabled `user` + `project` entries pointing
+  to `https://mcp.aigora.org/mcp` while failing closed on disabled, project-only, or foreign plugins.
+- **Actionable conflict reasons & opt-in `[y/N]` legacy upgrades:** prints secret-free `Reason:`
+  diagnostics on client verification failures and offers an explicit `[y/N]` snapshot-bound,
+  read-back-verified upgrade (staged atomic file replacement for Codex/OpenCode; verified CLI
+  commands for Claude Code/OpenClaw) for clean legacy `@aigora/mcp` entries (older/floating
+  `run`/`serve-pay`, missing `330 s` timeout, or duplicate Claude `mcpServers.aigora` next to
+  `aigora@aigora` plugin). Newer pins, custom URLs, custom env vars/keys, disabled entries, and
+  project overrides remain untouched and fail closed.
+- **Node.js `24+` (`>= 24`) support:** widens `onboard` and `serve-pay` from Node 24-only to
+  Node 24+ (supporting macOS Homebrew Node 25/26), matching `bin/mcp.js`, `wallet`, and `run`.
+- **HTTP 202 `upto` polling:** updates pending `txHash` hints when a seller reports a replacement
+  settlement hash during HTTP 202 polling while still requiring on-chain finality before releasing
+  spending cap reservations.
+
+# @aigora/mcp 0.5.0 — guided setup
+
+- Run `npx -y @aigora/mcp@0.5.0 onboard` in your own desktop terminal for Claude Code, Codex, OpenCode or OpenClaw.
+  Explore for free first. The optional wallet and funding steps can be resumed with the same command.
+- A new hosted connection can be paired with `serve-pay`, which exposes the four local payment tools
+  to supported clients. Existing compatible unified connections keep their tools.
+- Select multiple clients and install the task-triggered bundled skill (`Web Extract`, `X Search`,
+  `YouTube Summary`, `Site Brief`, and Celo agent discovery). Keep custom skill edits on rerun.
+- Run `npx -y @aigora/mcp@0.5.0 discover` for anonymous read-only catalog inspection without restarting
+  the client (zero keys, zero wallet file inspection, zero `AIGORA_API_KEY` forwarding).
+- Fund directly with Celo Mainnet USDC on `/fund` (browser wallet first, secondary raw-address QR).
+  The sender may pay a transfer fee. A first `exact` x402 payment needs no CELO in the local wallet.
+  Quotes identify the scheme. Setup and payment checks reject balances from the wrong network.
+- Celo Mainnet x402 v2 `upto` requires a pre-existing USDC Permit2 allowance and explicit maximum.
+  The ledger reconciles partial charges using finalized on-chain evidence.
+- New standard and curated purchases check available USDC after pending payments before opening
+  any unlock or approval dialog. Signing still requires a second balance check.
+
 # @aigora/mcp 0.4.2 — wallet safety, cancellation propagation, Tier 2 consent & validator hardening (`Provisional AD-410` amendment)
 
 Patch release superseding the unpublished `0.4.1` candidate (keeping `release/0.1.0.json`..`0.4.1.json` untouched as

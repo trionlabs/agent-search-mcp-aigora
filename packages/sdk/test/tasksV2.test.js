@@ -227,7 +227,7 @@ function solidityStructTypes(source, name) {
   return body[1].split(';').map((f) => f.trim()).filter(Boolean).map((f) => f.split(/\s+/)[0]);
 }
 
-describe('AD-094 §3 — FACTORY_ABI selectors match contracts/src/interfaces/IAigoraFactory.sol', () => {
+describe('FACTORY_ABI selectors match contracts/src/interfaces/IAigoraFactory.sol', () => {
   const sol = existsSync(FACTORY_INTERFACE_SOL) ? readFileSync(FACTORY_INTERFACE_SOL, 'utf8') : null;
   const solSelector = (fn, struct) => toFunctionSelector(`function ${fn}((${solidityStructTypes(sol, struct).join(',')}) params)`);
   const abiSelector = (fn) => toFunctionSelector(FACTORY_ABI.find((e) => e.type === 'function' && e.name === fn));
@@ -237,11 +237,11 @@ describe('AD-094 §3 — FACTORY_ABI selectors match contracts/src/interfaces/IA
       expect(solidityStructTypes(sol, 'PostParams')).toEqual(['uint96', 'uint64', 'uint64', 'uint64', 'bool', 'bool', 'address', 'string']);
       expect(abiSelector('postTask')).toBe(solSelector('postTask', 'PostParams'));
     }
-    expect(abiSelector('postTask')).toBe('0x2b3e975d'); // pinned — AD-094 §4 froze the factory ABI here
-    expect(abiSelector('postTask')).not.toBe('0xec7aebcb'); // the pre-AD-094 (judge-less) tuple
+    expect(abiSelector('postTask')).toBe('0x2b3e975d'); // pinned factory ABI selector
+    expect(abiSelector('postTask')).not.toBe('0xec7aebcb'); // legacy judge-less tuple
   });
 
-  it('postContest: ContestParams is UNCHANGED by AD-094 — no judge, same selector', () => {
+  it('postContest: ContestParams has no judge and keeps the same selector', () => {
     if (sol !== null) {
       expect(solidityStructTypes(sol, 'ContestParams')).toEqual(['uint96', 'uint64', 'uint64', 'bool', 'bool', 'string']);
       expect(abiSelector('postContest')).toBe(solSelector('postContest', 'ContestParams'));

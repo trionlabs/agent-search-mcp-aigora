@@ -29,9 +29,9 @@ const typed = (overrides = {}, message = {}) => ({
   primaryType: 'TransferWithAuthorization',
   message: { from: WALLET, to: PAY_TO, value: 50000n, validAfter: 0n, validBefore: BigInt(Math.floor(NOW / 1000) + 120), nonce: NONCE, ...message },
   ...overrides });
-function setup({ key = TEST_KEY, human = true, now = () => NOW } = {}) {
+function setup({ key = TEST_KEY, human = true, now = () => NOW, policyObj = policy() } = {}) {
   const dir = join(realpathSync(mkdtempSync(join(tmpdir(), 'aigora-signer-'))), '.aigora', 'pay');
-  const ledger = seed(dir, policy(), { now });
+  const ledger = seed(dir, policyObj, { now });
   const keyStore = { read: vi.fn(async () => key) };
   const reserve = (nonce = NONCE, purchaseId = 'purchase-1', validBefore = details().validBefore) => ledger.reserve(evaluate({ row: ROW, kind: 'payment', context: context(),
     profiles: PROFILES, details: details() }), record({ human, nonce, purchaseId, validBefore })).rowId;
@@ -329,5 +329,46 @@ describe('the line-JSON process boundary', () => {
     expect((await recoverTypedDataAddress({ ...typed(), signature })).toLowerCase()).toBe(WALLET);
     expect(x3.ledger.payments()[0].status).toBe('signed');
     expect(x3.ledger.approvals(WALLET)).toEqual([]);
+  });
+
+  it('Provisional AD-418: enforces per-asset EIP-712 domain tuples and rejects cross-asset reservation mismatch', async () => {
+    const USDT = '0x48065fbBE25f71C9282ddf5e1cD6D6A887483D5e';
+    const USDC = '0xcebA9300f2b948710d2653dD7B07f33A8B32118C';
+    const x = setup({ policyObj: policy({ network: 'celo-mainnet', chainId: 42220, mainWallet: null }) });
+    await x.signer.unlock();
+    const base = typed();
+    // 1. Cross-mixed domain (USDT contract claiming USDC v2) is refused with typed_data_refused.
+    await expect(x.signer.sign({
+      typedData: { ...base, domain: { name: 'USDC', version: '2', chainId: 42220, verifyingContract: USDT } },
+      rowId: 1,
+    })).rejects.toMatchObject({ code: 'typed_data_refused', preSignRefused: true });
+
+    // 2. Valid USDT Tether USD v1 typedData against a USDC reservation is refused with reservation_mismatch.
+    const usdcRow = x.ledger.reserve(
+      ({ snapshot: _s, now: _n }) => ({
+        result: 'ask', codes: ['standard_x402'], wallet: WALLET, fingerprint: 'f'.repeat(64),
+        amount: '50000', alias: 'standard_x402',
+        binding: { chainId: 42220, asset: USDC, payTo: base.message.to, payeeAssociation: 'unverified_direct_url', agentId: 'https://seller.example', service: '/run', amount: '50000' },
+      }),
+      { human: true, purchaseId: 'p-usdc', intentDigest: '1'.repeat(64), nonce: base.message.nonce, validBefore: base.message.validBefore, serviceDocId: 'standard_x402', inputSha256: '2'.repeat(64), termsHash: '3'.repeat(64) },
+    ).rowId;
+    await expect(x.signer.sign({
+      typedData: { ...base, domain: { name: 'Tether USD', version: '1', chainId: 42220, verifyingContract: USDT } },
+      rowId: usdcRow,
+      recordApproval: false,
+    })).rejects.toMatchObject({ code: 'reservation_mismatch', preSignRefused: true });
+
+    // 3. Valid USDT Tether USD v1 typedData against a USDT reservation succeeds and recovers WALLET.
+    const usdtRow = x.ledger.reserve(
+      ({ snapshot: _s, now: _n }) => ({
+        result: 'ask', codes: ['standard_x402'], wallet: WALLET, fingerprint: 'e'.repeat(64),
+        amount: '50000', alias: 'standard_x402',
+        binding: { chainId: 42220, asset: USDT, payTo: base.message.to, payeeAssociation: 'unverified_direct_url', agentId: 'https://seller.example', service: '/run', amount: '50000' },
+      }),
+      { human: true, purchaseId: 'p-usdt', intentDigest: '4'.repeat(64), nonce: base.message.nonce, validBefore: base.message.validBefore, serviceDocId: 'standard_x402', inputSha256: '5'.repeat(64), termsHash: '6'.repeat(64) },
+    ).rowId;
+    const usdtTyped = { ...base, domain: { name: 'Tether USD', version: '1', chainId: 42220, verifyingContract: USDT } };
+    const { signature } = await x.signer.sign({ typedData: usdtTyped, rowId: usdtRow, recordApproval: false });
+    expect((await recoverTypedDataAddress({ ...usdtTyped, signature })).toLowerCase()).toBe(WALLET);
   });
 });

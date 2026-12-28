@@ -12,6 +12,12 @@ describe('skill.md', () => {
   it('has frontmatter with a name and a description (Codex requires both)', () => {
     expect(skill).toMatch(/^---\nname: aigora-pay\ndescription: \S.*\n---\n/);
   });
+  it('hands Mainnet payments to the same pinned human-only setup as the MCP package', () => {
+    const paying = section('Paying');
+    expect(paying).toContain(`npx -y @aigora/mcp@${mcpVersion} onboard`);
+    expect(paying).toContain('wallet_status');
+    expect(paying).toContain('quote_service');
+  });
   it.each([
     ['Claude Code', [
       `claude mcp add --transport stdio --scope user aigora -- npx -y @aigora/mcp@${mcpVersion} run --url ${MAINNET.mcpUrl}`,

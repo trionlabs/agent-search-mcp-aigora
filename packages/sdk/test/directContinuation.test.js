@@ -887,4 +887,59 @@ describe('private external continuation over the single buyer', () => {
     expect(getCalls).toBe(1);
     expect(postCalls).toBe(1);
   });
+  it('runs beforeConsumeDisclosure strictly before consuming disclosure and allows oversized-qualifier metadata fallback only when host persistence succeeds', async () => {
+    const x = await projectionCase('extract_json', true);
+    const key = JSON.stringify(['wallet', null, account.address.toLowerCase(), 11142220]);
+    const status = await x.client.get(x.command);
+
+    // 1. When allowOversizedFallback is enabled WITHOUT successful host persistence, disclose fails closed without consuming!
+    const failPersist = vi.fn(async () => false);
+    const clientFail = x.create({ ...x.options, allowOversizedFallback: true, beforeConsumeDisclosure: failPersist });
+    expect(await clientFail.disclose(x.command)).toMatchObject({ error: 'result_unavailable' });
+    expect(failPersist).toHaveBeenCalledTimes(1);
+    expect((await x.store.readIntent(key, status.intentDigest)).value.disclosure).toBeUndefined();
+
+    // 2. When host persistence succeeds, beforeConsumeDisclosure runs strictly BEFORE disclosure is written as consumed!
+    let disclosureDuringPersist = 'unset';
+    let persistedPayload = null;
+    const okPersist = vi.fn(async ({ view }) => {
+      disclosureDuringPersist = (await x.store.readIntent(key, status.intentDigest)).value.disclosure;
+      persistedPayload = view.result;
+      return true;
+    });
+    const clientOk = x.create({ ...x.options, allowOversizedFallback: true, beforeConsumeDisclosure: okPersist });
+    const disclosed = await clientOk.disclose(x.command);
+    expect(disclosureDuringPersist).toBeUndefined();
+    expect(persistedPayload).toEqual(x.data);
+    expect(disclosed).toMatchObject({
+      trust: 'untrusted_provider_data',
+      purchaseId: status.purchaseId,
+      truncated: true,
+      qualifiersOmitted: true,
+    });
+    expect(Buffer.byteLength(JSON.stringify(disclosed), 'utf8')).toBeLessThanOrEqual(8192);
+    expect((await x.store.readIntent(key, status.intentDigest)).value.disclosure?.status).toBe('consumed');
+    expect(await clientOk.disclose(x.command)).toMatchObject({ error: 'disclosure_consumed' });
+    expect(okPersist).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps truncated ordinary disclosures retryable when beforeConsumeDisclosure fails transiently', async () => {
+    const x = await projectionCase('extract', false);
+    const key = JSON.stringify(['wallet', null, account.address.toLowerCase(), 11142220]);
+    const status = await x.client.get(x.command);
+
+    let attempts = 0;
+    const flakyPersist = vi.fn(async () => {
+      attempts += 1;
+      return attempts >= 2;
+    });
+    const client = x.create({ ...x.options, beforeConsumeDisclosure: flakyPersist });
+    expect(await client.disclose(x.command)).toMatchObject({ error: 'result_unavailable' });
+    expect((await x.store.readIntent(key, status.intentDigest)).value.disclosure).toBeUndefined();
+
+    const second = await client.disclose(x.command);
+    expect(second.truncated).toBe(true);
+    expect((await x.store.readIntent(key, status.intentDigest)).value.disclosure?.status).toBe('consumed');
+    expect(flakyPersist).toHaveBeenCalledTimes(2);
+  });
 });

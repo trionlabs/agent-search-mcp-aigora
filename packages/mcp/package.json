@@ -1,11 +1,11 @@
 {
   "name": "@aigora/mcp",
-  "version": "0.4.2",
+  "version": "0.7.4",
   "private": false,
   "license": "Apache-2.0",
   "type": "module",
   "engines": {
-    "node": "24.x"
+    "node": ">=24"
   },
   "description": "Aigora MCP bridge for the Celo ERC-8004 agent registry and bounty tools.",
   "homepage": "https://github.com/trionlabs/agent-search-mcp-aigora#readme",
@@ -58,6 +58,7 @@
     "@x402/core": "~2.33.0",
     "@x402/evm": "~2.33.0",
     "esbuild": "^0.28.1",
+    "jsonc-parser": "3.3.1",
     "typescript": "^5.6.0",
     "viem": "2.58.10",
     "vitest": "4.1.12",

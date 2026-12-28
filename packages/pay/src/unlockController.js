@@ -3,6 +3,7 @@
 import { MIN_PAGE_TIME, PAGE_LIFETIME, passphraseDisplay } from './browser.js';
 
 export const isFileKeystore = service => typeof service === 'string' && service.startsWith('org.aigora.pay.file.');
+export const isFileAutoKeystore = service => typeof service === 'string' && service.startsWith('org.aigora.pay.fa.');
 
 /** Signer unlock error codes preserved verbatim instead of mapping to `passphrase_incorrect`. */
 const PRESERVED_SIGNER_UNLOCK_CODES = new Set([

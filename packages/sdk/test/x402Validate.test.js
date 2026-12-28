@@ -11,7 +11,6 @@ import {
   normalizeBrowserOrigin,
   validateX402Endpoint,
 } from '../src/x402Validate.js';
-
 // Standalone deny-by-default CORS fixture mirroring @aigora/agent-sdk createX402Cors.
 function createX402Cors({ allowedOrigins }) {
   const allowHeaders = ['content-type', 'x-idempotency-key', 'payment-signature'];
@@ -174,6 +173,8 @@ describe('packages/sdk/src/x402Validate.js (zero-dep 7-check validator)', () => 
       chainId: 42220,
       network: 'eip155:42220',
       asset: MAINNET_USDC,
+      assetSymbol: 'USDC',
+      acceptedAssets: ['USDC'],
       payTo: PAYEE,
       amountAtomic: '10000',
       amountUsdc: '0.010000',
@@ -351,7 +352,7 @@ describe('packages/sdk/src/x402Validate.js (zero-dep 7-check validator)', () => 
       expect(isBlockedIp(ip), `isBlockedIp(${ip})`).toBe(false);
     }
 
-    // 2. End-to-end AD-151 browser validation across valid and invalid endpoints.
+    // 2. End-to-end browser x402 validation across valid and invalid endpoints.
     const scenarios = [
       ['valid mainnet v2 + CORS', true, { url: TARGET_URL, chainId: 42220, payTo: PAYEE }, makeMockEndpoint()],
       ['valid sepolia v2 + CORS', true, { url: TARGET_URL, chainId: 11142220, payTo: PAYEE }, makeMockEndpoint({
@@ -761,5 +762,103 @@ describe('packages/sdk/src/x402Validate.js (zero-dep 7-check validator)', () => 
     expect(dualRes.summary.protocolVersion).toBe(1);
     expect(dualRes.checks[6].status).toBe('pass');
     expect(dualRes.browserCompatible).toBe(true);
+  });
+
+  it('accepts multi-stablecoin [USDC, USDT, USAT] Celo Mainnet accepts[] and rejects mismatched payTo or cross-asset duplicates', async () => {
+    const USDT = '0x48065fbBE25f71C9282ddf5e1cD6D6A887483D5e';
+    const USAT = '0xD2ab3C9A02DBBAB236BfEC45D1d755DF4267F771';
+    const multiChallenge = {
+      x402Version: 2,
+      resource: { url: TARGET_URL },
+      accepts: [
+        {
+          scheme: 'exact',
+          network: 'eip155:42220',
+          asset: USDT,
+          payTo: PAYEE,
+          amount: '10000',
+          maxTimeoutSeconds: 90,
+          extra: { name: 'Tether USD', version: '1', assetTransferMethod: 'eip3009' },
+        },
+        {
+          scheme: 'exact',
+          network: 'eip155:42220',
+          asset: MAINNET_USDC,
+          payTo: PAYEE,
+          amount: '10000',
+          maxTimeoutSeconds: 90,
+          extra: { name: 'USDC', version: '2', assetTransferMethod: 'eip3009' },
+        },
+        {
+          scheme: 'exact',
+          network: 'eip155:42220',
+          asset: USAT,
+          payTo: PAYEE,
+          amount: '10000',
+          maxTimeoutSeconds: 90,
+          extra: { name: 'Tether America USD', version: '1', assetTransferMethod: 'eip3009' },
+        },
+      ],
+    };
+    const makeReq = (challenge) => vi.fn(async (_url, opts) => {
+      if (opts.method === 'OPTIONS') {
+        return {
+          status: 204,
+          headers: {
+            'access-control-allow-origin': DEFAULT_BROWSER_ORIGIN,
+            'access-control-allow-methods': 'POST, OPTIONS',
+            'access-control-allow-headers': CORS_ALLOW_HEADERS.join(', '),
+          },
+        };
+      }
+      return {
+        status: 402,
+        headers: {
+          'access-control-allow-origin': DEFAULT_BROWSER_ORIGIN,
+          'access-control-expose-headers': CORS_EXPOSE_HEADERS.join(', '),
+          'payment-required': b64(challenge),
+        },
+        body: '',
+      };
+    });
+
+    const okRes = await validateX402Endpoint({ url: TARGET_URL, request: makeReq(multiChallenge) });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.browserCompatible).toBe(true);
+    expect(okRes.summary.assetSymbol).toBe('USDC');
+    expect(okRes.summary.acceptedAssets).toEqual(['USDC', 'USDT', 'USAT']);
+
+    // Mismatched payTo on USDT fails check 6.
+    const badPayee = {
+      ...multiChallenge,
+      accepts: multiChallenge.accepts.map((a, i) => (i === 0 ? { ...a, payTo: `0x${'9'.repeat(40)}` } : a)),
+    };
+    const badRes = await validateX402Endpoint({ url: TARGET_URL, request: makeReq(badPayee) });
+    expect(badRes.ok).toBe(false);
+    expect(badRes.checks[5]).toMatchObject({ id: 'payee', status: 'fail', code: 'payee_mismatch' });
+
+    // Cross-mixed EIP-712 domain (USDT address with name="USDC") is ignored; duplicate USDC fails ambiguous.
+    const dupUsdc = {
+      ...multiChallenge,
+      accepts: [multiChallenge.accepts[1], { ...multiChallenge.accepts[1], amount: '20000' }],
+    };
+    const dupRes = await validateX402Endpoint({ url: TARGET_URL, request: makeReq(dupUsdc) });
+    expect(dupRes.ok).toBe(false);
+    expect(dupRes.checks[4]).toMatchObject({ status: 'fail', code: 'ambiguous_payment_requirement' });
+
+    // USDT-only endpoint with valid CORS passes MCP validation (browserCompatible: false),
+    // and FAILS strict --require-browser (aligned with x402Probe & directRuntime USDC-only browser checkout).
+    const usdtOnlyChallenge = {
+      ...multiChallenge,
+      accepts: [multiChallenge.accepts[0]],
+    };
+    const usdtOnlyMcp = await validateX402Endpoint({ url: TARGET_URL, request: makeReq(usdtOnlyChallenge) });
+    expect(usdtOnlyMcp.ok).toBe(true);
+    expect(usdtOnlyMcp.browserCompatible).toBe(false);
+    expect(usdtOnlyMcp.summary.assetSymbol).toBe('USDT');
+    const usdtOnlyBrowser = await validateX402Endpoint({ url: TARGET_URL, requireBrowser: true, request: makeReq(usdtOnlyChallenge) });
+    expect(usdtOnlyBrowser.ok).toBe(false);
+    expect(usdtOnlyBrowser.browserCompatible).toBe(false);
+    expect(usdtOnlyBrowser.checks[6].status).toBe('fail');
   });
 });

@@ -4,7 +4,10 @@ import { execFile, spawn } from 'node:child_process';
 import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { promisify } from 'node:util';
+import { rowAsset } from './chain.js';
 import { usdc } from './policy.js';
+
+const assetLabelFor = (row, assetAddr) => rowAsset(row, assetAddr)?.label ?? 'USDC';
 
 export const PAGE_LIFETIME = 5 * 60_000;
 export const MIN_PAGE_TIME = 20_000;
@@ -52,6 +55,8 @@ export function pageDisplay({ context, view, input, requestedAtomic, reasons }) 
   const serviceStr = sanitizeDisplayText(c.service, 120);
   const summary = sanitizeDisplayText(JSON.stringify(input), 80);
   const listed = context.listedPriceAtomic;
+  const tokenLabel = assetLabelFor(row, c.asset);
+  const tokenNote = tokenLabel !== 'USDC' ? ` (${sanitizeDisplayText(c.asset, 48)})` : '';
   return {
     lang: 'en',
     title: 'Aigora — payment approval (local)',
@@ -63,7 +68,7 @@ export function pageDisplay({ context, view, input, requestedAtomic, reasons }) 
     rows: [
       ['Seller', `${sellerName} (#${agentIdStr})`],
       ['Service', serviceStr],
-      ['Listed / requested', `${listed ? usdc(listed) : '—'} / ${usdc(requestedAtomic)} USDC`],
+      ['Listed / requested', `${listed ? usdc(listed) : '—'} / ${usdc(requestedAtomic)} ${tokenLabel}${tokenNote}`],
       ['Network', `${sanitizeDisplayText(row.label, 80)} (${row.chainId}) · Self: ${self ? 'verified' : 'unverified'}`],
       ['Input', `${summary} · SHA-256: ${context.inputSha256}`],
       ['Payee address', `${sanitizeDisplayText(c.payTo, 80)} · ${c.payeeAssociation === 'registered_agent_wallet' ? 'matches registered address' : 'unverified'}`],
@@ -123,6 +128,8 @@ export function tier2PageDisplay({
   const payeeLabel = verifiedCatalog
     ? `${sanitizeDisplayText(quote.payTo, 80)} · matches on-chain ${registration.agentWallet ? 'agent wallet' : 'owner'} (block #${sanitizeDisplayText(String(registration.blockNumber ?? ''), 32)})`
     : `${sanitizeDisplayText(quote.payTo, 80)} · unverified (direct URL)`;
+  const tokenLabel = assetLabelFor(row, quote.asset);
+  const tokenNote = tokenLabel !== 'USDC' ? ` · ${sanitizeDisplayText(quote.asset, 48)}` : '';
   return {
     lang: 'en',
     title: 'Aigora — payment approval (local)',
@@ -140,7 +147,9 @@ export function tier2PageDisplay({
         : []),
       ['Seller', sellerLabel],
       ['Service', sanitizeDisplayText(serviceName || pathLabel, 120)],
-      ['Requested', `${usdc(quote.amount)} USDC (x402 v${quote.protocolVersion})`],
+      quote.requirement?.scheme === 'upto'
+        ? ['Maximum charge', usdc(quote.amount) + ' USDC · x402 v2 upto · Permit2 · actual charge may be lower']
+        : ['Requested', `${usdc(quote.amount)} ${tokenLabel}${tokenNote} (x402 v${quote.protocolVersion})`],
       ['Network', `${sanitizeDisplayText(row.label, 80)} (${row.chainId})`],
       ['Input', `${summary} · SHA-256: ${inputSha256}`],
       ...(extraHeadersLabel ? [[`Extra headers (${headerEntries.length})`, extraHeadersLabel]] : []),
@@ -192,6 +201,15 @@ function resolveLinuxXdgOpen(hasExecutable = defaultHasExecutable, candidates = 
 
 /** Cross-OS loopback review page launcher; validates loopback URL shape before spawning without a shell. */
 export function openBrowserFor(platform = process.platform, env = {}, runExec = promisify(execFile), spawnProc = spawn, linuxOpts = undefined) {
+  return browserOpener(REVIEW_URL, platform, env, runExec, spawnProc, linuxOpts);
+}
+
+/** Separate from loopback approvals. Only the exact public funding page is allowed. */
+export function openFundingFor(platform = process.platform, env = {}, runExec = promisify(execFile)) {
+  return browserOpener(/^https:\/\/aigora\.org\/fund\?to=0x[0-9a-f]{40}&amount=2(?:&asset=(?:usdc|usdt|usat))?$/, platform, env, runExec, spawn, undefined);
+}
+
+function browserOpener(allowedUrl, platform, env, runExec, spawnProc, linuxOpts) {
   const hasExecutable = typeof linuxOpts === 'function' ? linuxOpts : (linuxOpts?.hasExecutable ?? defaultHasExecutable);
   const linuxXdgOpenPaths = typeof linuxOpts === 'object' && Array.isArray(linuxOpts?.linuxXdgOpenPaths)
     ? linuxOpts.linuxXdgOpenPaths : LINUX_XDG_OPEN_PATHS;
@@ -200,7 +218,7 @@ export function openBrowserFor(platform = process.platform, env = {}, runExec = 
     : (typeof linuxOpts === 'object' && Number.isFinite(linuxOpts?.probeMs) && linuxOpts.probeMs >= 0
       ? linuxOpts.probeMs : LINUX_BROWSER_PROBE_MS);
   return async url => {
-    if (typeof url !== 'string' || !REVIEW_URL.test(url)) throw Object.assign(new Error('approval_unavailable'), { code: 'approval_unavailable' });
+    if (typeof url !== 'string' || !allowedUrl.test(url)) throw Object.assign(new Error('approval_unavailable'), { code: 'approval_unavailable' });
     if (platform === 'darwin') return runExec('/usr/bin/open', [url], { timeout: 5000 });
     if (platform === 'linux') {
       if (!env.DISPLAY && !env.WAYLAND_DISPLAY) throw Object.assign(new Error('approval_unavailable'), { code: 'approval_unavailable' });

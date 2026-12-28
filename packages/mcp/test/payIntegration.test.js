@@ -121,12 +121,12 @@ process.exit(2);
 const b64 = (obj) => Buffer.from(JSON.stringify(obj), 'utf8').toString('base64');
 
 describe('dist/wallet-cli.js (#1308 unified burner CLI)', () => {
-  it('supports wallet help (matching supported flags, retire/sweep, paying vs read-only clients, pinned 0.4.2 with -y, and default celo-mainnet) and retires wallet use-existing & wallet trial-mainnet with exit 2', async () => {
+  it('supports wallet help (matching supported flags, retire/sweep, paying vs read-only clients, pinned 0.7.4 with -y, and default celo-mainnet) and retires wallet use-existing & wallet trial-mainnet with exit 2', async () => {
     const { stdout: helpOut } = await runExec(process.execPath, [BIN, 'wallet', 'help']);
     expect(helpOut).toContain('wallet init');
-    expect(helpOut).toContain('npx -y @aigora/mcp@0.4.2 wallet init');
-    expect(helpOut).toContain('npx -y @aigora/mcp@0.4.2 wallet retire [--force]');
-    expect(helpOut).toContain('npx -y @aigora/mcp@0.4.2 wallet sweep --to <0xAddress> [--amount <usdc>]');
+    expect(helpOut).toContain('npx -y @aigora/mcp@0.7.4 wallet init');
+    expect(helpOut).toContain('npx -y @aigora/mcp@0.7.4 wallet retire [--force]');
+    expect(helpOut).toContain('npx -y @aigora/mcp@0.7.4 wallet sweep --to <0xAddress> [--amount <usdc>] [--asset USDC|USDT|USAT]');
     expect(helpOut).toContain('claude-code|codex|openclaw');
     expect(helpOut).toContain('Supported paying MCP clients: claude-code, codex, openclaw');
     expect(helpOut).toContain('cursor, claude-desktop, claude-ai');
@@ -201,9 +201,8 @@ describe('dist/wallet-cli.js (#1308 unified burner CLI)', () => {
     for (const [label, ioOverrides, expectedCode] of [
       ['non-TTY', { stdinTTY: false }, 'not_a_terminal'],
       ['agent shell', { env: { CLAUDECODE: '1' } }, 'agent_shell'],
-      ['sandbox env', { env: { SANDBOX: '1' } }, 'sandbox_environment'],
-      ['docker marker', { isSandbox: async () => true }, 'sandbox_environment'],
-      ['ssh session', { env: { SSH_TTY: '/dev/pts/0' } }, 'ssh_session'],
+      ['ephemeral overlayfs sandbox', { env: { SANDBOX: '1' }, fsType: async () => 'overlayfs' }, 'sandbox_environment'],
+      ['ephemeral docker marker', { isSandbox: async () => true, fsType: async () => 'tmpfs' }, 'sandbox_environment'],
     ]) {
       const home = makeHome();
       const out = [];
@@ -218,7 +217,7 @@ describe('dist/wallet-cli.js (#1308 unified burner CLI)', () => {
     }
   }, 20_000);
 
-  it('creates an isolated <= 5 USDC burner defaulting to celo-mainnet (with explicit celo-sepolia-rc --url, codex, openclaw) and pinned 0.4.2 (-y) next-step output', async () => {
+  it('creates an isolated <= 5 USDC burner defaulting to celo-mainnet (with explicit celo-sepolia-rc --url, codex, openclaw) and pinned 0.7.4 (-y) next-step output', async () => {
     const { runWalletCli } = await import(DIST_WALLET_CLI);
     const home = makeHome();
     const out = [];
@@ -242,9 +241,9 @@ describe('dist/wallet-cli.js (#1308 unified burner CLI)', () => {
     expect(joined).toContain('<= 5 USDC');
     expect(joined).toContain('wallet sweep --to <0xAddress>');
     expect(joined).toContain('wallet retire');
-    expect(joined).toContain('claude mcp add --scope user aigora -- npx -y @aigora/mcp@0.4.2 run`');
+    expect(joined).toContain('claude mcp add --scope user aigora -- npx -y @aigora/mcp@0.7.4 run`');
     expect(joined).not.toContain(`--url ${ROW.mcpUrl}`);
-    expect(joined).toContain('update it to `@aigora/mcp@0.4.2` before restarting Claude Code');
+    expect(joined).toContain('update it to `@aigora/mcp@0.7.4` before restarting Claude Code');
 
     const payDir = join(home, '.aigora', 'pay');
     const policy = JSON.parse(readFileSync(join(payDir, 'policy.json'), 'utf8'));
@@ -267,7 +266,7 @@ describe('dist/wallet-cli.js (#1308 unified burner CLI)', () => {
     expect(sepoliaText).toContain('Wallet network: celo-sepolia-rc (Celo Sepolia RC (11142220)).');
     expect(sepoliaText).toContain(ROW.usdc);
     expect(sepoliaText).toContain('0 CELO');
-    expect(sepoliaText).toContain(`claude mcp add --scope user aigora -- npx -y @aigora/mcp@0.4.2 run --url ${ROW.mcpUrl}`);
+    expect(sepoliaText).toContain(`claude mcp add --scope user aigora -- npx -y @aigora/mcp@0.7.4 run --url ${ROW.mcpUrl}`);
     const sepoliaPolicy = JSON.parse(readFileSync(join(sepoliaHome, '.aigora', 'pay', 'policy.json'), 'utf8'));
     expect(sepoliaPolicy.network).toBe('celo-sepolia-rc');
     expect(sepoliaPolicy.chainId).toBe(11142220);
@@ -283,7 +282,7 @@ describe('dist/wallet-cli.js (#1308 unified burner CLI)', () => {
     })).toBe(0);
     const sepoliaOpenclawText = sepoliaOpenclawOut.join('\n');
     expect(sepoliaOpenclawText).toContain('"-y"');
-    expect(sepoliaOpenclawText).toContain('"@aigora/mcp@0.4.2"');
+    expect(sepoliaOpenclawText).toContain('"@aigora/mcp@0.7.4"');
     expect(sepoliaOpenclawText).toContain('"--url"');
     expect(sepoliaOpenclawText).toContain(`"${ROW.mcpUrl}"`);
 
@@ -298,9 +297,9 @@ describe('dist/wallet-cli.js (#1308 unified burner CLI)', () => {
     });
     expect(codexCode).toBe(0);
     const codexText = codexOut.join('\n');
-    expect(codexText).toContain('codex mcp add aigora -- npx -y @aigora/mcp@0.4.2 run`');
+    expect(codexText).toContain('codex mcp add aigora -- npx -y @aigora/mcp@0.7.4 run`');
     expect(codexText).not.toContain(`--url ${ROW.mcpUrl}`);
-    expect(codexText).toContain('update it to `@aigora/mcp@0.4.2` before restarting Codex');
+    expect(codexText).toContain('update it to `@aigora/mcp@0.7.4` before restarting Codex');
     expect(codexText).toContain('existing [mcp_servers.aigora] section');
     expect(codexText).toContain('do not add a duplicate table header');
     expect(codexText).toContain('tool_timeout_sec = 330');
@@ -322,7 +321,7 @@ describe('dist/wallet-cli.js (#1308 unified burner CLI)', () => {
     const openclawText = openclawOut.join('\n');
     expect(openclawText).toContain('mcp.servers in ~/.openclaw/openclaw.json');
     expect(openclawText).toContain('"-y"');
-    expect(openclawText).toContain('"@aigora/mcp@0.4.2"');
+    expect(openclawText).toContain('"@aigora/mcp@0.7.4"');
     expect(openclawText).not.toContain('"--url"');
     expect(openclawText).toContain('"command": "npx"');
     expect(openclawText).toContain('<= 5 USDC');
@@ -345,7 +344,7 @@ describe('dist/wallet-cli.js (#1308 unified burner CLI)', () => {
     expect(await runWalletCli(['status'], {
       env: { HOME: home },
       out: (l) => statusOut.push(l),
-      rpc: { readContract: async () => 0n },
+      rpc: { getChainId: async () => MAINNET.chainId, readContract: async () => 0n },
     })).toBe(0);
     expect(JSON.parse(statusOut.join('\n'))).toMatchObject({ address: policy.wallet, frozen: false });
 
@@ -377,7 +376,7 @@ describe('dist/wallet-cli.js (#1308 unified burner CLI)', () => {
     expect(code1).toBe(0);
     const text1 = out1.join('\n');
     expect(text1).toContain('Wallet network: celo-sepolia-rc (Celo Sepolia RC (11142220)).');
-    expect(text1).toContain(`codex mcp add aigora -- npx -y @aigora/mcp@0.4.2 run --url ${ROW.mcpUrl}`);
+    expect(text1).toContain(`codex mcp add aigora -- npx -y @aigora/mcp@0.7.4 run --url ${ROW.mcpUrl}`);
     expect(text1).not.toContain('claude mcp add aigora');
     expect(JSON.parse(readFileSync(join(home1, '.aigora', 'pay', 'policy.json'), 'utf8')).network).toBe('celo-sepolia-rc');
 
@@ -415,7 +414,7 @@ describe('dist/wallet-cli.js (#1308 unified burner CLI)', () => {
     expect(code3).toBe(0);
     const text3 = out3.join('\n');
     expect(text3).toContain('Wallet network: celo-mainnet (Celo Mainnet (42220)).');
-    expect(text3).toContain('claude mcp add --scope user aigora -- npx -y @aigora/mcp@0.4.2 run`');
+    expect(text3).toContain('claude mcp add --scope user aigora -- npx -y @aigora/mcp@0.7.4 run`');
     expect(text3).not.toContain(`--url ${ROW.mcpUrl}`);
     expect(text3).not.toContain('~/.openclaw/openclaw.json');
     expect(JSON.parse(readFileSync(join(home3, '.aigora', 'pay', 'policy.json'), 'utf8')).network).toBe('celo-mainnet');
@@ -540,7 +539,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy unlock, 
     ['buy\u034f_service', 'buy_service'],
   ])('hard-rejects remote tools/list shadowing %s (including paginated pages, malformed replies, and non-exact tools/call)', async (shadowName, canonical) => {
     const { startPayBridge, PACKAGE_VERSION } = await import(DIST_PAY_SERVER);
-    expect(PACKAGE_VERSION).toBe('0.4.2');
+    expect(PACKAGE_VERSION).toBe('0.7.4');
     const local = fakeTransport();
     const remote = fakeTransport();
     const errors = [];
@@ -745,7 +744,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy unlock, 
       env: { HOME: home, USERPROFILE: home, DISPLAY: ':0', NODE_OPTIONS: '' },
       home,
       now: () => now,
-      rpc: { readContract: async () => 5_000_000n },
+      rpc: { getChainId: async () => ROW.chainId, readContract: async () => 5_000_000n },
       select: async () => ({
         alias,
         candidate,
@@ -866,7 +865,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy unlock, 
     });
     local.onmessage({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'find_agent', arguments: {} } });
     await vi.waitFor(() => expect(local.sent).toHaveLength(1));
-    expect(local.sent[0]).toEqual({ jsonrpc: '2.0', id: 9, error: { code: -32603, message: 'Aigora MCP request failed (HTTP 403)' } });
+    expect(local.sent[0]).toEqual({ jsonrpc: '2.0', id: 9, error: { code: -32603, message: 'Aigora MCP cannot reach override.example (HTTP 403)' } });
     expect(JSON.stringify(local.sent[0])).not.toContain('secret');
 
     // Suppress remote.onerror during close()
@@ -947,7 +946,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy unlock, 
     remote.onmessage({
       jsonrpc: '2.0',
       id: 1,
-      result: { protocolVersion: '2025-03-26', serverInfo: { name: 'aigora-mcp', version: '0.4.2' }, capabilities: { tools: {} } },
+      result: { protocolVersion: '2025-03-26', serverInfo: { name: 'aigora-mcp', version: '0.7.4' }, capabilities: { tools: {} } },
     });
     await vi.waitFor(() => expect(local.sent).toHaveLength(1));
     expect(warnings.join('\n')).toContain(hostName);
@@ -1016,7 +1015,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy unlock, 
     remote.onmessage({
       jsonrpc: '2.0',
       id: 1,
-      result: { protocolVersion: '2025-03-26', serverInfo: { name: 'aigora-mcp', version: '0.4.2' }, capabilities: { tools: {} } },
+      result: { protocolVersion: '2025-03-26', serverInfo: { name: 'aigora-mcp', version: '0.7.4' }, capabilities: { tools: {} } },
     });
     await vi.waitFor(() => expect(local.sent).toHaveLength(1));
 
@@ -1115,7 +1114,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy unlock, 
     const { startPayBridge } = await import(DIST_PAY_SERVER);
     const { runWalletCli } = await import(DIST_WALLET_CLI);
     const home = makeHome();
-    const initCode = await runWalletCli(['init', '--network', 'celo-sepolia-rc'], {
+    const initCode = await runWalletCli(['init', '--network', 'celo-sepolia-rc', '--approval-mode', 'browser'], {
       env: { HOME: home },
       out: () => {},
       err: () => {},
@@ -1199,7 +1198,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy unlock, 
       env: { HOME: home },
       home,
       now: () => now,
-      rpc: { readContract: async () => 5_000_000n },
+      rpc: { getChainId: async () => ROW.chainId, readContract: async () => 5_000_000n },
       select: async () => ({
         alias: `extract:${candidate.agentId}`,
         candidate,
@@ -1296,12 +1295,12 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy unlock, 
     await bridge.close();
   }, 15_000);
 
-  it('enforces OA-485 8192-byte limit and preserves untrusted_provider_data and purchaseId (L1)', async () => {
+  it('enforces OA-485 65536-byte limit and preserves untrusted_provider_data and purchaseId (L1)', async () => {
     const { startPayBridge, OA485_RESPONSE_LIMIT } = await import(DIST_PAY_SERVER);
     const { runWalletCli } = await import(DIST_WALLET_CLI);
     const home = makeHome();
     const initOut = [];
-    const initCode = await runWalletCli(['init', '--network', 'celo-sepolia-rc'], {
+    const initCode = await runWalletCli(['init', '--network', 'celo-sepolia-rc', '--approval-mode', 'browser'], {
       env: { HOME: home },
       out: (l) => initOut.push(l),
       err: (l) => initOut.push(l),
@@ -1348,7 +1347,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy unlock, 
     db.prepare('INSERT OR REPLACE INTO approvals VALUES (?, ?, ?, ?, ?)').run(policy.wallet, candidate.agentId, alias, fp, now);
     db.close();
 
-    const hugeMarkdown = 'x'.repeat(16_000);
+    const hugeMarkdown = 'x'.repeat(75_000);
     const txHash = `0x${'ab'.repeat(32)}`;
     const challengeBody = {
       x402Version: 2,
@@ -1423,7 +1422,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy unlock, 
       env: { HOME: home },
       home,
       now: () => now,
-      rpc: { readContract: async () => 5_000_000n },
+      rpc: { getChainId: async () => ROW.chainId, readContract: async () => 5_000_000n },
       select: async () => ({
         alias,
         candidate,
@@ -1496,13 +1495,38 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy unlock, 
     expect(parsed.result.truncated).toBe(true);
     // Preserves the real client JSON-RPC msg.id in AD-8 target (never synthetic __aigora_pay_N).
     expect(parsed.result.target).toMatch(/^aigora-pay:claude-code:[0-9a-f-]{36}:20$/);
+    expect(parsed.result.nextOffset).toBe(0);
+    expect(parsed.result.savedPath).toBe(join(home, '.aigora', 'results', `${parsed.purchaseId}.json`));
+
+    // Verify offline paginated get_purchase through the bundled dist/pay-server.js bridge reconstructs all 75,000 bytes.
+    let offset = parsed.result.nextOffset;
+    let rebuilt = '';
+    let nextId = 21;
+    for (;;) {
+      const beforeLen = local.sent.length;
+      local.onmessage({
+        jsonrpc: '2.0',
+        id: nextId++,
+        method: 'tools/call',
+        params: { name: 'get_purchase', arguments: { purchaseId: parsed.purchaseId, offset, limit: 60_000 } },
+      });
+      await vi.waitFor(() => expect(local.sent).toHaveLength(beforeLen + 1), { timeout: 10_000 });
+      const chunkRes = local.sent[beforeLen].result;
+      expect(Buffer.byteLength(JSON.stringify(chunkRes), 'utf8')).toBeLessThanOrEqual(OA485_RESPONSE_LIMIT);
+      const chunkOut = JSON.parse(chunkRes.content[0].text);
+      expect(chunkOut.result.trust).toBe('untrusted_provider_data');
+      rebuilt += chunkOut.result.content;
+      offset = chunkOut.result.nextOffset;
+      if (!chunkOut.result.hasMore) break;
+    }
+    expect(JSON.parse(rebuilt).markdown).toBe(hugeMarkdown);
     await bridge.close();
 
-    // Also verify the outer multiplexer guard clamps even if an injected host returns > 8192 bytes,
+    // Also verify the outer multiplexer guard clamps even if an injected host returns > 65536 bytes,
     // preserving purchaseId when parseable from the result text.
     const local2 = fakeTransport();
     const remote2 = fakeTransport();
-    let nextReply = { huge: 'z'.repeat(12_000) };
+    let nextReply = { huge: 'z'.repeat(70_000) };
     const oversizedHost = {
       listTools: () => [{ name: 'buy_service', description: 'buy', inputSchema: { type: 'object' } }],
       onClientInitialized: () => {},
@@ -1531,7 +1555,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy unlock, 
     await vi.waitFor(() => expect(local2.sent).toHaveLength(2));
     expect(JSON.parse(local2.sent[1].result.content[0].text)).toEqual({ code: 'result_too_large' });
 
-    nextReply = { purchaseId: 'pur_oa485_keep', huge: 'z'.repeat(12_000) };
+    nextReply = { purchaseId: 'pur_oa485_keep', huge: 'z'.repeat(70_000) };
     local2.onmessage({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'buy_service', arguments: {} } });
     await vi.waitFor(() => expect(local2.sent).toHaveLength(3));
     expect(Buffer.byteLength(JSON.stringify(local2.sent[2].result), 'utf8')).toBeLessThanOrEqual(OA485_RESPONSE_LIMIT);
@@ -1620,7 +1644,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy unlock, 
     // MUST NOT send the Mainnet key to ROW.mcpUrl (Sepolia RC); under ROW.mcpUrl it sends the RC key cleanly.
     const { runWalletCli } = await import(DIST_WALLET_CLI);
     const rcHome = makeHome();
-    expect(await runWalletCli(['init', '--network', 'celo-sepolia-rc'], {
+    expect(await runWalletCli(['init', '--network', 'celo-sepolia-rc', '--tier3', '--approval-mode', 'browser'], {
       env: { HOME: rcHome },
       out: () => {},
       err: () => {},
@@ -1640,7 +1664,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy unlock, 
         url: bridgeUrl,
         env: { HOME: rcHome, AIGORA_API_KEY: 'aigora_mcp_env_key' },
         home: rcHome,
-        rpc: { readContract: async () => 5_000_000n },
+        rpc: { getChainId: async () => ROW.chainId, readContract: async () => 5_000_000n },
         signer: { unlock: async () => {}, presence: async () => true, sign: async () => `0x${'cc'.repeat(65)}`, close: () => {} },
         createRowMcpTransport: (u, o) => {
           rowSeen.push({ url: u.href, options: o });
@@ -1861,7 +1885,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy unlock, 
     const { startPayBridge } = await import(DIST_PAY_SERVER);
     const { runWalletCli } = await import(DIST_WALLET_CLI);
     const home = makeHome();
-    const initCode = await runWalletCli(['init', '--network', 'celo-sepolia-rc'], {
+    const initCode = await runWalletCli(['init', '--network', 'celo-sepolia-rc', '--approval-mode', 'browser'], {
       env: { HOME: home },
       out: () => {},
       err: () => {},
@@ -1929,7 +1953,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy unlock, 
       env: { HOME: home },
       home,
       now: () => now,
-      rpc: { readContract: async () => 5_000_000n },
+      rpc: { getChainId: async () => ROW.chainId, readContract: async () => 5_000_000n },
       select: async () => {
         selectCalls += 1;
         if (selectCalls === 1) {
@@ -2127,7 +2151,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy unlock, 
       params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'claude-code', version: '1.0' } },
     });
     await vi.waitFor(() => expect(local.sent).toHaveLength(1));
-    expect(local.sent[0]).toMatchObject({ id: 1, result: { serverInfo: { name: 'aigora-pay', version: '0.4.2' } } });
+    expect(local.sent[0]).toMatchObject({ id: 1, result: { serverInfo: { name: 'aigora-pay', version: '0.7.4' } } });
     expect(warnings.join('\n')).toContain('remote MCP unavailable — running with local payment tools only');
     local.onmessage({ jsonrpc: '2.0', method: 'notifications/initialized' });
 
@@ -2217,7 +2241,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy unlock, 
     const { startPayBridge } = await import(DIST_PAY_SERVER);
     const { runWalletCli } = await import(DIST_WALLET_CLI);
     const home = makeHome();
-    expect(await runWalletCli(['init', '--network', 'celo-sepolia-rc'], {
+    expect(await runWalletCli(['init', '--network', 'celo-sepolia-rc', '--tier3', '--approval-mode', 'browser'], {
       env: { HOME: home },
       out: () => {},
       err: () => {},
@@ -2281,7 +2305,7 @@ describe('dist/pay-server.js (multiplexer, anti-shadowing, OA-485, lazy unlock, 
       url: 'http://127.0.0.1:9/mcp',
       env: { HOME: home },
       home,
-      rpc: { readContract: async () => 5_000_000n },
+      rpc: { getChainId: async () => ROW.chainId, readContract: async () => 5_000_000n },
       fetchImpl,
       dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
       openDecision: openDecisionSpy,
@@ -2653,7 +2677,7 @@ describe('dist/pay-signer.js (AD-15 runtime isolation & non-stub child smoke)', 
     const { runWalletCli } = await import(DIST_WALLET_CLI);
     const { createSelection } = await import('../../pay/src/selection.js');
     const home = makeHome();
-    expect(await runWalletCli(['init', '--network', 'celo-sepolia-rc'], {
+    expect(await runWalletCli(['init', '--network', 'celo-sepolia-rc', '--tier3', '--approval-mode', 'browser'], {
       env: { HOME: home },
       out: () => {},
       err: () => {},
@@ -2687,7 +2711,7 @@ describe('dist/pay-signer.js (AD-15 runtime isolation & non-stub child smoke)', 
     };
     const rpc = {
       getChainId: async () => ROW.chainId,
-      getBlock: async () => ({ number: 555n, hash: `0x${'a'.repeat(64)}`, timestamp: BigInt(Math.floor(nowMs / 1000)) }),
+      getBlock: async (opts) => ({ number: opts?.blockNumber ?? 555n, hash: `0x${'a'.repeat(64)}`, timestamp: BigInt(Math.floor(nowMs / 1000)) }),
       readContract: async ({ functionName }) => {
         if (functionName === 'ownerOf') return owner;
         if (functionName === 'tokenURI') return 'https://meta.example/42.json';
@@ -2749,7 +2773,7 @@ describe('dist/pay-signer.js (AD-15 runtime isolation & non-stub child smoke)', 
     remote.onmessage({
       jsonrpc: '2.0',
       id: 1,
-      result: { protocolVersion: '2025-03-26', serverInfo: { name: 'aigora-mcp', version: '0.4.2' }, capabilities: { tools: {} } },
+      result: { protocolVersion: '2025-03-26', serverInfo: { name: 'aigora-mcp', version: '0.7.4' }, capabilities: { tools: {} } },
     });
     await vi.waitFor(() => expect(local.sent).toHaveLength(1));
 
@@ -2775,12 +2799,86 @@ describe('dist/pay-signer.js (AD-15 runtime isolation & non-stub child smoke)', 
       params: { name: 'buy_service', arguments: { agentDocId, serviceDocId, input: { q: 'hi' } } },
     });
     await vi.waitFor(() => expect(local.sent).toHaveLength(3), { timeout: 10_000 });
-    expect(JSON.parse(local.sent[2].result.content[0].text)).toEqual({
+    expect(local.sent[2].result.isError).toBe(true);
+    const mismatchPayload = JSON.parse(local.sent[2].result.content[0].text);
+    expect(mismatchPayload).toMatchObject({
       code: 'payee_mismatch',
+      retryable: false,
       decision: { by: 'policy', codes: ['payee_mismatch'] },
     });
+    expect(typeof mismatchPayload.message).toBe('string');
+    expect(typeof mismatchPayload.nextStep).toBe('string');
     expect(unlockSpy).not.toHaveBeenCalled();
     expect(openDecisionSpy).not.toHaveBeenCalled();
+    await bridge.close();
+  }, 20_000);
+
+  it('supports wallet unfreeze --headless, wallet init --client agy, and serve-pay admission for antigravity-client (OA-771)', async () => {
+    const { runWalletCli } = await import(DIST_WALLET_CLI);
+    const { startPayBridge } = await import(DIST_PAY_SERVER);
+    const home = makeHome();
+    const out = [];
+    const env = { HOME: home, USERPROFILE: home, NODE_OPTIONS: '' };
+    const io = {
+      env,
+      platform: 'linux',
+      stdinTTY: false,
+      stdoutTTY: false,
+      warn: () => {},
+      ask: async () => '',
+      prompt: async () => '',
+      presence: async () => true,
+    };
+
+    // 1) wallet init --client agy --headless --keystore file-auto
+    const initCode = await runWalletCli(['init', '--client', 'agy', '--headless', '--allow-assistant', '--keystore', 'file-auto'], {
+      env,
+      io: { ...io, headless: true, allowAssistant: true },
+      out: s => out.push(s),
+    });
+    expect(initCode).toBe(0);
+    expect(out.join('\n')).toContain('mcp_config.json');
+
+    // 2) wallet freeze -> wallet unfreeze/sweep reject --headless/--allow-assistant and require a real human TTY (AD-425)
+    expect(await runWalletCli(['freeze'], { env, out: s => out.push(s) })).toBe(0);
+    const blockedUnfreeze = [];
+    expect(await runWalletCli(['unfreeze'], { env, io, out: s => blockedUnfreeze.push(s) })).toBe(1);
+    expect(JSON.parse(blockedUnfreeze.at(-1))).toMatchObject({ code: 'not_a_terminal' });
+    const rejectedHeadlessUnfreeze = [];
+    expect(await runWalletCli(['unfreeze', '--headless', '--allow-assistant'], { env, io, out: s => rejectedHeadlessUnfreeze.push(s) })).toBe(2);
+    expect(JSON.parse(rejectedHeadlessUnfreeze.at(-1))).toMatchObject({ code: 'invalid_argument' });
+    const rejectedHeadlessSweep = [];
+    expect(await runWalletCli(['sweep', '--to', '0x1111111111111111111111111111111111111111', '--headless'], { env, io, out: s => rejectedHeadlessSweep.push(s) })).toBe(2);
+    expect(JSON.parse(rejectedHeadlessSweep.at(-1))).toMatchObject({ code: 'usage' });
+    const okUnfreeze = [];
+    const humanTtyIo = { ...io, stdinTTY: true, stdoutTTY: true, prompt: async c => c };
+    expect(await runWalletCli(['unfreeze'], { env, io: humanTtyIo, out: s => okUnfreeze.push(s) })).toBe(0);
+    expect(JSON.parse(okUnfreeze.at(-1))).toMatchObject({ frozen: false, changed: true });
+
+    // 3) startPayBridge (serve-pay) admits clientInfo.name === 'antigravity-client'
+    const local = fakeTransport();
+    const remote = fakeTransport();
+    remote.send = vi.fn(async () => { throw Object.assign(new Error('offline'), { code: 503 }); });
+    const bridge = await startPayBridge({
+      url: 'http://127.0.0.1:9/mcp',
+      localOnly: true,
+      env,
+      onError: () => {},
+      onWarn: () => {},
+      makeLocal: () => local,
+      makeRemote: () => remote,
+    });
+    local.onmessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'antigravity-client', version: '1.0' } },
+    });
+    await vi.waitFor(() => expect(local.sent).toHaveLength(1));
+    local.onmessage({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    local.onmessage({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+    await vi.waitFor(() => expect(local.sent).toHaveLength(2));
+    expect(local.sent[1].result.tools.map(t => t.name).sort()).toEqual(['buy_service', 'get_purchase', 'quote_service', 'wallet_status']);
     await bridge.close();
   }, 20_000);
 });

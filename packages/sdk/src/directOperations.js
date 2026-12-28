@@ -18,6 +18,27 @@ export const EXCERPT_FIELDS = Object.freeze({
   site_brief: Object.freeze(['result']),
   celo: Object.freeze(['explanation']),
 });
+/** Field allowlist per reviewed direct operation, shared between `directContinuation` and `packages/pay`. */
+export const DIRECT_RESULT_FIELDS = Object.freeze({
+  extract: Object.freeze(['url', 'final_url', 'title', 'markdown', 'fetched_at', 'truncated', 'status_code', 'engine']),
+  extract_json: Object.freeze(['result', 'sources', 'evidence', 'warnings', 'provider', 'usage']),
+  x_search: Object.freeze(['items', 'fetched_at', 'cache_age_seconds', 'missing_fields']),
+  x_user_posts: Object.freeze(['items', 'fetched_at', 'cache_age_seconds', 'missing_fields']),
+  tube_summary: Object.freeze(['video', 'source_language', 'language', 'summary', 'key_points', 'evidence', 'limitations', 'source_hash', 'provider', 'fetched_at']),
+  site_brief: Object.freeze(['result', 'sources', 'evidence', 'missing', 'partial', 'unavailable_pages', 'warnings', 'fetched_at']),
+  celo: Object.freeze(['network', 'tx_hash', 'status', 'from', 'to', 'value_atomic', 'block', 'finality', 'decoded_call', 'token_transfers', 'transfer_coverage', 'fee', 'failure', 'sources', 'warnings', 'explanation', 'observed_at']),
+});
+/** Pure field-allowlist projection of a reviewed direct operation result (zero secret/authority fields). */
+export function projectDirectResult(operation, version, rawResult) {
+  if (typeof operation !== 'string' || !Object.hasOwn(DIRECT_RESULT_FIELDS, operation)) fail('invalid_response');
+  const source = directData(rawResult, 1024 * 1024, 24);
+  if (!source || typeof source !== 'object' || Array.isArray(source)) fail('invalid_response');
+  // Keep v2's provider authority before potentially truncated content. Legacy projections retain their original fields.
+  const fields = operation === 'extract' && version === '2'
+    ? ['source_authority', 'engine', ...DIRECT_RESULT_FIELDS.extract]
+    : DIRECT_RESULT_FIELDS[operation];
+  return Object.fromEntries(fields.filter(key => Object.hasOwn(source, key)).map(key => [key, source[key]]));
+}
 /** Split a parsed reviewed-operation payload into immutable `qualifiers` and a bulk `excerptSource` string.
  * Shared by `directContinuation.resultProjection` and `packages/pay` OA-485 envelope clamping. */
 export function splitExcerptQualifiers(operation, parsed) {

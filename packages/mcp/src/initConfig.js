@@ -12,6 +12,8 @@ const PINNED_PACKAGE_ARG = /^@aigora\/mcp@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+
 const HTTP_ENTRY_TYPES = new Set(['http', 'sse', 'streamable-http', 'streamablehttp']);
 const PINNED_DEFAULT_PACKAGE = `@aigora/mcp@${pkg.version}`;
 
+export const packageArgument = arg => arg.startsWith('--package=') ? arg.slice('--package='.length) : arg;
+
 /** Return true when a local burner wallet setup exists under `~/.aigora/pay`. */
 export function hasLocalWallet(env = process.env) {
   const home = env?.HOME || env?.USERPROFILE || homedir();
@@ -72,7 +74,7 @@ function extractPreservedArgs(args, configPath) {
       sawRun = true;
       continue;
     }
-    const pkgCandidate = arg.startsWith('--package=') ? arg.slice('--package='.length) : arg;
+    const pkgCandidate = packageArgument(arg);
     if (pinnedPackage === null && PINNED_PACKAGE_ARG.test(pkgCandidate)) {
       pinnedPackage = pkgCandidate;
       continue;
@@ -131,6 +133,7 @@ export async function restrictToOwnerOnWindows(path, env, exec = promisify(execF
 async function readJson(path) {
   try {
     const raw = await readFile(path, 'utf8');
+    if (!raw.trim()) return {};
     const parsed = JSON.parse(raw);
     if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') throw new Error('config root must be an object');
     return parsed;
@@ -163,7 +166,7 @@ export async function installClientConfig(client, opts = {}) {
     throw new Error(`Refusing to replace non-object aigora in ${target.path}`);
   }
   const existingType = typeof existing?.type === 'string' ? existing.type.trim().toLowerCase() : '';
-  if (existing && (existing.url !== undefined || HTTP_ENTRY_TYPES.has(existingType))) {
+  if (existing && (existing.url !== undefined || existing.serverUrl !== undefined || HTTP_ENTRY_TYPES.has(existingType))) {
     throw new Error(
       `Refusing to overwrite existing hosted HTTP/SSE aigora entry in ${target.path}. Remove or disable it manually before switching to the stdio bridge.`,
     );

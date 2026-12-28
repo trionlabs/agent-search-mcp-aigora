@@ -15,6 +15,80 @@ const isUint256Decimal = value => typeof value === 'string' && /^(0|[1-9]\d{0,77
 const isSha256Hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const isBlockHash = value => typeof value === 'string' && /^0x[\da-f]{64}$/i.test(value) && !/^0x0{64}$/i.test(value);
 const ALLOWED_TIER2_TRANSPORTS = new Set(['web', 'rest', 'x402', 'http', 'https', '']);
+const GENERIC_PROTOCOL_TITLES = new Set(['web', 'rest', 'x402', 'http', 'https', 'mcp', 'a2a']);
+const SELF_REGISTRY_ABI = [
+  { type: 'function', name: 'ownerOf', stateMutability: 'view', inputs: [{ name: 'tokenId', type: 'uint256' }], outputs: [{ name: '', type: 'address' }] },
+  { type: 'function', name: 'hasHumanProof', stateMutability: 'view', inputs: [{ name: 'agentId', type: 'uint256' }], outputs: [{ name: '', type: 'bool' }] },
+  { type: 'function', name: 'isProofFresh', stateMutability: 'view', inputs: [{ name: 'agentId', type: 'uint256' }], outputs: [{ name: '', type: 'bool' }] },
+  { type: 'function', name: 'getProofProvider', stateMutability: 'view', inputs: [{ name: 'agentId', type: 'uint256' }], outputs: [{ name: '', type: 'address' }] },
+  { type: 'function', name: 'selfProofProvider', stateMutability: 'view', inputs: [], outputs: [{ name: '', type: 'address' }] },
+];
+async function defaultVerifySelfAgentOnChain({ rpc, row, selfAgentId, expectedOwner, signal }) {
+  if (!isNonZeroAddress(row?.selfRegistry) || !isNonZeroAddress(expectedOwner) || !isUint256Decimal(String(selfAgentId ?? '')) || typeof rpc?.readContract !== 'function') {
+    return false;
+  }
+  try {
+    const id = BigInt(String(selfAgentId));
+    const call = (functionName, args = []) => rpc.readContract({
+      address: row.selfRegistry,
+      abi: SELF_REGISTRY_ABI,
+      functionName,
+      args,
+      ...(signal ? { signal } : {}),
+    });
+    const [owner, hasProof, fresh, proofProvider, selfProvider] = await Promise.all([
+      call('ownerOf', [id]),
+      call('hasHumanProof', [id]),
+      call('isProofFresh', [id]),
+      call('getProofProvider', [id]),
+      call('selfProofProvider'),
+    ]);
+    return hasProof === true
+      && fresh === true
+      && equalAddress(owner, expectedOwner)
+      && equalAddress(proofProvider, selfProvider);
+  } catch {
+    return false;
+  }
+}
+const RECONNECTABLE_SOCKET_CODES = new Set([
+  'ECONNRESET',
+  'EPIPE',
+  'ETIMEDOUT',
+  'UND_ERR_SOCKET',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+]);
+
+function baseServiceName(service, agentName, fallbackId) {
+  for (const candidate of [service?.title, service?.name]) {
+    if (typeof candidate !== 'string') continue;
+    const trimmed = candidate.trim();
+    if (trimmed && !GENERIC_PROTOCOL_TITLES.has(trimmed.toLowerCase())) {
+      return sanitizeDisplayText(trimmed, 120);
+    }
+  }
+  if (agentName) return sanitizeDisplayText(agentName, 120);
+  return sanitizeDisplayText(service?.title || service?.name || service?.id || fallbackId, 120);
+}
+
+function meaningfulServiceName(service, profile, serviceUrl, fallbackId) {
+  const agentName = typeof profile?.name === 'string' ? profile.name.trim() : '';
+  const base = baseServiceName(service, agentName, fallbackId);
+  const siblings = Array.isArray(profile?.services) ? profile.services : [];
+  if (siblings.length > 1) {
+    const baseLower = base.toLowerCase();
+    const hasCollision = siblings.filter(sibling => baseServiceName(sibling, agentName, sibling?.service_doc_id || '').toLowerCase() === baseLower).length > 1;
+    const pathname = pathOf(serviceUrl);
+    if (hasCollision && pathname && pathname !== '/' && pathname.length <= 48) {
+      const suffix = ` (${sanitizeDisplayText(pathname, 48)})`;
+      const maxBase = Math.max(1, 120 - suffix.length);
+      return sanitizeDisplayText(`${sanitizeDisplayText(base, maxBase)}${suffix}`, 120);
+    }
+  }
+  return base;
+}
 
 function parseCatalogIdentity(agentDocId, row) {
   if (typeof agentDocId !== 'string' || agentDocId.length > 160 || !row || !isNonZeroAddress(row.identityRegistry)) return null;
@@ -82,11 +156,23 @@ export function apiKeyForRow(row, rawApiKey, rawMcpUrl = undefined) {
 
 function isReconnectableMcpError(error) {
   if (!error) return false;
-  if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') return false;
-  const code = Number(error?.code ?? error?.status ?? error?.statusCode);
-  if (code === 404 || code === 410 || code === -32000) return true;
-  const msg = String(error?.message ?? '');
-  return /\b404\b|session|not connected|connection closed|transport closed|ECONNRESET|EPIPE/i.test(msg);
+  const seen = new Set();
+  let cur = error;
+  let reconnectable = false;
+  for (let depth = 0; depth < 5 && cur && typeof cur === 'object' && !seen.has(cur); depth += 1) {
+    seen.add(cur);
+    if (cur.name === 'AbortError' || cur.code === 'ABORT_ERR') return false;
+    const numCode = Number(cur.code ?? cur.status ?? cur.statusCode);
+    if (numCode === 404 || numCode === 410 || numCode === -32000) {
+      reconnectable = true;
+    } else if (typeof cur.code === 'string' && RECONNECTABLE_SOCKET_CODES.has(cur.code)) {
+      reconnectable = true;
+    } else if (/\b404\b|session|not connected|connection closed|transport closed|ECONNRESET|EPIPE|UND_ERR_SOCKET|other side closed|socket hang up/i.test(String(cur.message ?? ''))) {
+      reconnectable = true;
+    }
+    cur = cur.cause;
+  }
+  return reconnectable;
 }
 
 /** The row's discovery MCP, connected on first use (`get_agent_profile` only).
@@ -163,14 +249,16 @@ export function rowMcp(
   return {
     async callTool(params, schema, options) {
       if (closed) throw new Error('mcp_closed');
-      let pending = connectClient();
-      let client = await raceAbort(pending, options?.signal);
+      let pending = null;
+      let client = null;
       try {
+        pending = connectClient();
+        client = await raceAbort(pending, options?.signal);
         return await client.callTool(params, schema, options);
       } catch (error) {
         if (closed || options?.signal?.aborted) throw error;
         if (!isReconnectableMcpError(error)) throw error;
-        resetIfCurrent(pending, client);
+        if (pending) resetIfCurrent(pending, client);
         pending = connectClient();
         client = await raceAbort(pending, options?.signal);
         return client.callTool(params, schema, options);
@@ -207,9 +295,10 @@ async function getAgentProfile(mcp, agentDocId, signal) {
 /** Trusted selection (Story 4.2) over host adapters: the row MCP client, a read-only row RPC client
  * and the SDK document reader. Resolves `{agentDocId, serviceDocId}` into the per-call
  * `{alias, candidate, listedPriceAtomic}`, or `{code}`. Provider qualification is decide()'s S9.
- * @param {{ row?: import('./chain.js').NetworkRow, mcp: any, rpc: any, readPublicDocument: any, profiles?: any[], liveCatalog?: boolean, now?: () => number }} opts */
-export function createSelection({ row = ROW, mcp, rpc, readPublicDocument, profiles = PROFILES, liveCatalog = false, now = Date.now }) {
+ * @param {{ row?: import('./chain.js').NetworkRow, mcp: any, rpc: any, readPublicDocument: any, profiles?: any[], liveCatalog?: boolean, now?: () => number, verifySelfAgentOnChain?: Function }} opts */
+export function createSelection({ row = ROW, mcp, rpc, readPublicDocument, profiles = PROFILES, liveCatalog = false, now = Date.now, verifySelfAgentOnChain = undefined }) {
   const readRegistration = registrationReader(rpc, now, row);
+  const verifySelf = typeof verifySelfAgentOnChain === 'function' ? verifySelfAgentOnChain : defaultVerifySelfAgentOnChain;
   /** @param {{ agentDocId: string, serviceDocId: string }} reference @param {{ signal?: AbortSignal }} [opts] */
   async function select(reference, opts = undefined) {
     /** @type {any} */
@@ -294,6 +383,8 @@ export function createSelection({ row = ROW, mcp, rpc, readPublicDocument, profi
     return {
       alias: alias(resolved.serviceKey, reference.agentDocId),
       candidate: resolved.binding,
+      ...(resolved.acceptedAssets ? { acceptedAssets: resolved.acceptedAssets } : {}),
+      inputSchema: resolved.inputSchema,
       listedPriceAtomic: listedPriceAtomic(service?.price_usdc),
       seller,
       selfAgent,
@@ -314,7 +405,8 @@ export function createSelection({ row = ROW, mcp, rpc, readPublicDocument, profi
    * validates `agentDocId` against `row.chainId`/`row.identityRegistry`, rejects `metadata.dirty === true`,
    * reads single-block on-chain `ownerOf`/`tokenURI`/`getAgentWallet` via Forno `rpc`, verifies cached
    * `owner`/`agent_wallet` and on-chain `tokenURI` metadata (`active !== false` + `service.url` presence),
-   * and returns `{ ..., registration, expectedPayee: reg.agentWallet ?? reg.owner }` or fail-closed `{ code }`.
+   * requires non-zero `reg.agentWallet` strictly (never falling back to `reg.owner`), and verifies Self Agent ID
+   * live on-chain against `row.selfRegistry`.
    */
   select.lookupService = async (reference, opts = undefined) => {
     if (!reference || typeof reference.serviceDocId !== 'string' || !reference.serviceDocId || reference.serviceDocId.length > 256) {
@@ -408,17 +500,26 @@ export function createSelection({ row = ROW, mcp, rpc, readPublicDocument, profi
     if (!matchedAllowedTransport) return { code: 'stale' };
     if (now() - reg.observedAt > 30_000) return { code: 'selection_unavailable' };
 
-    const expectedPayee = (reg.agentWallet ?? reg.owner).toLowerCase();
+    const hasAgentWallet = isNonZeroAddress(reg.agentWallet);
+    const expectedPayee = hasAgentWallet ? reg.agentWallet.toLowerCase() : undefined;
+    const payeeAssociation = hasAgentWallet ? 'registered_agent_wallet' : 'payee_not_set';
     const registration = {
       agentId: canonical.agentId,
       owner: reg.owner.toLowerCase(),
-      agentWallet: reg.agentWallet ? reg.agentWallet.toLowerCase() : null,
+      agentWallet: hasAgentWallet ? reg.agentWallet.toLowerCase() : null,
       tokenURI: reg.tokenURI,
       blockNumber: reg.blockNumber,
       blockHash: reg.blockHash,
       observedAt: reg.observedAt,
     };
     const identity = profile.self_agent_identity;
+    const selfId = identity?.self_agent_id != null && isUint256Decimal(String(identity.self_agent_id))
+      ? String(identity.self_agent_id)
+      : null;
+    const registryListed = !!row.selfRegistry && String(identity?.registry ?? '').toLowerCase() === row.selfRegistry.toLowerCase();
+    const idVerified = selfId && registryListed
+      ? (await verifySelf({ rpc, row, selfAgentId: selfId, expectedOwner: reg.owner, signal: opts?.signal }).catch(() => false)) === true
+      : false;
     const hasServiceMethod = service.method !== undefined && service.method !== null
       && (typeof service.method !== 'string' || service.method.trim().length > 0);
     return {
@@ -427,15 +528,16 @@ export function createSelection({ row = ROW, mcp, rpc, readPublicDocument, profi
       url: serviceUrl,
       method: hasServiceMethod ? service.method : matchedEntry?.method,
       sellerName: sanitizeDisplayText(profile.name, 120) || sanitizeDisplayText(reference.agentDocId, 120),
-      serviceName: sanitizeDisplayText(service.title || service.name || service.id || reference.serviceDocId, 120),
+      serviceName: meaningfulServiceName(service, profile, serviceUrl, reference.serviceDocId),
       listedPriceAtomic: listedPriceAtomic(service.price_usdc),
       selfAgent: {
-        id: typeof identity?.self_agent_id === 'string' ? identity.self_agent_id : null,
-        idVerified: identity?.verified === true && typeof identity?.self_agent_id === 'string',
-        registryListed: !!row.selfRegistry && String(identity?.registry ?? '').toLowerCase() === row.selfRegistry.toLowerCase(),
+        id: selfId,
+        idVerified,
+        registryListed,
       },
       registration,
       expectedPayee,
+      payeeAssociation,
     };
   };
   select.close = () => mcp?.close?.();
@@ -443,13 +545,15 @@ export function createSelection({ row = ROW, mcp, rpc, readPublicDocument, profi
 }
 
 /** Deepened per-call selection session owning the 15 s intra-call TTL cache and mandatory live pre-sign revalidation.
- * @param {{ select: Function, row: import('./chain.js').NetworkRow, reference: { agentDocId: string, serviceDocId: string }, initial: any, now?: () => number, ttlMs?: number }} opts */
-export function createSelectionSession({ select, row, reference, initial, now = Date.now, ttlMs = 15_000 }) {
+ * @param {{ select: Function, row: import('./chain.js').NetworkRow, reference: { agentDocId: string, serviceDocId: string }, initial: any, preferredAsset?: string, now?: () => number, ttlMs?: number }} opts */
+export function createSelectionSession({ select, row, reference, initial, preferredAsset = undefined, now = Date.now, ttlMs = 15_000 }) {
   const state = {
     reference,
     row,
     alias: initial.alias,
     candidate: initial.candidate,
+    ...(initial.acceptedAssets ? { acceptedAssets: initial.acceptedAssets } : {}),
+    ...(preferredAsset ? { preferredAsset } : {}),
     listedPriceAtomic: initial.listedPriceAtomic,
     seller: initial.seller,
     selfAgent: initial.selfAgent,
@@ -492,12 +596,22 @@ export const revalidator = (select, context) => async (opts = undefined) => {
   if (fresh.listedPriceAtomic !== fresh.candidate.amount) throw new Error('selection_unavailable');
   if (context.row?.selfRegistry && !(fresh.selfAgent?.idVerified === true && fresh.selfAgent.registryListed === true
     && fresh.selfAgent.id === context.selfAgent?.id)) throw new Error('selection_unavailable');
+  let candidate = fresh.candidate;
+  if (context.preferredAsset) {
+    const wanted = String(context.preferredAsset).toLowerCase();
+    const offered = Array.isArray(fresh.acceptedAssets)
+      ? fresh.acceptedAssets.some(a => String(a.asset).toLowerCase() === wanted)
+      : String(fresh.candidate.asset ?? '').toLowerCase() === wanted;
+    if (!offered) throw new Error('selection_unavailable');
+    candidate = { ...fresh.candidate, asset: context.preferredAsset };
+  }
   Object.assign(context, {
-    candidate: fresh.candidate,
+    candidate,
+    ...(fresh.acceptedAssets ? { acceptedAssets: fresh.acceptedAssets } : {}),
     listedPriceAtomic: fresh.listedPriceAtomic,
     seller: fresh.seller,
     selfAgent: fresh.selfAgent,
     ...(fresh.catalogAdmitted !== undefined ? { catalogAdmitted: fresh.catalogAdmitted, catalogPin: fresh.catalogPin } : {}),
   });
-  return { binding: fresh.candidate };
+  return { binding: candidate };
 };

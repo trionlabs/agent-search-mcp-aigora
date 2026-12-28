@@ -36,6 +36,7 @@ const BUNDLED_PACKAGES = [
   'fast-uri',
   'isows',
   'json-schema-traverse',
+  'jsonc-parser',
   'ox',
   'pkce-challenge',
   'viem',
@@ -100,7 +101,9 @@ const singleNodeModulesPlugin = {
         || args.path.startsWith('@x402/');
       if (!reroot && !maybePure) return null;
       const resolveDir = reroot ? PACKAGE_ROOT : args.resolveDir;
-      const result = await buildApi.resolve(args.path, {
+      // The UMD build uses runtime-relative require() which cannot survive a single-file bundle.
+      const source = args.path === 'jsonc-parser' ? 'jsonc-parser/lib/esm/main.js' : args.path;
+      const result = await buildApi.resolve(source, {
         resolveDir,
         kind: args.kind,
         pluginData: { fromSingleRoot: true },

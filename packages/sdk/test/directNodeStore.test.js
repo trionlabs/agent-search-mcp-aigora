@@ -943,4 +943,30 @@ describe('Node durable purchase store', () => {
       if (prevSystemRoot === undefined) delete process.env.SystemRoot; else process.env.SystemRoot = prevSystemRoot;
     }
   });
+
+  it('allows bounded metadata overhead above 1 MiB for purchase records while capping intents at 1 MiB', async () => {
+    const { store } = await fixture();
+    const nearOneMibResult = { markdown: 'x'.repeat(1024 * 1024 - 512) };
+    const largePurchase = {
+      ...record('near-1mib'),
+      state: 'delivered',
+      payment: 'finalized',
+      metadata: 'm'.repeat(8192),
+      result: nearOneMibResult,
+    };
+    expect(Buffer.byteLength(JSON.stringify(largePurchase), 'utf8')).toBeGreaterThan(1024 * 1024);
+    await store.storage.put(largePurchase);
+    const loaded = await store.storage.get(ownerA, 'near-1mib');
+    expect(loaded.result.markdown.length).toBe(nearOneMibResult.markdown.length);
+
+    // Intents remain strictly capped at 1 MiB, and purchase records above 1 MiB + 128 KiB still fail closed.
+    await expect(store.compareAndSwapIntent(ownerA, 'oversized-intent', null, {
+      purchaseId: 'p1',
+      pad: 'z'.repeat(1024 * 1024),
+    })).rejects.toMatchObject({ code: 'storage_value_invalid' });
+    await expect(store.storage.put({
+      ...record('too-large-purchase'),
+      result: { markdown: 'x'.repeat(1024 * 1024 + 140 * 1024) },
+    })).rejects.toMatchObject({ code: 'storage_value_invalid' });
+  });
 });

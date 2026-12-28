@@ -1,11 +1,12 @@
 // The signer process (spine AD-15): the only code that reads the key, through keychain.js, and only to
-// sign an x402 TransferWithAuthorization on the policy's own row for its own approved reservation, or an
+// sign an x402 TransferWithAuthorization or upto Permit2 witness on the policy's own approved reservation, or an
 // AD-406 ReceiptFeedbackAttestation for an already signed and settled row. It speaks line-JSON on
 // stdin/stdout with exactly four ops: unlock, presence, sign and attestReceipt. No network listener, no MCP.
 import { createInterface } from 'node:readline';
+import { validateUptoAuthorization } from '@aigora/sdk/direct/node';
 import { validateReceiptFeedbackTypedData } from '@aigora/sdk/direct';
 import { privateKeyToAccount } from 'viem/accounts';
-import { ROWS } from './chain.js';
+import { ROWS, rowAssets } from './chain.js';
 import { createKeyStore } from './keychain.js';
 import { openLedger, payDir } from './ledger.js';
 import { readPolicy, recheck } from './policy.js';
@@ -20,20 +21,26 @@ const FIELDS = JSON.stringify([{ name: 'from', type: 'address' }, { name: 'to', 
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/, UINT = /^(0|[1-9]\d{0,77})$/, HEX32 = /^0x[0-9a-fA-F]{64}$/;
 const UINT256_MAX = (1n << 256n) - 1n;
 
-/** The x402 authorization, rebuilt from validated fields only; anything else is typed_data_refused. */
+/** The x402 authorization, rebuilt from validated fields only; anything else is typed_data_refused.
+ * Enforces exact per-asset EIP-712 `(verifyingContract, name, version)` tuple against `rowAssets(row)`. */
 function authorization(typedData, wallet, row) {
   const { domain, types, primaryType, message } = typedData ?? {};
+  const verifyingContract = typeof domain?.verifyingContract === 'string' ? domain.verifyingContract : '';
+  const matchedAsset = row
+    ? rowAssets(row).find(a => a.address.toLowerCase() === verifyingContract.toLowerCase())
+    : null;
   const ok = primaryType === 'TransferWithAuthorization'
     && JSON.stringify(Object.keys(domain ?? {}).sort()) === '["chainId","name","verifyingContract","version"]'
-    && domain.name === 'USDC' && domain.version === '2' && !!row && Number(domain.chainId) === row.chainId
-    && String(domain.verifyingContract).toLowerCase() === row.usdc.toLowerCase()
+    && !!matchedAsset
+    && domain.name === matchedAsset.eip712Name && domain.version === matchedAsset.eip712Version
+    && !!row && Number(domain.chainId) === row.chainId
     && JSON.stringify(Object.keys(types ?? {})) === '["TransferWithAuthorization"]' && JSON.stringify(types.TransferWithAuthorization) === FIELDS
     && String(message?.from).toLowerCase() === wallet && ADDRESS.test(message.to) && HEX32.test(message.nonce)
     && ['value', 'validAfter', 'validBefore'].every(key => UINT.test(String(message[key])));
   if (!ok) fail('typed_data_refused');
   const value = BigInt(message.value), validAfter = BigInt(message.validAfter), validBefore = BigInt(message.validBefore);
   if (value <= 0n || value > UINT256_MAX || validBefore > UINT256_MAX || validAfter >= validBefore) fail('typed_data_refused');
-  return { domain: { name: 'USDC', version: '2', chainId: row.chainId, verifyingContract: domain.verifyingContract },
+  return { domain: { name: matchedAsset.eip712Name, version: matchedAsset.eip712Version, chainId: row.chainId, verifyingContract },
     types, primaryType, message: { from: message.from, to: message.to, value, validAfter, validBefore, nonce: message.nonce } };
 }
 
@@ -110,16 +117,20 @@ export function createSigner({ dir = payDir(), keyStore = undefined, env = undef
       let signed;
       try {
         const p = owner(), row = rows[p.network];
-        signed = authorization(typedData, p.wallet, row);
+        const upto = typedData?.primaryType === 'PermitWitnessTransferFrom';
+        if (upto && recordApproval !== false) fail('typed_data_refused');
+        signed = upto ? validateUptoAuthorization(typedData, row?.chainId, now()) : authorization(typedData, p.wallet, row);
         if (!cached) fail('wallet_locked');
         open().markSigned({
           rowId,
-          nonce: signed.message.nonce,
-          payTo: signed.message.to,
-          amount: String(signed.message.value),
+          upto,
+          asset: upto ? signed.message.permitted.token : signed.domain.verifyingContract,
+          nonce: String(signed.message.nonce),
+          payTo: upto ? signed.message.witness.to : signed.message.to,
+          amount: String(upto ? signed.message.permitted.amount : signed.message.value),
           chainId: signed.domain.chainId,
-          validAfter: String(signed.message.validAfter),
-          validBefore: String(signed.message.validBefore),
+          validAfter: String(upto ? signed.message.witness.validAfter : signed.message.validAfter),
+          validBefore: String(upto ? signed.message.deadline : signed.message.validBefore),
           recordApproval: recordApproval !== false,
         }, recheck(rows));
       } catch (error) {

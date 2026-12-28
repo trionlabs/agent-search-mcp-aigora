@@ -30,6 +30,8 @@ export {
 const processLocks = new Map();
 const APPLICATION_ID = 0x41474952;
 const MAX_JSON_BYTES = 1024 * 1024;
+// Purchase records hold a validated <= 1 MiB provider result plus bounded purchase/quote/receipt metadata.
+const MAX_PURCHASE_RECORD_BYTES = MAX_JSON_BYTES + 128 * 1024;
 // Protocol2 uses fixed, separate pools. Unrelated names may serialize, but
 // intent -> purchase nesting can never acquire the same physical lock file.
 const SCHEMA_VERSION = 2;
@@ -47,7 +49,7 @@ function key(value) {
   if (typeof value !== 'string' || !value || Buffer.byteLength(value) > 1024 || value.includes('\0')) fail('storage_value_invalid');
   return value;
 }
-function encoded(value) {
+function encoded(value, maxBytes = MAX_JSON_BYTES) {
   const ancestors = new Set();
   function visit(item, depth) {
     if (depth > 64) fail('storage_value_invalid');
@@ -71,7 +73,7 @@ function encoded(value) {
   }
   visit(value, 0);
   const json = JSON.stringify(value);
-  if (typeof json !== 'string' || Buffer.byteLength(json) > MAX_JSON_BYTES) fail('storage_value_invalid');
+  if (typeof json !== 'string' || Buffer.byteLength(json) > maxBytes) fail('storage_value_invalid');
   return json;
 }
 function version(value) {
@@ -330,7 +332,7 @@ export async function createNodeDirectStore(options) {
   function cas(table, ownerKey, id, expectedVersion, value) {
     key(ownerKey); key(id);
     if (expectedVersion !== null) version(expectedVersion);
-    const json = encoded(value);
+    const json = encoded(value, table === 'records' ? MAX_PURCHASE_RECORD_BYTES : MAX_JSON_BYTES);
     if (table === 'intents' && (!value || typeof value !== 'object' || Array.isArray(value))) fail('storage_value_invalid');
     const purchaseId = table === 'intents' ? key(value.purchaseId) : null;
     return transaction(() => {

@@ -95,11 +95,11 @@ describe('linux secret-tool adapter', () => {
     expect(store.deleteCommand(item)).toBe(`secret-tool clear service ${item.service} account ${WALLET}`);
   });
 
-  it('falls back to 0600 AES-256-GCM file keystore when GUI/D-Bus or secret-tool is unavailable, and never resolves secret-tool via PATH', async () => {
+  it('falls back to 0600 file-auto keystore when GUI/D-Bus or secret-tool is unavailable, and never resolves secret-tool via PATH', async () => {
     expect(LINUX_SECRET_TOOL_PATHS).toEqual(['/usr/bin/secret-tool', '/bin/secret-tool']);
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'aigora-linux-fallback-')));
-    expect(createKeyStore({ platform: 'linux', env: {}, dir, hasCommand: () => true }).backend).toBe('file');
-    expect(createKeyStore({ platform: 'linux', env: { DISPLAY: ':0', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/tmp/bus' }, dir, hasCommand: () => false }).backend).toBe('file');
+    expect(createKeyStore({ platform: 'linux', env: {}, dir, hasCommand: () => true }).backend).toBe('file-auto');
+    expect(createKeyStore({ platform: 'linux', env: { DISPLAY: ':0', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/tmp/bus' }, dir, hasCommand: () => false }).backend).toBe('file-auto');
 
     // Planted executable named `secret-tool` in a PATH directory must NEVER be resolved.
     const evilDir = realpathSync(mkdtempSync(join(tmpdir(), 'aigora-evil-path-')));
@@ -113,7 +113,7 @@ describe('linux secret-tool adapter', () => {
       dir,
       hasCommand: cmd => { checked.push(cmd); return cmd === evilBin; },
     });
-    expect(pathStore.backend).toBe('file');
+    expect(pathStore.backend).toBe('file-auto');
     expect(checked).toEqual(['/usr/bin/secret-tool', '/bin/secret-tool', '/usr/bin/secret-tool', '/bin/secret-tool']);
 
     // Resolves /bin/secret-tool when /usr/bin/secret-tool is absent.
@@ -133,7 +133,7 @@ describe('linux secret-tool adapter', () => {
       secretToolBin: 'secret-tool',
       hasCommand: () => true,
     });
-    expect(bareAuto.backend).toBe('file');
+    expect(bareAuto.backend).toBe('file-auto');
     const bareForced = createKeyStore({
       platform: 'linux',
       backend: 'secret-tool',
@@ -348,7 +348,7 @@ describe('deterministic backend encoding in item.service (env-drift immunity)', 
 
     // Even in a drifted headless Linux env (no DISPLAY/DBUS), read & deleteCommand resolve to secret-tool!
     const headlessStore = createKeyStore({ platform: 'linux', env: {}, dir, secretToolBin: bin, hasCommand: () => false });
-    expect(headlessStore.backend).toBe('file');
+    expect(headlessStore.backend).toBe('file-auto');
     expect(await headlessStore.read(stItem)).toBe(TEST_KEY);
     expect(headlessStore.deleteCommand(stItem)).toBe(`secret-tool clear service ${stItem.service} account ${WALLET}`);
 

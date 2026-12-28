@@ -10,12 +10,13 @@ import {
   stat,
   writeFile,
 } from 'node:fs/promises';
+import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { INIT_COMMANDS, PACKAGE_RUN_ARGS, RUN_COMMAND } from '../src/clientConfig.js';
 import { initTarget } from '../src/initConfig.js';
-import { DEFAULT_MCP_URL } from '../src/bridge.js';
+import { DEFAULT_MCP_URL, LOCAL_PAY_TOOLS, validateRemoteToolsListReply } from '../src/bridge.js';
 import { verifyDocsParity } from './docsParity.mjs';
 import { startFixtureServer } from '../test/fixtures/mcpServer.mjs';
 
@@ -48,6 +49,7 @@ const SECRET_PATTERNS = [
 const temp = await mkdtemp(join(tmpdir(), 'aigora-mcp-release-'));
 let server;
 let bridge;
+let discoverServer;
 try {
   const packageJson = JSON.parse(await readFile(join(PACKAGE_ROOT, 'package.json'), 'utf8'));
   const pack = JSON.parse((await run(NPM, ['pack', '--json', '--pack-destination', temp], {
@@ -81,7 +83,7 @@ try {
   assert(evidence.packed_bytes === pack.size, 'release evidence packed size');
   assert(evidence.unpacked_bytes === pack.unpackedSize, 'release evidence unpacked size');
   equal(evidence.files, paths, 'release evidence file allowlist');
-  // AD-372 §2 / OA-102: a published default authority is frozen in the evidence and in the shipped bundle.
+  // A published default authority is frozen in the evidence and in the shipped bundle.
   assert(evidence.default_mcp_url === DEFAULT_MCP_URL, 'release evidence default MCP URL');
   assert((await readFile(join(PACKAGE_ROOT, 'dist', 'cli.js'), 'utf8')).includes(DEFAULT_MCP_URL), 'bundle default MCP URL');
 
@@ -122,6 +124,66 @@ try {
   };
   const help = await run(NPX, ['--no-install', 'aigora-mcp', 'help'], { cwd: installRoot, env: cliEnv });
   assert(help.stdout.includes('@aigora/mcp'), 'npx aigora-mcp help');
+  assert(help.stdout.includes(`npx -y @aigora/mcp@${pack.version} onboard`), 'pinned onboarding help');
+  assert(help.stdout.includes(`npx -y @aigora/mcp@${pack.version} discover`), 'pinned discover help');
+
+  // Verify anonymous read-only `discover` in both empty and wallet-populated homes without forwarding AIGORA_API_KEY.
+  const discoverAuthHeaders = [];
+  discoverServer = createHttpServer((req, res) => {
+    if (req.headers.authorization) discoverAuthHeaders.push(String(req.headers.authorization));
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      if (req.method !== 'POST') { res.writeHead(405).end(); return; }
+      const msg = JSON.parse(body);
+      if (msg.method === 'notifications/initialized') { res.writeHead(202).end(); return; }
+      let result;
+      if (msg.method === 'initialize') {
+        result = { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'verify-discover', version: '1.0.0' } };
+      } else if (msg.method === 'tools/list') {
+        result = { tools: [{ name: 'list_services', inputSchema: { type: 'object' } }] };
+      } else if (msg.method === 'tools/call' && msg.params?.name === 'list_services') {
+        result = { content: [{ type: 'text', text: JSON.stringify({ services: [{ agentId: '9993', title: 'Web Extract', price_mode: 'fixed', price_usdc: '0.01', payment_methods: ['x402'] }] }) }] };
+      } else {
+        res.writeHead(400).end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }));
+    });
+  });
+  await new Promise((resolveListen) => discoverServer.listen(0, '127.0.0.1', () => resolveListen(undefined)));
+  const discoverPort = discoverServer.address().port;
+  const discoverUrl = `http://127.0.0.1:${discoverPort}/mcp`;
+  const walletHome = join(temp, 'wallet-home');
+  await mkdir(join(walletHome, '.aigora', 'pay'), { recursive: true });
+  await writeFile(join(walletHome, '.aigora', 'pay', 'policy.json'), '{unreadable-wallet-fixture', 'utf8');
+  await writeFile(join(walletHome, '.aigora', 'pay', 'ledger.sqlite'), 'unreadable-wallet-fixture', 'utf8');
+  for (const [label, targetHome] of [['empty home', home], ['wallet home', walletHome]]) {
+    const disc = await run(NPX, ['--no-install', 'aigora-mcp', 'discover', '--url', discoverUrl, '--json'], {
+      cwd: installRoot,
+      env: { ...cliEnv, HOME: targetHome, USERPROFILE: targetHome, AIGORA_API_KEY: 'aigora_must_not_leak' },
+    });
+    const parsedDisc = JSON.parse(disc.stdout);
+    assert(parsedDisc.ok === true && parsedDisc.services?.[0]?.name === 'Web Extract', `installed discover (${label})`);
+  }
+  assert(discoverAuthHeaders.length === 0, 'installed discover forwards no Authorization header');
+  const nonInteractive = await run(process.execPath, [join(installedPackage, 'bin/mcp.js'), 'onboard'], {
+    cwd: installRoot, env: cliEnv, allowFailure: true,
+  });
+  assert(nonInteractive.code === 1 && nonInteractive.stderr.includes('terminal'), 'onboard requires a desktop terminal');
+  const local = spawn(process.execPath, ['--disable-sigusr1', join(installedPackage, 'bin/mcp.js'), 'serve-pay'], {
+    cwd: installRoot, env: { ...cliEnv, NODE_OPTIONS: '' }, stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  try {
+    sendRpc(local, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {
+      protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'codex-mcp-client', version: 'test' },
+    } });
+    assert((await replyFor(local, 1)).result?.serverInfo?.name === 'aigora-pay', 'packed local payment server');
+    sendRpc(local, { jsonrpc: '2.0', method: 'notifications/initialized' });
+    sendRpc(local, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
+    equal((await replyFor(local, 2)).result.tools.map(t => t.name).sort(), [...LOCAL_PAY_TOOLS].sort(), 'only local tools');
+  } finally { local.stdin.end(); local.kill(); }
   const walletHelp = await run(NPX, ['--no-install', 'aigora-mcp', 'wallet', 'help'], { cwd: installRoot, env: cliEnv });
   assert(walletHelp.stdout.includes('wallet init'), 'npx aigora-mcp wallet help');
   const retiredWallet = await run(NPX, ['--no-install', 'aigora-mcp', 'wallet', 'use-existing'], {
@@ -215,6 +277,7 @@ try {
   sendRpc(bridge, { jsonrpc: '2.0', method: 'notifications/initialized' });
   sendRpc(bridge, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
   const tools = await replyFor(bridge, 2);
+  assert(validateRemoteToolsListReply(tools).ok, 'no local payment tool names in the hosted discovery entry');
   assert((tools.result?.tools ?? []).some((tool) => tool.name === 'find_agent'), 'packed bridge tools/list');
 
   process.stdout.write(`${JSON.stringify({
@@ -237,6 +300,7 @@ try {
 } finally {
   bridge?.kill();
   await server?.close?.();
+  discoverServer?.close();
   await rm(temp, { recursive: true, force: true });
 }
 

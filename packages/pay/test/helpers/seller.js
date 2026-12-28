@@ -39,7 +39,7 @@ export function seller({ agentId = undefined, origin = undefined, now = () => NO
     profileResult: () => ({ content: [{ type: 'text', text: JSON.stringify(profile) }] }),
     rpc: {
       async getChainId() { calls.push(['rpc', 'getChainId']); return chain.chainId; },
-      async getBlock() { calls.push(['rpc', 'getBlock']); return { number: 123n, hash: `0x${'d'.repeat(64)}`, timestamp: BigInt(Math.floor(now() / 1000)) }; },
+      async getBlock(opts) { calls.push(['rpc', 'getBlock']); return { number: opts?.blockNumber ?? 123n, hash: `0x${'d'.repeat(64)}`, timestamp: BigInt(Math.floor(now() / 1000)) }; },
       async readContract({ functionName }) {
         calls.push(['rpc', functionName]);
         const value = registration[functionName];

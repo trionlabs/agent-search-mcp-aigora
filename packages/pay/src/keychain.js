@@ -16,7 +16,7 @@ export { win32SystemBin };
 
 export const SERVICE = 'org.aigora.pay';
 export const LINUX_SECRET_TOOL_PATHS = Object.freeze(['/usr/bin/secret-tool', '/bin/secret-tool']);
-const BACKEND_TAG = { 'secret-tool': 'st', dpapi: 'dpapi', file: 'file' };
+const BACKEND_TAG = { 'secret-tool': 'st', dpapi: 'dpapi', file: 'file', 'file-auto': 'fa' };
 export function serviceName(backend = 'darwin', id = randomBytes(8).toString('hex')) {
   const tag = BACKEND_TAG[backend];
   return tag ? `${SERVICE}.${tag}.${id}` : `${SERVICE}.${id}`;
@@ -26,6 +26,7 @@ export function backendFromService(service, fallback) {
     if (service.startsWith(`${SERVICE}.st.`)) return 'secret-tool';
     if (service.startsWith(`${SERVICE}.dpapi.`)) return 'dpapi';
     if (service.startsWith(`${SERVICE}.file.`)) return 'file';
+    if (service.startsWith(`${SERVICE}.fa.`)) return 'file-auto';
     if (service === SERVICE || /^org\.aigora\.pay\.[0-9a-f]{16}$/.test(service)) return 'darwin';
   }
   return fallback;
@@ -204,23 +205,28 @@ function resolveBackend({ platform = process.platform, env = {}, dir, bin, keych
   if (backend) return backend;
   if (bin || keychain) return 'darwin';
   if (dir && existsSync(join(dir, 'keystore.json'))) return 'file';
+  if (dir && existsSync(join(dir, 'keystore.key.json'))) return 'file-auto';
   if (dir && platform === 'win32' && existsSync(join(dir, 'keystore.dpapi.json'))) return 'dpapi';
-  if (platform === 'darwin') return 'darwin';
+  if (platform === 'darwin') {
+    const isSshHeadless = Boolean((env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY)
+      && !env.__CFBundleIdentifier && !env.Apple_PubSub_Socket_Render);
+    return isSshHeadless ? 'file-auto' : 'darwin';
+  }
   if (platform === 'linux') {
     const hasGui = Boolean((env.DISPLAY || env.WAYLAND_DISPLAY) && env.DBUS_SESSION_BUS_ADDRESS);
     const resolvedBin = resolveLinuxSecretToolBin({ secretToolBin, env, hasCommand, platform, requireExecutable: true });
-    return hasGui && resolvedBin ? 'secret-tool' : 'file';
+    return hasGui && resolvedBin ? 'secret-tool' : 'file-auto';
   }
   if (platform === 'win32') {
     const psBin = powershellBin ?? win32SystemBin('WindowsPowerShell\\v1.0\\powershell.exe', env);
-    return psBin && hasCommand(psBin, env, platform) ? 'dpapi' : 'file';
+    return psBin && hasCommand(psBin, env, platform) ? 'dpapi' : 'file-auto';
   }
   fail('platform_unsupported');
 }
 
 /** Create a cross-OS key store adapter. Defaults to macOS `security` when `bin`/`keychain` are given
- * or `platform === 'darwin'`; selects `secret-tool`, `dpapi`, or `0600` AES-256-GCM + `scrypt` file fallback otherwise.
- * @param {{bin?: string, keychain?: string, timeoutMs?: number, platform?: string, env?: Record<string,string|undefined>, dir?: string, backend?: 'darwin'|'secret-tool'|'dpapi'|'file', secretToolBin?: string, powershellBin?: string, keystorePath?: string, dpapiPath?: string, askPassphrase?: (mode:'create'|'unlock')=>Promise<string>, hasCommand?: (cmd:string, env?:object, platform?:string)=>boolean, assertWin32Paths?: (paths:string[], env?:Record<string,string|undefined>)=>Promise<unknown>}} [options] */
+ * or `platform === 'darwin'`; selects `secret-tool`, `dpapi`, `file-auto`, or `0600` AES-256-GCM + `scrypt` `file` otherwise.
+ * @param {{bin?: string, keychain?: string, timeoutMs?: number, platform?: string, env?: Record<string,string|undefined>, dir?: string, backend?: 'darwin'|'secret-tool'|'dpapi'|'file'|'file-auto', secretToolBin?: string, powershellBin?: string, keystorePath?: string, fileAutoPath?: string, dpapiPath?: string, askPassphrase?: (mode:'create'|'unlock')=>Promise<string>, hasCommand?: (cmd:string, env?:object, platform?:string)=>boolean, assertWin32Paths?: (paths:string[], env?:Record<string,string|undefined>)=>Promise<unknown>}} [options] */
 export function createKeyStore(options = {}) {
   const {
     bin = '/usr/bin/security',
@@ -231,6 +237,7 @@ export function createKeyStore(options = {}) {
     secretToolBin = undefined,
     powershellBin = undefined,
     keystorePath = join(dir, 'keystore.json'),
+    fileAutoPath = join(dir, 'keystore.key.json'),
     dpapiPath = join(dir, 'keystore.dpapi.json'),
     askPassphrase,
     hasCommand = defaultHasCommand,
@@ -362,6 +369,34 @@ export function createKeyStore(options = {}) {
         return true;
       },
     },
+    'file-auto': {
+      /** Store a validated 0x private key in a 0600 local keyfile without passphrase encryption (OA-770 headless mode). */
+      async add(item, key, { exclusive = undefined } = {}) {
+        const validKey = normalizeKey(key);
+        const record = { version: 1, backend: 'file-auto', service: item.service, account: item.account, key: validKey };
+        writeAtomicPrivate(fileAutoPath, JSON.stringify(record), { exclusive: exclusive === true });
+      },
+      async read(item) {
+        if (!assertSafeFile(fileAutoPath, 0o600)) fail('wallet_not_set_up');
+        if (runWin32PathCheck) await assertWin32Paths([dirname(fileAutoPath), fileAutoPath], env);
+        let record;
+        try { record = JSON.parse(readFileSync(fileAutoPath, 'utf8')); } catch { fail('wallet_locked'); }
+        if (!record || record.version !== 1 || record.backend !== 'file-auto'
+          || record.service !== item.service || String(record.account).toLowerCase() !== String(item.account).toLowerCase()
+          || typeof record.key !== 'string') {
+          fail('wallet_locked');
+        }
+        return normalizeKey(record.key);
+      },
+      deleteCommand: () => ((options.platform ?? process.platform) === 'win32'
+        ? `Remove-Item -LiteralPath ${psQuote(fileAutoPath)}`
+        : `rm -f ${shQuote(fileAutoPath)}`),
+      async remove() {
+        if (!assertSafeFile(fileAutoPath, 0o600)) return false;
+        rmSync(fileAutoPath, { force: true });
+        return true;
+      },
+    },
   };
 
   if (!Object.hasOwn(adapters, backend)) fail('platform_unsupported');
@@ -372,6 +407,7 @@ export function createKeyStore(options = {}) {
     ...(backend === 'secret-tool' ? { run: adapters['secret-tool'].run } : {}),
     ...(backend === 'dpapi' ? { dpapiPath } : {}),
     ...(backend === 'file' ? { keystorePath } : {}),
+    ...(backend === 'file-auto' ? { keystorePath: fileAutoPath } : {}),
     add: (item, key, opts) => adapterFor(item).add(item, key, opts),
     read: (item, opts) => adapterFor(item).read(item, opts),
     remove: item => adapterFor(item).remove(item),

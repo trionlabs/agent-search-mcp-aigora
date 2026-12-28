@@ -8,6 +8,7 @@ export * from './judgeSelection.js';
 export * from './tasksV2.js';
 export * from './selfAgent.js';
 export * from './x402.js';
+export * from './erc8021.js';
 export * from './receiptFeedback.js';
 export {
   ERC20_ABI,

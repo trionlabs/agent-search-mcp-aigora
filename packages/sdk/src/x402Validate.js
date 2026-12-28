@@ -24,16 +24,24 @@ export const CELO_X402_NETWORKS = Object.freeze({
     caip2: 'eip155:42220',
     v1Aliases: Object.freeze(['celo']),
     usdc: '0xcebA9300f2b948710d2653dD7B07f33A8B32118C',
+    assets: Object.freeze([
+      Object.freeze({ symbol: 'USDC', address: '0xcebA9300f2b948710d2653dD7B07f33A8B32118C', name: 'USDC', version: '2' }),
+      Object.freeze({ symbol: 'USDT', address: '0x48065fbBE25f71C9282ddf5e1cD6D6A887483D5e', name: 'Tether USD', version: '1' }),
+      Object.freeze({ symbol: 'USAT', address: '0xD2ab3C9A02DBBAB236BfEC45D1d755DF4267F771', name: 'Tether America USD', version: '1' }),
+    ]),
   }),
   11142220: Object.freeze({
     chainId: 11142220,
     caip2: 'eip155:11142220',
     v1Aliases: Object.freeze(['celo-sepolia']),
     usdc: '0x01C5C0122039549AD1493B8220cABEdD739BC44E',
+    assets: Object.freeze([
+      Object.freeze({ symbol: 'USDC', address: '0x01C5C0122039549AD1493B8220cABEdD739BC44E', name: 'USDC', version: '2' }),
+    ]),
   }),
 });
 
-/** @type {Record<string, { chainId: number, caip2: string, v1Aliases: readonly string[], usdc: string }>} */
+/** @type {Record<string, { chainId: number, caip2: string, v1Aliases: readonly string[], usdc: string, assets: readonly { symbol: string, address: string, name: string, version: string }[] }>} */
 const NETWORK_LOOKUP = Object.freeze({
   'eip155:42220': CELO_X402_NETWORKS[42220],
   'eip155:11142220': CELO_X402_NETWORKS[11142220],
@@ -409,7 +417,8 @@ function matchCeloRequirement(entry, { allowV1, expectedChainId }) {
   const net = resolveCeloNetwork(entry.network, allowV1);
   if (!net) return null;
   if (expectedChainId !== undefined && net.chainId !== expectedChainId) return null;
-  if (!sameAddress(entry.asset, net.usdc)) return null;
+  const assetInfo = net.assets.find((a) => sameAddress(entry.asset, a.address));
+  if (!assetInfo) return null;
   const rawAmount = allowV1 ? entry.maxAmountRequired : entry.amount;
   if (typeof rawAmount !== 'string' || !POSITIVE_ATOMIC_RE.test(rawAmount) || BigInt(rawAmount) <= 0n) return null;
   if (!Number.isSafeInteger(entry.maxTimeoutSeconds) || entry.maxTimeoutSeconds < 1 || entry.maxTimeoutSeconds > 600) {
@@ -417,16 +426,35 @@ function matchCeloRequirement(entry, { allowV1, expectedChainId }) {
   }
   const transferMethod = entry.extra?.assetTransferMethod ?? 'eip3009';
   if (transferMethod !== 'eip3009') return null;
-  const tokenName = allowV1 ? (entry.extra?.name ?? 'USDC') : entry.extra?.name;
-  const tokenVersion = allowV1 ? (entry.extra?.version ?? '2') : entry.extra?.version;
-  if (tokenName !== 'USDC' || tokenVersion !== '2') return null;
+  const tokenName = allowV1 ? (entry.extra?.name ?? assetInfo.name) : entry.extra?.name;
+  const tokenVersion = allowV1 ? (entry.extra?.version ?? assetInfo.version) : entry.extra?.version;
+  if (tokenName !== assetInfo.name || tokenVersion !== assetInfo.version) return null;
   return {
     net,
+    assetInfo,
     amount: rawAmount,
     maxTimeoutSeconds: entry.maxTimeoutSeconds,
     payTo: typeof entry.payTo === 'string' ? entry.payTo : null,
     resource: typeof entry.resource === 'string' ? entry.resource : null,
   };
+}
+
+const ASSET_ORDER = Object.freeze(['USDC', 'USDT', 'USAT']);
+
+function selectUniqueAssetMatches(matches) {
+  if (matches.length === 0) return { ok: false, code: 'unsupported_network' };
+  const chainId = matches[0].net.chainId;
+  const seen = new Set();
+  for (const m of matches) {
+    if (m.net.chainId !== chainId) return { ok: false, code: 'ambiguous_payment_requirement' };
+    const key = m.assetInfo.address.toLowerCase();
+    if (seen.has(key)) return { ok: false, code: 'ambiguous_payment_requirement' };
+    seen.add(key);
+  }
+  const ordered = [...matches].sort(
+    (a, b) => ASSET_ORDER.indexOf(a.assetInfo.symbol) - ASSET_ORDER.indexOf(b.assetInfo.symbol),
+  );
+  return { ok: true, selected: ordered[0], ordered };
 }
 
 function validateBrowserChallenge(res, { targetUrl, expectedChainId, expectedPayTo }) {
@@ -446,15 +474,22 @@ function validateBrowserChallenge(res, { targetUrl, expectedChainId, expectedPay
     const matched = matchCeloRequirement(entry, { allowV1: false, expectedChainId });
     if (matched) matches.push(matched);
   }
-  if (matches.length !== 1) {
-    return { ok: false, problem: 'Origin-bearing 402 PAYMENT-REQUIRED must contain exactly 1 canonical Celo USDC exact requirement' };
+  const picked = selectUniqueAssetMatches(matches);
+  if (!picked.ok) {
+    return { ok: false, problem: 'Origin-bearing 402 PAYMENT-REQUIRED must contain unique canonical Celo stablecoin exact requirement(s)' };
   }
-  const [selected] = matches;
-  if (!isValidNonZeroAddress(selected.payTo) || typeof selected.payTo !== 'string') {
-    return { ok: false, problem: 'Origin-bearing 402 PAYMENT-REQUIRED has an invalid payTo address' };
+  const hasUsdcOffer = picked.ordered.some((m) => m.assetInfo.symbol === 'USDC');
+  if (!hasUsdcOffer) {
+    return { ok: false, problem: 'Browser checkout currently requires a canonical Celo USDC exact requirement (USDT/USAT-only endpoints are MCP-only)' };
   }
-  if (expectedPayTo !== undefined && !sameAddress(selected.payTo, expectedPayTo)) {
-    return { ok: false, problem: 'Origin-bearing 402 PAYMENT-REQUIRED payTo does not match expected --pay-to' };
+  const selected = picked.selected;
+  for (const m of picked.ordered) {
+    if (!isValidNonZeroAddress(m.payTo) || typeof m.payTo !== 'string') {
+      return { ok: false, problem: 'Origin-bearing 402 PAYMENT-REQUIRED has an invalid payTo address' };
+    }
+    if (expectedPayTo !== undefined && !sameAddress(m.payTo, expectedPayTo)) {
+      return { ok: false, problem: 'Origin-bearing 402 PAYMENT-REQUIRED payTo does not match expected --pay-to' };
+    }
   }
   return {
     ok: true,
@@ -521,6 +556,8 @@ export async function validateX402Endpoint(options) {
     chainId: /** @type {number | null} */ (null),
     network: /** @type {string | null} */ (null),
     asset: /** @type {string | null} */ (null),
+    assetSymbol: /** @type {string | null} */ (null),
+    acceptedAssets: /** @type {string[]} */ ([]),
     payTo: /** @type {string | null} */ (null),
     amountAtomic: /** @type {string | null} */ (null),
     amountUsdc: /** @type {string | null} */ (null),
@@ -858,7 +895,7 @@ export async function validateX402Endpoint(options) {
       }
     }
 
-    // Check 5 & Check 6: Celo USDC exact requirement + Payee (payTo) check
+    // Check 5 & Check 6: Celo stablecoin exact requirement + Payee (payTo) check
     if (challengeOk && challenge && (protocolVersion === 1 || protocolVersion === 2)) {
       const allowV1 = protocolVersion === 1;
       const matches = [];
@@ -866,26 +903,28 @@ export async function validateX402Endpoint(options) {
         const matched = matchCeloRequirement(entry, { allowV1, expectedChainId });
         if (matched) matches.push(matched);
       }
+      const picked = selectUniqueAssetMatches(matches);
 
-      if (matches.length === 0) {
+      if (!picked.ok && picked.code === 'unsupported_network') {
         const chainHint = expectedChainId !== undefined ? ` on eip155:${expectedChainId}` : ' on Celo (eip155:42220 or eip155:11142220)';
         checks[4] = {
           id: 'celo_usdc_exact',
           name: 'Celo USDC exact requirement',
           status: 'fail',
           code: 'unsupported_network',
-          detail: `No valid scheme="exact" canonical USDC eip3009 (name="USDC", version="2", timeout 1..600s) requirement found${chainHint}`,
+          detail: `No valid scheme="exact" canonical Celo eip3009 stablecoin (USDC/USDT/USAT on 42220, USDC on 11142220, timeout 1..600s) requirement found${chainHint}`,
         };
-      } else if (matches.length > 1) {
+      } else if (!picked.ok) {
         checks[4] = {
           id: 'celo_usdc_exact',
           name: 'Celo USDC exact requirement',
           status: 'fail',
           code: 'ambiguous_payment_requirement',
-          detail: `Expected exactly 1 matching Celo USDC exact requirement, found ${matches.length}`,
+          detail: `Expected unique Celo stablecoin exact requirement(s) on one chain, found ${matches.length} conflicting entries`,
         };
       } else {
-        const [selected] = matches;
+        const selected = picked.selected;
+        const acceptedSymbols = picked.ordered.map((m) => m.assetInfo.symbol);
         let v1ResourceOk = true;
         if (allowV1) {
           const candidateResource = selected.resource && selected.resource.trim() ? selected.resource.trim() : target.parsed.href;
@@ -907,7 +946,9 @@ export async function validateX402Endpoint(options) {
         if (v1ResourceOk) {
           summary.chainId = selected.net.chainId;
           summary.network = selected.net.caip2;
-          summary.asset = selected.net.usdc;
+          summary.asset = selected.assetInfo.address;
+          summary.assetSymbol = selected.assetInfo.symbol;
+          summary.acceptedAssets = acceptedSymbols;
           summary.amountAtomic = selected.amount;
           summary.amountUsdc = formatUsdcAtomic(selected.amount);
           summary.maxTimeoutSeconds = selected.maxTimeoutSeconds;
@@ -915,27 +956,34 @@ export async function validateX402Endpoint(options) {
             id: 'celo_usdc_exact',
             name: 'Celo USDC exact requirement',
             status: 'pass',
-            detail: `${selected.net.caip2} USDC ${summary.amountUsdc} (${selected.amount} atomic, maxTimeout=${selected.maxTimeoutSeconds}s, eip3009)`,
+            detail: `${selected.net.caip2} ${acceptedSymbols.join('/')} ${summary.amountUsdc} (${selected.amount} atomic, maxTimeout=${selected.maxTimeoutSeconds}s, eip3009)`,
           };
 
-          // Check 6: Payee (payTo) check
-          if (!isValidNonZeroAddress(selected.payTo)) {
+          // Check 6: Payee (payTo) check across all accepted offers
+          const invalidPayeeOffer = picked.ordered.find((m) => !isValidNonZeroAddress(m.payTo));
+          const mismatchedPayeeOffer = !invalidPayeeOffer
+            ? picked.ordered.find((m) => (expectedPayTo !== undefined && !sameAddress(m.payTo, expectedPayTo))
+              || !sameAddress(m.payTo, selected.payTo))
+            : null;
+          if (invalidPayeeOffer) {
             checks[5] = {
               id: 'payee',
               name: 'Payee (payTo) check',
               status: 'fail',
               code: 'invalid_payee',
-              detail: `Invalid or zero payTo address: ${JSON.stringify(selected.payTo)}`,
+              detail: `Invalid or zero payTo address: ${JSON.stringify(invalidPayeeOffer.payTo)}`,
             };
           } else {
             summary.payTo = selected.payTo;
-            if (expectedPayTo !== undefined && !sameAddress(selected.payTo, expectedPayTo)) {
+            if (mismatchedPayeeOffer) {
               checks[5] = {
                 id: 'payee',
                 name: 'Payee (payTo) check',
                 status: 'fail',
                 code: 'payee_mismatch',
-                detail: `payTo ${selected.payTo} does not match expected --pay-to ${expectedPayTo}`,
+                detail: expectedPayTo !== undefined
+                  ? `payTo ${mismatchedPayeeOffer.payTo} does not match expected --pay-to ${expectedPayTo}`
+                  : `payTo ${mismatchedPayeeOffer.payTo} for ${mismatchedPayeeOffer.assetInfo.symbol} differs from ${selected.payTo}`,
               };
             } else {
               checks[5] = {
@@ -1013,12 +1061,19 @@ export async function validateX402Endpoint(options) {
         corsProblems.push(`402 Access-Control-Expose-Headers must include ${CORS_EXPOSE_HEADERS.join(', ')}`);
       }
       if (requireBrowser) {
+        const hasBrowserUsdc = Array.isArray(summary.acceptedAssets)
+          ? summary.acceptedAssets.includes('USDC')
+          : summary.assetSymbol === 'USDC';
+        if (checks[4].status === 'pass' && !hasBrowserUsdc) {
+          corsProblems.push('Browser checkout currently requires a canonical Celo USDC exact requirement (USDT/USAT-only endpoints are MCP-only)');
+        }
         browserChallengeValid = corsStatus === 402
           && challengeOk
           && protocolVersion === 2
           && explicitResourceUrl === target.trimmed
           && checks[4].status === 'pass'
-          && checks[5].status === 'pass';
+          && checks[5].status === 'pass'
+          && hasBrowserUsdc;
       } else if (corsStatus === 402) {
         const browserChallenge = validateBrowserChallenge(corsProbeRes, {
           targetUrl: target.trimmed,
