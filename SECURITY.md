@@ -3,22 +3,22 @@
 Please report a vulnerability privately through this repository's **Security → Report a vulnerability** form
 (GitHub Security Advisories / private vulnerability reporting) or by emailing **`legal@trionlabs.dev`**. Do not open a public issue for it.
 
-Supported version: the latest published `@aigora/mcp` (`0.7.2` release line).
+Supported version: the latest published `@aigora/mcp` (`0.7.3` release line).
 
 `AIGORA_API_KEY` (bounded to `<= 512` chars) is read from the environment and sent only as a Bearer header to the configured MCP URL (default `https://mcp.aigora.org/mcp`), which must
-be `https://` unless it is localhost. In wallet mode, per-row discovery calls (`apiKeyForRow`) forward `AIGORA_API_KEY` only when the bridge origin exactly matches the target row's `mcpUrl` (never leaking a Mainnet key to Sepolia RC or vice versa). `npx -y @aigora/mcp@0.7.2 discover` is strictly read-only and anonymous: it never reads wallet files, never forwards `AIGORA_API_KEY`, and enforces a bounded streaming byte cap. When a request fails in transport (network, HTTP status, startup), the bridge's own diagnostics and error replies carry
+be `https://` unless it is localhost. In wallet mode, per-row discovery calls (`apiKeyForRow`) forward `AIGORA_API_KEY` only when the bridge origin exactly matches the target row's `mcpUrl` (never leaking a Mainnet key to Sepolia RC or vice versa). `npx -y @aigora/mcp@0.7.3 discover` is strictly read-only and anonymous: it never reads wallet files, never forwards `AIGORA_API_KEY`, and enforces a bounded streaming byte cap. When a request fails in transport (network, HTTP status, startup), the bridge's own diagnostics and error replies carry
 a fixed message and, when known, the HTTP status, never the upstream or transport error text. Error responses that the
 MCP server itself returns in JSON-RPC pass through the bridge unchanged. `init` rewrites
 your client config file owner-only (`0600` on macOS and Linux; on Windows the new file's inherited ACL entries are
 removed with `icacls` before anything is written, and `init` fails if that does not succeed). It never adds a key, preserves
 any existing `aigora.env` (including a key you configured yourself), custom `--url` override, and pinned `@aigora/mcp@x.y.z`
-spec (automatically pinning `@aigora/mcp@0.7.2` when a local wallet exists), supports `init --client=all` across detected
+spec (automatically pinning `@aigora/mcp@0.7.3` when a local wallet exists), supports `init --client=all` across detected
 clients without creating stray directories, refuses to silently overwrite existing hosted
 HTTP/SSE `aigora` entries, and fails closed on malformed `aigora.args` or `--url` values. A URL with a username or password is refused.
 
 ## Opt-in local burner wallet (`@aigora/mcp onboard` / `wallet`)
 
-When you explicitly opt in via `npx -y @aigora/mcp@0.7.2 onboard` (or `wallet init`) from your own terminal (Node.js 24+), `@aigora/mcp` creates
+When you explicitly opt in via `npx -y @aigora/mcp@0.7.3 onboard` (or `wallet init`) from your own terminal (Node.js 24+), `@aigora/mcp` creates
 a dedicated petty-cash burner EOA (`<= 5 USD` total window cap, `<= 1 USD/24h` rolling daily cap, `<= 0.10 USD/call`
 limit across Celo Mainnet native **USDC**, **USD₮**, and **USA₮**; new wallets default to `approvalMode: "auto"`, which pays reviewed Aigora services within these limits without asking and refuses any call above the per-call limit; `wallet caps --approval-mode browser` turns local browser approval on, and wallets created with `0.6.0` or earlier keep it;
 `wallet caps --renew` starts a new window; `--days` bounded `1..7`; burst auto-freeze at `5` payments in `60s`;
@@ -67,7 +67,7 @@ on hot `-journal` recovery).
   no-recovery warning, untruncated `Host` row (up to 253 chars), exact token symbol and contract address, `…` truncation markers, and normalized `Extra headers (N)`
   (`content-type: application/json` parity on `POST`+body). It never writes to `approvals`,
   binds the exact request URL and extra headers into `termsHash`/`inputDigest`, and reports `payment: "seller_reported"`
-  + `paymentVerified: false`. `upto` quotes require Celo Mainnet USDC v2 with the pinned Permit2 proxy/facilitator, an explicit `maxAmountUsdc`, and a pre-existing Permit2 allowance (setup creates none), reconciling finalized `chargedAtomic` on-chain via `get_purchase`. `npx -y @aigora/mcp@0.7.2 validate <url>` runs 7 read-only compatibility checks without keys, signing, or spend.
+  + `paymentVerified: false`. `upto` quotes require Celo Mainnet USDC v2 with the pinned Permit2 proxy/facilitator, an explicit `maxAmountUsdc`, and a pre-existing Permit2 allowance (setup creates none), reconciling finalized `chargedAtomic` on-chain via `get_purchase`. `npx -y @aigora/mcp@0.7.3 validate <url>` runs 7 read-only compatibility checks without keys, signing, or spend.
 - **Paid result delivery & isolated cache (`Provisional AD-419`):** Local MCP `buy_service` and `get_purchase` wire replies are bounded to **`65,536` UTF-8 bytes** (`64 KiB`), while `quote_service` remains capped at **`8,192` UTF-8 bytes**. Full paid results (`<= 1 MiB` Tier 1, `<= 256 KiB` Tier 2) are persisted atomically as `0600` JSON files (`trust: "untrusted_provider_data"`, zero secret/auth/tx-hash fields) inside sibling **`~/.aigora/results/<purchaseId>.json`** (strictly outside `~/.aigora/pay/`, `0700` dir, `O_NOFOLLOW` + `fstat` checks, Win32 owner ACL, 24h TTL, 50-file / 32 MiB cap, bound to `(wallet, chainId, walletEpoch, clientName, purchaseId)` plus ledger ownership, purged on `wallet retire`), readable offline in UTF-8-safe chunks via `get_purchase({ purchaseId, offset, limit })`.
 - **Verified local funding visibility (`Provisional AD-419`):** On Celo Mainnet (`42220`), `wallet_status` derives deterministic `checksumAddress` and `funding` links strictly from `policySha256`-verified `view.address` and hardcoded URL constants, automatically suppressing `funding` (`fundingEligible: false`) whenever the wallet is frozen, expired, unreadable, has pending payments, or exceeds the `$5` balance warning.
 - Target-bound `buy_service` / `get_purchase` calls enforce strict client JSON-RPC `msg.id` validation, block concurrent

@@ -1,9 +1,9 @@
 ---
 name: aigora-pay
-description: Sets up and uses the opt-in @aigora/mcp@0.7.2 local petty-cash x402 wallet (<= $5 USD) on Celo with native USDC, USD₮ or USA₮ (wallet_status, quote_service, buy_service, get_purchase). New wallets pay reviewed Aigora services automatically within limits; other sellers need confirmation. Use when the user wants to quote or pay an Aigora/x402 service on Celo, change how payments are approved, check/fund/sweep/retire the local wallet, recover or page through an earlier purchase, or validate an x402 endpoint, in Claude Code, Codex CLI, OpenCode, OpenClaw or Antigravity. Do NOT use for read-only discovery or unsigned wallet intents (use aigora-mcp), registering or updating your own agent (use aigora-register), or reporting Aigora issues (use aigora-feedback).
+description: Sets up and uses the opt-in @aigora/mcp@0.7.3 local petty-cash x402 wallet (<= $5 USD) on Celo with native USDC, USD₮ or USA₮ (wallet_status, quote_service, buy_service, get_purchase). New wallets pay reviewed Aigora services automatically within limits; other sellers need confirmation. Use when the user wants to quote or pay an Aigora/x402 service on Celo, change how payments are approved, check/fund/sweep/retire the local wallet, recover or page through an earlier purchase, or validate an x402 endpoint, in Claude Code, Codex CLI, OpenCode, OpenClaw or Antigravity. Do NOT use for read-only discovery or unsigned wallet intents (use aigora-mcp), registering or updating your own agent (use aigora-register), or reporting Aigora issues (use aigora-feedback).
 ---
 
-# Pay Aigora services locally (`@aigora/mcp@0.7.2`)
+# Pay Aigora services locally (`@aigora/mcp@0.7.3`)
 
 An optional local wallet for small pay-per-call purchases on Celo Mainnet, in native **USDC**, **USD₮** or **USA₮**. No API key or subscription. Private keys stay on the user's computer and never reach the remote MCP server (`https://mcp.aigora.org/mcp`).
 
@@ -18,9 +18,9 @@ An optional local wallet for small pay-per-call purchases on Celo Mainnet, in na
 | Whole spending window (7 days at most, no automatic renewal) | `$5.00` |
 | Burst | 5 payments in 60 seconds freeze the wallet |
 
-- **To approve in the browser instead:** the user runs `npx -y @aigora/mcp@0.7.2 wallet caps --approval-mode browser` in their own terminal. A local `127.0.0.1` page then opens for each new Tier 1 seller or changed terms, and for every Tier 2 or Tier 3 purchase. Repeat purchases on already approved Tier 1 terms stay automatic.
+- **To approve in the browser instead:** the user runs `npx -y @aigora/mcp@0.7.3 wallet caps --approval-mode browser` in their own terminal. A local `127.0.0.1` page then opens for each new Tier 1 seller or changed terms, and for every Tier 2 or Tier 3 purchase. Repeat purchases on already approved Tier 1 terms stay automatic.
 - **Wallets created with 0.6.0 or earlier** keep browser approval until the user changes it.
-- **Upgrading is one-way.** Opening an older wallet with 0.7.2 migrates its ledger. Versions `<= 0.6.0` then refuse it with `ledger_schema_mismatch`.
+- **Upgrading is one-way.** Opening an older wallet with 0.7.2+ migrates its ledger. Versions `<= 0.6.0` then refuse it with `ledger_schema_mismatch`.
 - **Limits do not protect the deposit if the key is stolen.** Keep `$5` or less in the wallet.
 
 The limits are a safety net, not permission. Call `buy_service` only for a purchase the user asked for.
@@ -36,7 +36,7 @@ The limits are a safety net, not permission. Call `buy_service` only for a purch
 ## 3. Browse for free first
 
 ```bash
-npx -y @aigora/mcp@0.7.2 discover
+npx -y @aigora/mcp@0.7.3 discover
 ```
 
 Or call `list_services` (`source: "aigora"`, `curated: true`) over MCP. Show the live listing and price. Never quote a price from memory, and never ask for a wallet just to browse.
@@ -44,7 +44,7 @@ Or call `list_services` (`source: "aigora"`, `curated: true`) over MCP. Show the
 ## 4. Setup (the user runs it, Node.js 24+)
 
 ```bash
-npx -y @aigora/mcp@0.7.2 onboard
+npx -y @aigora/mcp@0.7.3 onboard
 ```
 
 It connects the chosen clients, shows services for free and lets the user stop without a wallet. If they opt in, it creates the wallet, shows the full address for `/fund` and can be rerun to resume. Setup never buys anything.
@@ -52,16 +52,16 @@ It connects the chosen clients, shows services for free and lets the user stop w
 **Servers without a desktop (SSH, persistent containers):**
 
 ```bash
-npx -y @aigora/mcp@0.7.2 onboard --headless --keystore file-auto
+npx -y @aigora/mcp@0.7.3 onboard --headless --keystore file-auto
 ```
 
 - `file-auto` keeps the key **unencrypted** in `~/.aigora/pay/keystore.key.json`, readable only by that user account. Say so before the user chooses it.
 - It is also the automatic fallback when no desktop keystore is available. macOS Keychain, Linux `secret-tool` and Windows DPAPI are used when present. `--keystore file` encrypts the key with a passphrase.
 - Temporary container storage (`overlayfs`, `tmpfs`) is refused.
 
-**Paying clients:** Claude Code, Codex CLI, OpenCode, OpenClaw and Antigravity (`agy`). Cursor, Claude Desktop, claude.ai, Gemini CLI and Hermes can read and prepare intents only. For manual configuration, see the `aigora-mcp` install guide. Always pin `@aigora/mcp@0.7.2`, never `@latest`, when a wallet exists.
+**Paying clients:** Claude Code, Codex CLI, OpenCode, OpenClaw and Antigravity (`agy`). Cursor, Claude Desktop, claude.ai, Gemini CLI and Hermes can read and prepare intents only. For manual configuration, see the `aigora-mcp` install guide. Always pin `@aigora/mcp@0.7.3`, never `@latest`, when a wallet exists.
 
-**Wallet commands for the user (`npx -y @aigora/mcp@0.7.2 wallet <command>`):**
+**Wallet commands for the user (`npx -y @aigora/mcp@0.7.3 wallet <command>`):**
 
 | Command | What it does |
 |---|---|
@@ -138,13 +138,13 @@ Explain the reason and stop. More money does not fix a frozen, expired or capped
 | `network_mismatch` | Wallet and seller are on different networks. Funding does not help. |
 | `host_unsupported` | This client cannot pay. Use a paying client from section 4. |
 | `runtime_unsafe` | Clear `NODE_OPTIONS` for the server entry and reload MCP. |
-| `ledger_schema_mismatch` | An older package opened an upgraded wallet. Pin `@aigora/mcp@0.7.2`. |
+| `ledger_schema_mismatch` | An older package opened an upgraded wallet. Pin `@aigora/mcp@0.7.3`. |
 | `storage_path_unsafe` | Wallet folder must be private and on a local persistent disk. |
 
 ## 10. Check a seller's endpoint
 
 ```bash
-npx -y @aigora/mcp@0.7.2 validate <url> [--method POST|GET] [--pay-to <0xAddress>] [--require-browser] [--json]
+npx -y @aigora/mcp@0.7.3 validate <url> [--method POST|GET] [--pay-to <0xAddress>] [--require-browser] [--json]
 ```
 
 Read-only: it uses no keys and spends nothing.
