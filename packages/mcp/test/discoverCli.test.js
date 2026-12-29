@@ -159,13 +159,13 @@ it('sanitizes control and BiDi characters in remote catalog entries and formats 
     price_mode: 'quoted_on_402',
   });
   expect(summary[4]).not.toHaveProperty('price_usdc');
-  const human = formatDiscoverHuman(summary, '0.7.4');
+  const human = formatDiscoverHuman(summary, '0.7.5');
   expect(human).toContain('Web Extract [2J (#9993) · 0.01 USDC');
   expect(human).toContain('X Search (#10000) · quoted on 402');
   expect(human).toContain('Free Health Ping (#10004) · free');
   expect(human).toContain('Unpriced Listing (#10005) · price on quote');
   expect(human).toContain('Upto Zero Base (#10006) · quoted on 402');
-  expect(human).toContain('npx -y @aigora/mcp@0.7.4 onboard');
+  expect(human).toContain('npx -y @aigora/mcp@0.7.5 onboard');
 
   const outJson = [];
   expect(await execute(parseArgs(['discover', '--json']), {

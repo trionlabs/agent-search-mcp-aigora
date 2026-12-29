@@ -232,4 +232,58 @@ describe('current registered selected operation, without a second catalogue', ()
     expect(seenSignal?.aborted).toBe(true);
     expect(x.readRegistration).not.toHaveBeenCalled();
   });
+  it('supports dual outputSchemaHashes for open-sales transition while failing closed on tampered or malformed hashes', async () => {
+    const tubeFixture = coreFixtures.fixtures.find(f => f.operationId === 'tube_summary' && f.serviceVersion === '2');
+    expect(tubeFixture).toBeDefined();
+    const oldSchema = structuredClone(tubeFixture.card.output_schema);
+    const newSchema = structuredClone(tubeFixture.card.output_schema);
+    newSchema.properties.limitations.const[2] = 'Audio and visuals were not inspected. Exact passages do not prove semantic support; quality and billing remain unaccepted.';
+    const tamperedSchema = structuredClone(tubeFixture.card.output_schema);
+    tamperedSchema.properties.limitations.const[2] = 'Audio and visuals were not inspected. Tampered limitation.';
+
+    const oldHash = await directDigest(canonicalDirectData(oldSchema), webcrypto);
+    const newHash = await directDigest(canonicalDirectData(newSchema), webcrypto);
+    const inputHash = await directDigest(canonicalDirectData(tubeFixture.card.input_schema), webcrypto);
+    expect(oldHash).toBe('0e26bd801acb9b704464c694aa52d9f0ef2148ce2d8c358b3531a78acc7bf4d3');
+    expect(newHash).toBe('2fdc1917a6dc34b40e07c501d50edb839e182ceca511f082492b792fcaae01fe');
+
+    const runWith = async (outputSchemaVariant, profileOverride = {}) => {
+      const x = await setup();
+      const card = { ...structuredClone(tubeFixture.card), output_schema: outputSchemaVariant };
+      const declared = card.seller_declaration;
+      const canonicalRegistry = declared.registration.identity_registry.toLowerCase();
+      const targetAgentDocId = `${declared.registration.chain_id}_${canonicalRegistry}_${declared.registration.agent_id}`;
+      const profile = { ...x.profile, agent_doc_id: targetAgentDocId, chainId: declared.registration.chain_id,
+        contract_addr: canonicalRegistry, agentId: declared.registration.agent_id, agent_wallet: declared.payment.pay_to,
+        services: [{ service_doc_id: serviceDocId, ...tubeFixture.metadataEndpoint }] };
+      const registration = { ...x.registration, chainId: declared.registration.chain_id, identityRegistry: canonicalRegistry,
+        agentId: declared.registration.agent_id, agentWallet: declared.payment.pay_to };
+      const readDocument = async target => {
+        const value = target.kind === 'descriptor' ? card : { active: true, x402Support: true,
+          services: [{ name: 'web', endpoint: card.url, version: tubeFixture.serviceVersion }] };
+        const text = JSON.stringify(value);
+        return { text, fetchedAt: now, integrity: 'https', contentHash: await directDigest(text, webcrypto) };
+      };
+      const resolver = x.module.createDirectSelectionResolver({ ...x.capabilities,
+        chain: { chainId: declared.registration.chain_id, identityRegistry: canonicalRegistry },
+        readProfile: async () => profile, readRegistration: async () => registration, readPublicDocument: readDocument,
+        profiles: [{ serviceKey: 'tube-summary-v2', operationId: 'tube_summary', serviceVersion: '2', path: '/tube/summary',
+          inputSchemaHash: inputHash, outputSchemaHash: oldHash, outputSchemaHashes: [oldHash, newHash],
+          recoveryProfile: 'aigora-private-get-v1', deliveryPolicy: 'canonical_receipt', maxTimeoutSeconds: 120,
+          ...profileOverride }] });
+      return resolver({ agentDocId: targetAgentDocId, serviceDocId });
+    };
+
+    const liveRes = await runWith(oldSchema);
+    expect(liveRes).toMatchObject({ status: 'candidate', binding: { service: 'tube_summary', outputSchemaHash: oldHash } });
+    const openSalesRes = await runWith(newSchema);
+    expect(openSalesRes).toMatchObject({ status: 'candidate', binding: { service: 'tube_summary', outputSchemaHash: newHash } });
+    expect(openSalesRes.contractHash).not.toBe(liveRes.contractHash);
+
+    // Tampered schema and malformed profile hash lists must fail closed.
+    expect(await runWith(tamperedSchema)).toEqual({ status: 'unsupported' });
+    expect(await runWith(oldSchema, { outputSchemaHashes: [] })).toEqual({ status: 'unsupported' });
+    expect(await runWith(oldSchema, { outputSchemaHashes: [newHash] })).toEqual({ status: 'unsupported' });
+    expect(await runWith(oldSchema, { outputSchemaHashes: [oldHash, 'not-a-sha256'] })).toEqual({ status: 'unsupported' });
+  });
 });

@@ -1,4 +1,4 @@
-// Isolated local paid-result cache (Provisional AD-419, amending OA-485 on local MCP path only).
+// Isolated local paid-result cache for the local MCP path.
 // Stores untrusted paid results strictly in sibling `~/.aigora/results/<purchaseId>.json`
 // (NEVER inside `~/.aigora/pay/`), with atomic 0600 writes, TOCTOU-free O_NOFOLLOW+fstat reads,
 // local-FS policy verification, 5-tuple owner/client binding, TTL & bounded disk quota, and UTF-8

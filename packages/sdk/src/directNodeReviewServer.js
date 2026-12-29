@@ -1,5 +1,5 @@
 // Private, Node-only human channel. Exported only as the private `./direct/node/review` path for the
-// local OA-453 payment process; never through the public SDK entry or MCP.
+// local payment process; never through the public SDK entry or MCP.
 import { createServer } from 'node:http';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
@@ -296,7 +296,7 @@ async function runLockedPrompt({ display, expiresAtMs, showBrowser, signal, lost
   } catch { return lost; } finally { decisionOpen = false; }
 }
 
-/** Ask the human one question on a one-shot 127.0.0.1 page (OA-453). Resolves to exactly 'approve',
+/** Ask the human one question on a one-shot 127.0.0.1 page. Resolves to exactly 'approve',
  * 'reject' or 'unavailable'. An answer must carry the action ID and sha256 of the canonical display.
  * Expiry (at most 5 minutes), an abort, a browser that fails to open within 5 s, or a page already
  * open in this process all give 'unavailable'; no timer approves. The URL is a host capability. */
@@ -317,7 +317,7 @@ export async function openNodeHumanDecision({ display, expiresAtMs, showBrowser,
   });
 }
 
-/** Ask the human for a local file-keystore passphrase on a one-shot 127.0.0.1 page (Provisional AD-405).
+/** Ask the human for a local file-keystore passphrase on a one-shot 127.0.0.1 page.
  * Reuses the hardened capability-fragment server core, never echoes the passphrase in HTTP responses,
  * and shares the single-open-page guard with openNodeHumanDecision.
  * @param {{display: unknown, expiresAtMs: number, showBrowser: (url: string) => unknown, signal?: AbortSignal}} options

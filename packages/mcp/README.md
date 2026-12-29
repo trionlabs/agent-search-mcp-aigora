@@ -9,9 +9,9 @@ Aigora MCP client bridge & opt-in local Celo x402 burner wallet. Connects any st
 For Claude Code, Codex, OpenCode, OpenClaw or Antigravity, paste this once in your terminal.
 
 ```bash
-npx -y @aigora/mcp@0.7.4 onboard
+npx -y @aigora/mcp@0.7.5 onboard
 # Or on headless servers / SSH sessions (zero-GUI 3-Tier mode):
-npx -y @aigora/mcp@0.7.4 onboard --headless --keystore file-auto
+npx -y @aigora/mcp@0.7.5 onboard --headless --keystore file-auto
 ```
 
 Choose one or more clients and preview a catalog listing for free. Press Enter at the payment question
@@ -67,7 +67,7 @@ To browse curated services immediately without restarting your MCP client (zero 
 zero wallet lookup, zero spend):
 
 ```bash
-npx -y @aigora/mcp@0.7.4 discover
+npx -y @aigora/mcp@0.7.5 discover
 ```
 
 For a standard `upto` quote, provide `maxAmountUsdc` and review the maximum. Only Celo
@@ -93,15 +93,15 @@ npx @aigora/mcp@latest run [--url https://…/mcp]
 npx @aigora/mcp@latest validate <url> [--method POST|GET] [--chain 42220|11142220] [--pay-to <0xAddress>] [--origin https://aigora.org] [--require-browser] [--json]
 
 # Opt-in local <= 5 USDC petty-cash burner wallet (defaults to celo-mainnet):
-npx -y @aigora/mcp@0.7.4 wallet init [--client claude-code|codex|openclaw|opencode|antigravity] [--network celo-mainnet|celo-sepolia-rc] [--keystore auto|file-auto|file] [--headless] [--allow-assistant]
-npx -y @aigora/mcp@0.7.4 wallet status
-npx -y @aigora/mcp@0.7.4 wallet log
-npx -y @aigora/mcp@0.7.4 wallet freeze
-npx -y @aigora/mcp@0.7.4 wallet unfreeze
-npx -y @aigora/mcp@0.7.4 wallet caps [--per-call U] [--daily U] [--total U] [--days N] [--burst-count N] [--burst-window S] [--renew] [--tier2-policy model_confirm|allowlist] [--tier3|--no-tier3] [--approval-mode auto|browser] [--headless]
-npx -y @aigora/mcp@0.7.4 wallet allow --add <serviceKey> [--label <text>] | --remove <serviceKey> [--headless] [--allow-assistant] | --list
-npx -y @aigora/mcp@0.7.4 wallet sweep --to <0xAddress> [--amount <usdc>] [--asset USDC|USDT|USAT]
-npx -y @aigora/mcp@0.7.4 wallet retire [--force] [--headless]
+npx -y @aigora/mcp@0.7.5 wallet init [--client claude-code|codex|openclaw|opencode|antigravity] [--network celo-mainnet|celo-sepolia-rc] [--keystore auto|file-auto|file] [--headless] [--allow-assistant]
+npx -y @aigora/mcp@0.7.5 wallet status
+npx -y @aigora/mcp@0.7.5 wallet log
+npx -y @aigora/mcp@0.7.5 wallet freeze
+npx -y @aigora/mcp@0.7.5 wallet unfreeze
+npx -y @aigora/mcp@0.7.5 wallet caps [--per-call U] [--daily U] [--total U] [--days N] [--burst-count N] [--burst-window S] [--renew] [--tier2-policy model_confirm|allowlist] [--tier3|--no-tier3] [--approval-mode auto|browser] [--headless]
+npx -y @aigora/mcp@0.7.5 wallet allow --add <serviceKey> [--label <text>] | --remove <serviceKey> [--headless] [--allow-assistant] | --list
+npx -y @aigora/mcp@0.7.5 wallet sweep --to <0xAddress> [--amount <usdc>] [--asset USDC|USDT|USAT]
+npx -y @aigora/mcp@0.7.5 wallet retire [--force] [--headless]
 ```
 
 *(Note: policy-loosening and fund-moving commands — `unfreeze`, `sweep`, `allow --add`, `--tier3`, `--approval-mode auto`, `--renew`, or raising caps — always require an interactive human terminal and typed confirmation code; `--headless` works only for initial setup and rule-tightening changes.)*
@@ -117,11 +117,11 @@ npx -y @aigora/mcp@0.7.4 wallet retire [--force] [--headless]
 
 `wallet init` defaults to `--client claude-code` and `--network celo-mainnet` (Celo Mainnet `42220`, matching the default production MCP endpoint `https://mcp.aigora.org/mcp`). Pass `--network celo-sepolia-rc` to create a Celo Sepolia RC (`11142220`) wallet instead (next-step commands include `--url https://aigora-rc-mcp-vfl5n4ujkq-ey.a.run.app/mcp`). Keep the burner balance `<= 5 USDC` and fund only what you are willing to spend; use `wallet sweep --to <0xAddress>` (strict EIP-55 checksum check on mixed-case addresses; native CELO gas or Mainnet CIP-64 USDC fee currency; prints checksummed recipient, amount, network, and any pre-prompt `inFlightWarning` before confirmation, plus `status: "confirmed" | "submitted"`, `ledgerLogged`, and `txHash` on revert/timeout when available) to recover remaining USDC, `wallet caps` to adjust caps within v1 hard ceilings (`$0.10`/`$1`/`$5`, `1..7` days), or `wallet retire [--force]` (verifies BOTH zero USDC and zero native CELO balances via raw `eth_getBalance` hex validation before prompting unless `--force`, failing closed on `rpc_unavailable` or `balance_nonzero`; clean zero-balance retire removes file/DPAPI keystores and archives `~/.aigora/pay`; `--force` warns on non-zero/unverified balances and archives while keeping the keystore with `keystorePreserved: true` for file/DPAPI or OS keychain until funds are swept/verified).
 
-For wallet-enabled setups, pin the exact release (`@aigora/mcp@0.7.4`) rather than `@latest` so key-handling code does not auto-update silently (if you previously ran `init --client=claude-code` or configured `@aigora/mcp@latest`, replace it with `@aigora/mcp@0.7.4` before restarting):
-- **Claude Code:** `claude mcp add --scope user aigora -- npx -y @aigora/mcp@0.7.4 run`
-- **Codex:** `codex mcp add aigora -- npx -y @aigora/mcp@0.7.4 run`, then add `tool_timeout_sec = 330` under the existing `[mcp_servers.aigora]` section in `~/.codex/config.toml` (do not add a duplicate table header).
-- **OpenCode:** use `onboard` to install the appropriate config for your client. For manual setup, use a local server with `command: ["npx", "-y", "@aigora/mcp@0.7.4", "run"]`. For v1 use `mcp.aigora.timeout = 330000`. For v2 use `mcp.servers.aigora.timeout.execution = 330000`.
-- **OpenClaw:** add `aigora` under `mcp.servers` in `~/.openclaw/openclaw.json` (`{ "aigora": { "command": "npx", "args": ["-y", "@aigora/mcp@0.7.4", "run"], "requestTimeoutMs": 330000 } }`), then restart OpenClaw.
+For wallet-enabled setups, pin the exact release (`@aigora/mcp@0.7.5`) rather than `@latest` so key-handling code does not auto-update silently (if you previously ran `init --client=claude-code` or configured `@aigora/mcp@latest`, replace it with `@aigora/mcp@0.7.5` before restarting):
+- **Claude Code:** `claude mcp add --scope user aigora -- npx -y @aigora/mcp@0.7.5 run`
+- **Codex:** `codex mcp add aigora -- npx -y @aigora/mcp@0.7.5 run`, then add `tool_timeout_sec = 330` under the existing `[mcp_servers.aigora]` section in `~/.codex/config.toml` (do not add a duplicate table header).
+- **OpenCode:** use `onboard` to install the appropriate config for your client. For manual setup, use a local server with `command: ["npx", "-y", "@aigora/mcp@0.7.5", "run"]`. For v1 use `mcp.aigora.timeout = 330000`. For v2 use `mcp.servers.aigora.timeout.execution = 330000`.
+- **OpenClaw:** add `aigora` under `mcp.servers` in `~/.openclaw/openclaw.json` (`{ "aigora": { "command": "npx", "args": ["-y", "@aigora/mcp@0.7.5", "run"], "requestTimeoutMs": 330000 } }`), then restart OpenClaw.
 
 All human wallet setup disclosures, terminal confirmations (`yes`; legacy `evet` is still accepted), and local `127.0.0.1` browser approval/passphrase screens are in English. Both OS keystores (macOS Keychain, Linux `secret-tool`, Windows DPAPI) and `--keystore file` unlock lazily on the first `buy_service` call (zero prompts at client startup) and retry cleanly on subsequent calls after refusal, cancel, timeout, wrong passphrase, or signer restart without restarting your client.
 
@@ -135,7 +135,7 @@ Environment:
 | `AIGORA_API_KEY` | Optional Tier-1 API key — raises the read rate ceiling. Tx-intent tools need only a connected wallet, never a key. |
 | `AIGORA_RECEIPT_FEEDBACK_URL` | Optional opt-in off-chain receipt feedback endpoint (OFF by default in 0.7.4+; set to `default` to opt in and send signed EIP-712 delivery receipts to Aigora's production feedback receiver, or set an `https://` endpoint URL. In 0.7.3 it defaults ON and `""` opts out). |
 
-`init` preserves existing servers and atomically adds or updates only the `aigora` entry, keeping any `env`, pinned `@aigora/mcp@x.y.z` package version, and custom `--url` override you already configured (and automatically pinning `@aigora/mcp@0.7.4` when a local wallet exists). Existing hosted HTTP/SSE `aigora` entries and invalid JSON are refused and never overwritten. Tier 0 needs no key; add `env.AIGORA_API_KEY` to the entry only when using a real Tier-1 key.
+`init` preserves existing servers and atomically adds or updates only the `aigora` entry, keeping any `env`, pinned `@aigora/mcp@x.y.z` package version, and custom `--url` override you already configured (and automatically pinning `@aigora/mcp@0.7.5` when a local wallet exists). Existing hosted HTTP/SSE `aigora` entries and invalid JSON are refused and never overwritten. Tier 0 needs no key; add `env.AIGORA_API_KEY` to the entry only when using a real Tier-1 key.
 
 For Claude Code, `init` uses top-level `mcpServers` in `~/.claude.json`, the default
 [user configuration](https://code.claude.com/docs/en/mcp#mcp-installation-scopes). It retains unrelated

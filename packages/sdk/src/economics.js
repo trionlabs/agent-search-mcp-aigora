@@ -1,7 +1,6 @@
-// Canonical Aigora bounty money-math — a JS port of contracts/src/lib/AigoraEconomics.sol (the on-chain
-// source of truth). MUST stay byte-identical in VALUES to services/mcp/src/intents/economics.js (the
-// server tx-intent path) — both are cross-checked against contracts/test/lib/AigoraEconomics.t.sol golden
-// values (see test/economics.test.js, which pins the canon table). ALL amounts are USDC base units
+// Canonical Aigora bounty money-math — a JS port of AigoraEconomics.sol (the on-chain
+// source of truth). MUST stay byte-identical in VALUES to the server tx-intent path —
+// cross-checked against on-chain golden values (see test/economics.test.js). ALL amounts are USDC base units
 // (6 decimals) as BigInt, so integer division matches Solidity EXACTLY and the values feed viem uint256/
 // uint96 encoding without float rounding. This is the CLIENT-side home (M8 form + M7 preview); the contract
 // is the ultimate arbiter (a wrong amount reverts), and these tests guard against drift from the canon.

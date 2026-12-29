@@ -1,4 +1,20 @@
-> **Current release (`0.7.4`):** See [`packages/mcp/RELEASE_NOTES.md`](packages/mcp/RELEASE_NOTES.md) and [`packages/mcp/release/0.7.4.json`](packages/mcp/release/0.7.4.json) (`sha256: ec8b1cdaa7eb5b7ec0bef5c3ba54f494ebb610bb6578f82c3e3f9bcc0e671a2d`). `@aigora/mcp@0.7.4` runs on Node `24+` and builds deterministically under Node `24.21.0` with zero runtime dependencies, zero high/critical `npm audit` vulnerabilities (`npm audit --audit-level=high`), and 100% `checkJs` typechecking across `packages/{sdk,pay,mcp}`. Releases `0.1.0`–`0.7.4` were published from the owner's machine with npm 2FA (`owner-2fa-no-provenance`); OIDC `--provenance` via `.github/workflows/release.yml` targets `0.7.5+`.
+> **Current release candidate (`0.7.5`):** See [`packages/mcp/RELEASE_NOTES.md`](packages/mcp/RELEASE_NOTES.md) and [`packages/mcp/release/0.7.5.json`](packages/mcp/release/0.7.5.json) (`sha256: 39bf9e30d6663f9b0936b53a202661cd78cefd814db8798906d2450a7004d293`). `@aigora/mcp@0.7.5` runs on Node `24+` and builds deterministically under Node `24.21.0` with zero runtime dependencies, zero high/critical `npm audit` vulnerabilities (`npm audit --audit-level=high`), and 100% `checkJs` typechecking across `packages/{sdk,pay,mcp}`. Releases `0.1.0`–`0.7.4` were published from the owner's machine with npm 2FA (`owner-2fa-no-provenance`); `0.7.5+` targets npm OIDC trusted publishing with SLSA `--provenance` via `.github/workflows/release.yml`.
+
+## 0.7.5
+
+# @aigora/mcp 0.7.5 — Hardening, Host Refusal Guidance, Dual-Hash Compat & OSS Hygiene
+
+- **Actionable `serve-pay` / bridge refusals (`bridge.js`):** returns `isError: true` alongside structured `{ code, message, nextStep, retryable: false }` guidance on `host_unsupported` and `target_unavailable`, listing supported paying clients (`claude-code`, `codex`, `opencode`, `openclaw`, `antigravity`) and noting that `cursor` and `claude-desktop` are read/intent-only.
+- **Refusal guidance & bridge error attribution fixes (`payHost.js`, `bridge.js`):** aligns `REFUSAL_GUIDANCE` keys with emitted refusal codes and attributes bridge errors accurately in stderr logs.
+- **Node `< 24` startup warning on `init` (`cli.js`):** warns clearly when running `init` under Node.js `< 24` so users upgrade before enabling local wallet flows.
+- **YouTube Summary v2 dual-hash compatibility (`profiles.json`, `preapprove.js`, `directSelection.js`):** accepts both `tube-summary-v2` canonical output schema hashes during seller transition while keeping strict hash verification intact.
+- **OSS source & docs comment hygiene:** strips internal tracking IDs and monorepo sibling-path notes from tarball-bundled source and docs with zero behavioral changes.
+
+`packages/mcp/release/0.7.5.json` qualifies this Node 24 tarball (`sha256: 39bf9e30d6663f9b0936b53a202661cd78cefd814db8798906d2450a7004d293`); `npm run verify:release` fails if the packed artifact or default URL diverges.
+
+---
+
+> **Previous published release (`0.7.4`):** See [`packages/mcp/RELEASE_NOTES.md`](packages/mcp/RELEASE_NOTES.md) and [`packages/mcp/release/0.7.4.json`](packages/mcp/release/0.7.4.json) (`sha256: ec8b1cdaa7eb5b7ec0bef5c3ba54f494ebb610bb6578f82c3e3f9bcc0e671a2d`). `@aigora/mcp@0.7.4` runs on Node `24+` and builds deterministically under Node `24.21.0` with zero runtime dependencies, zero high/critical `npm audit` vulnerabilities (`npm audit --audit-level=high`), and 100% `checkJs` typechecking across `packages/{sdk,pay,mcp}`. Releases `0.1.0`–`0.7.4` were published from the owner's machine with npm 2FA (`owner-2fa-no-provenance`); OIDC `--provenance` via `.github/workflows/release.yml` targets `0.7.5+`.
 
 # @aigora/mcp 0.7.4 — Partner Hardening Pack, Consent & Human-TTY Wallet Boundaries
 

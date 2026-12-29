@@ -202,8 +202,17 @@ export async function execute(parsed, io = {}) {
         }
       };
 
+      const warnIfOldNode = () => {
+        const nodeVersion = io.nodeVersion ?? process.versions.node;
+        const nodeMajor = parseNodeMajor(nodeVersion);
+        if (!Number.isFinite(nodeMajor) || nodeMajor < 24) {
+          err(`aigora-mcp: warning: Node.js 24+ is required by @aigora/mcp (current: v${String(nodeVersion).replace(/^v/i, '')}); read-only bridge works, but onboard and local burner wallet payments require Node.js 24 LTS (https://nodejs.org/).`);
+        }
+      };
+
       const requestedClient = (parsed.client ?? '').trim();
       if (requestedClient === 'all') {
+        warnIfOldNode();
         const summary = await installAllClientConfigs({
           env: io.env ?? process.env,
           platform: io.platform,
@@ -234,6 +243,7 @@ export async function execute(parsed, io = {}) {
         err(`Unknown --client. Supported: ${snip.clients.join(', ')}, all`);
         return 2;
       }
+      warnIfOldNode();
       try {
         const result = await install(snip.client, { env: io.env ?? process.env, platform: io.platform });
         if (!result.ok) {

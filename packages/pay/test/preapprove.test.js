@@ -471,4 +471,51 @@ describe('Provisional AD-419: first-party curated service pre-approval', () => {
       } finally { ledger.close(); }
     }
   });
+
+  it('accepts BOTH legacy live and new open-sales outputSchemaHash for tube-summary-v2 while rejecting tampered hashes as schema_drifted', async () => {
+    const OLD_TUBE_HASH = '0e26bd801acb9b704464c694aa52d9f0ef2148ce2d8c358b3531a78acc7bf4d3';
+    const NEW_TUBE_HASH = '2fdc1917a6dc34b40e07c501d50edb839e182ceca511f082492b792fcaae01fe';
+    const TAMPERED_HASH = 'f'.repeat(64);
+    const items = listFirstPartyProfiles();
+    const tube = items.find(i => i.serviceKey === 'tube-summary-v2');
+    expect(tube?.outputSchemaHash).toBe(OLD_TUBE_HASH);
+    expect(tube?.outputSchemaHashes).toEqual([OLD_TUBE_HASH, NEW_TUBE_HASH]);
+
+    for (const allowedHash of [OLD_TUBE_HASH, NEW_TUBE_HASH]) {
+      const { ledger, policy: p } = makeWallet();
+      try {
+        const select = vi.fn(async () => liveSelectionFor(tube, { candidate: { outputSchemaHash: allowedHash } }));
+        const res = await preapproveFirstPartyServices({
+          ledger,
+          policy: p,
+          select,
+          row: MAINNET,
+          profiles: PROFILES.filter(pr => pr.serviceKey === 'tube-summary-v2'),
+          now: () => NOW,
+        });
+        expect(res.skipped).toEqual([]);
+        expect(res.approved).toHaveLength(1);
+        expect(res.approved[0].serviceKey).toBe('tube-summary-v2');
+        const expectedPrint = fingerprint({ ...liveSelectionFor(tube, { candidate: { outputSchemaHash: allowedHash } }).candidate, asset: USDC_INFO.address });
+        expect(res.approved[0].fingerprints).toContain(expectedPrint);
+      } finally { ledger.close(); }
+    }
+
+    // Tampered hash MUST fail closed as schema_drifted with zero approvals recorded.
+    const { ledger, policy: p } = makeWallet();
+    try {
+      const select = vi.fn(async () => liveSelectionFor(tube, { candidate: { outputSchemaHash: TAMPERED_HASH } }));
+      const res = await preapproveFirstPartyServices({
+        ledger,
+        policy: p,
+        select,
+        row: MAINNET,
+        profiles: PROFILES.filter(pr => pr.serviceKey === 'tube-summary-v2'),
+        now: () => NOW,
+      });
+      expect(res.approved).toEqual([]);
+      expect(res.skipped).toEqual([{ serviceKey: 'tube-summary-v2', label: tube.label, reason: 'schema_drifted' }]);
+      expect(ledger.approvals(p.wallet)).toEqual([]);
+    } finally { ledger.close(); }
+  });
 });

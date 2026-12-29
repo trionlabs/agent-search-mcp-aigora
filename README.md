@@ -1,6 +1,6 @@
 # @aigora/mcp
 
-Aigora MCP client bridge & opt-in local Celo x402 burner wallet (`@aigora/mcp@0.7.4`, Node `24+`). Connects any stdio MCP client (Claude Code, Codex, OpenCode, OpenClaw, Antigravity, Cursor, Claude Desktop, Hermes, custom) to the public **Aigora MCP server** (`https://mcp.aigora.org/mcp`) — the Celo agent registry, service catalog, task/registration toolset (`find_agent`, `list_services`, `rank_agent`, `get_agent_profile`, `list_tasks`, …), and free Celo docs search (`celo_search`, `celo_get`, `celo_latest`) over streamable-http — and optionally exposes 4 local `<= 5 USD` (USDC / USD₮ / USA₮ on Celo Mainnet) burner payment tools (`wallet_status`, `quote_service`, `buy_service`, `get_purchase`) on supported paying clients via a pinned `serve-pay` entry or unified `run` bridge when a local wallet exists.
+Aigora MCP client bridge & opt-in local Celo x402 burner wallet (`@aigora/mcp@0.7.5`, Node `24+`). Connects any stdio MCP client (Claude Code, Codex, OpenCode, OpenClaw, Antigravity, Cursor, Claude Desktop, Hermes, custom) to the public **Aigora MCP server** (`https://mcp.aigora.org/mcp`) — the Celo agent registry, service catalog, task/registration toolset (`find_agent`, `list_services`, `rank_agent`, `get_agent_profile`, `list_tasks`, …), and free Celo docs search (`celo_search`, `celo_get`, `celo_latest`) over streamable-http — and optionally exposes 4 local `<= 5 USD` (USDC / USD₮ / USA₮ on Celo Mainnet) burner payment tools (`wallet_status`, `quote_service`, `buy_service`, `get_purchase`) on supported paying clients via a pinned `serve-pay` entry or unified `run` bridge when a local wallet exists.
 
 **Payment consent default:** New `0.7.x` local wallets start in `approvalMode: "auto"`: verified Aigora-native services pay autonomously within your local caps (`<= $0.10/call`, `<= $1/24h`, `<= $5/7d`), external Self-verified services require `confirmQuote` after you confirm seller/price/payee (or pre-allowlist via `wallet allow`), and unverified URLs stay disabled unless opted in. Switch to `wallet caps --approval-mode browser` anytime if you prefer local `127.0.0.1` browser approvals for new/changed sellers, Tier 2/3 calls, over-cap amounts, and repeats (previously approved Tier 1 terms within caps still execute automatically). Off-chain receipt feedback telemetry is **OFF by default in 0.7.4+** (set `AIGORA_RECEIPT_FEEDBACK_URL=default` to opt in; in `0.7.3` it defaults ON and `AIGORA_RECEIPT_FEEDBACK_URL=""` opts out).
 
@@ -9,9 +9,9 @@ Aigora MCP client bridge & opt-in local Celo x402 burner wallet (`@aigora/mcp@0.
 For Claude Code, Codex, OpenCode, OpenClaw or Antigravity, paste this once in your terminal:
 
 ```bash
-npx -y @aigora/mcp@0.7.4 onboard
+npx -y @aigora/mcp@0.7.5 onboard
 # Or on headless servers / SSH sessions (zero-GUI 3-Tier mode):
-npx -y @aigora/mcp@0.7.4 onboard --headless --keystore file-auto
+npx -y @aigora/mcp@0.7.5 onboard --headless --keystore file-auto
 ```
 
 Choose one or more clients and preview a catalog listing for free. Press Enter at the payment question to finish without creating a wallet. New connections pair hosted HTTP (`https://mcp.aigora.org/mcp`) for discovery with a separate pinned `aigora-pay` (`serve-pay`) entry for local payment tools (with `tool_timeout_sec = 330` in Codex), while existing compatible pinned `run` setups stay in place.
@@ -19,7 +19,7 @@ Choose one or more clients and preview a catalog listing for free. Press Enter a
 To browse curated services immediately without restarting your MCP client (zero keys, zero wallet lookup, zero spend):
 
 ```bash
-npx -y @aigora/mcp@0.7.4 discover
+npx -y @aigora/mcp@0.7.5 discover
 ```
 
 ### Free Celo Docs (Celo Build)
@@ -37,21 +37,21 @@ npx @aigora/mcp@latest init --client=all
 
 # Custom client / debugging — run the unified bridge or local payment server directly:
 npx @aigora/mcp@latest run [--url https://…/mcp]
-npx -y @aigora/mcp@0.7.4 serve-pay
+npx -y @aigora/mcp@0.7.5 serve-pay
 
 # Validate any Celo USDC/USD₮/USA₮ x402 endpoint (7 read-only checks; zero keys, zero signing, zero spend):
 npx @aigora/mcp@latest validate <url> [--method POST|GET] [--chain 42220|11142220] [--pay-to <0xAddress>] [--origin https://aigora.org] [--require-browser] [--json]
 
 # Opt-in local <= 5 USD petty-cash burner wallet (defaults to celo-mainnet):
-npx -y @aigora/mcp@0.7.4 wallet init [--client claude-code|codex|openclaw|opencode|antigravity] [--network celo-mainnet|celo-sepolia-rc] [--keystore auto|file-auto|file] [--headless] [--allow-assistant]
-npx -y @aigora/mcp@0.7.4 wallet status
-npx -y @aigora/mcp@0.7.4 wallet log
-npx -y @aigora/mcp@0.7.4 wallet freeze
-npx -y @aigora/mcp@0.7.4 wallet unfreeze
-npx -y @aigora/mcp@0.7.4 wallet caps [--per-call U] [--daily U] [--total U] [--days N] [--burst-count N] [--burst-window S] [--renew] [--tier2-policy model_confirm|allowlist] [--tier3|--no-tier3] [--approval-mode auto|browser] [--headless]
-npx -y @aigora/mcp@0.7.4 wallet allow --add <serviceKey> [--label <text>] | --remove <serviceKey> [--headless] [--allow-assistant] | --list
-npx -y @aigora/mcp@0.7.4 wallet sweep --to <0xAddress> [--amount <usdc>] [--asset USDC|USDT|USAT]
-npx -y @aigora/mcp@0.7.4 wallet retire [--force] [--headless]
+npx -y @aigora/mcp@0.7.5 wallet init [--client claude-code|codex|openclaw|opencode|antigravity] [--network celo-mainnet|celo-sepolia-rc] [--keystore auto|file-auto|file] [--headless] [--allow-assistant]
+npx -y @aigora/mcp@0.7.5 wallet status
+npx -y @aigora/mcp@0.7.5 wallet log
+npx -y @aigora/mcp@0.7.5 wallet freeze
+npx -y @aigora/mcp@0.7.5 wallet unfreeze
+npx -y @aigora/mcp@0.7.5 wallet caps [--per-call U] [--daily U] [--total U] [--days N] [--burst-count N] [--burst-window S] [--renew] [--tier2-policy model_confirm|allowlist] [--tier3|--no-tier3] [--approval-mode auto|browser] [--headless]
+npx -y @aigora/mcp@0.7.5 wallet allow --add <serviceKey> [--label <text>] | --remove <serviceKey> [--headless] [--allow-assistant] | --list
+npx -y @aigora/mcp@0.7.5 wallet sweep --to <0xAddress> [--amount <usdc>] [--asset USDC|USDT|USAT]
+npx -y @aigora/mcp@0.7.5 wallet retire [--force] [--headless]
 ```
 
 *(Policy-loosening and fund-moving commands — `unfreeze`, `sweep`, `allow --add`, `--tier3`, `--approval-mode auto`, `--renew`, or raising caps — always require an interactive human terminal and typed confirmation code; `--headless` works only for initial setup and rule-tightening changes.)*
@@ -65,7 +65,7 @@ npx -y @aigora/mcp@0.7.4 wallet retire [--force] [--headless]
 - **Tier 2 (`verified_external`):** catalog ERC-8004 external services with strict `agentWallet` payee verification (`payee_mismatch`/`payee_not_set` fail-closed) and live on-chain `SelfAgentRegistry` verification — probe with `quote_service`, confirm seller/price/payee with the user, then pass `buy_service({ ..., confirmQuote })` (or pre-allowlist via `wallet allow`).
 - **Tier 3 (`unverified_external`):** direct URLs or unverified catalog endpoints — disabled by default (`tier3_disabled`); opt in explicitly with `wallet caps --tier3` and use `quote_service` + `confirmQuote` (or `approvalMode: "browser"`).
 
-For wallet-enabled setups, pin the exact release (`@aigora/mcp@0.7.4`) rather than `@latest` so key-handling code does not auto-update silently. See [`packages/mcp/README.md`](packages/mcp/README.md) and [`packages/mcp/docs/index.md`](packages/mcp/docs/index.md) for the complete funding, `upto`, keystore, and recovery guide.
+For wallet-enabled setups, pin the exact release (`@aigora/mcp@0.7.5`) rather than `@latest` so key-handling code does not auto-update silently. See [`packages/mcp/README.md`](packages/mcp/README.md) and [`packages/mcp/docs/index.md`](packages/mcp/docs/index.md) for the complete funding, `upto`, keystore, and recovery guide.
 
 Environment:
 
@@ -132,7 +132,7 @@ openclaw mcp add aigora --command npx --arg @aigora/mcp@latest --arg run
 
 ## Development & reproducible release verification
 
-`@aigora/mcp@0.7.4` runs on Node `24+` (`>= 24`) and builds deterministically under Node `24.21.0` (`packages/mcp/release/0.7.4.json`). Historical `0.1.0` through `0.7.4` releases were published from the maintainer's machine with npm 2FA (`owner-2fa-no-provenance`, without SLSA provenance); `0.7.5+` targets `.github/workflows/release.yml` npm OIDC trusted publishing with SLSA `--provenance`. Automated CI and release workflows enforce `npm audit --audit-level=high`. Reproducing the exact `0.7.4` tarball integrity (with 100% `checkJs` typechecking across `sdk`, `pay`, and `mcp`) requires installing all three workspace lockfiles under Node `24.21.0`:
+`@aigora/mcp@0.7.5` runs on Node `24+` (`>= 24`) and builds deterministically under Node `24.21.0` (`packages/mcp/release/0.7.5.json`). Historical `0.1.0` through `0.7.4` releases were published from the maintainer's machine with npm 2FA (`owner-2fa-no-provenance`, without SLSA provenance); `0.7.5+` targets `.github/workflows/release.yml` npm OIDC trusted publishing with SLSA `--provenance`. Automated CI and release workflows enforce `npm audit --audit-level=high`. Reproducing the exact `0.7.5` tarball integrity (with 100% `checkJs` typechecking across `sdk`, `pay`, and `mcp`) requires installing all three workspace lockfiles under Node `24.21.0`:
 
 ```bash
 npm --prefix packages/sdk ci --ignore-scripts

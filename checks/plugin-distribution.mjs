@@ -173,7 +173,7 @@ test('snapshot_check_is_nonmutating_and_rejects_unrelated_output', async (t) => 
   assert.deepEqual(await snapshot(f.packageRoot), withExtra);
 });
 
-const BRIDGE_BASE = 'b25f7b28a1fb242b8130d4ea9020a86fa55560fa';
+const BRIDGE_BASE = 'd73da3c0709435aaa4e19262211319276e72ca28';
 const NATIVE_PATHS = [
   '.agents/plugins/marketplace.json', '.claude-plugin/marketplace.json',
   'plugins/aigora/plugin.json', 'plugins/aigora/mcp.json',
@@ -347,7 +347,7 @@ test('new_plugin_paths_excluded_from_npm_roster', async (t) => {
   const packageJson = JSON.parse(await readFile(join(f.packageRoot, 'packages/mcp/package.json'), 'utf8'));
   assert(!packageJson.files.includes('plugins/'));
   assert(!packageJson.files.includes('.github/'));
-  assert.equal(packageJson.version, '0.7.4');
+  assert.equal(packageJson.version, '0.7.5');
 });
 
 test('workspace_layout_frozen_npm_inputs_and_roster', async (t) => {
@@ -380,9 +380,9 @@ test('workspace_layout_frozen_npm_inputs_and_roster', async (t) => {
   assert.equal(ok.baseCommit, base);
   assert.equal(ok.filesChecked, 6);
 
-  // Published @aigora/mcp manifest stays 0.7.4 and excludes plugins/ and .github/.
+  // Published @aigora/mcp manifest stays 0.7.5 and excludes plugins/ and .github/.
   const mcpPkg = JSON.parse(await readFile(join(ROOT, 'packages/mcp/package.json'), 'utf8'));
-  assert.equal(mcpPkg.version, '0.7.4');
+  assert.equal(mcpPkg.version, '0.7.5');
   assert(!mcpPkg.files.includes('plugins/'));
   assert(!mcpPkg.files.includes('.github/'));
 

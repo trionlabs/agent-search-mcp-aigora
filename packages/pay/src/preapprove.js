@@ -18,6 +18,17 @@ const LOWER_ADDRESS = /^0x[0-9a-f]{40}$/;
 const ZERO_ADDRESS = `0x${'0'.repeat(40)}`;
 const AGENT_ID_RE = /^[0-9]{1,78}$/;
 const POSITIVE_ATOMIC_RE = /^[1-9]\d{0,11}$/;
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+
+function allowedProfileOutputHashes(profile) {
+  if (typeof profile?.outputSchemaHash !== 'string' || !SHA256_HEX_RE.test(profile.outputSchemaHash)) return null;
+  if (profile.outputSchemaHashes === undefined) return Object.freeze([profile.outputSchemaHash]);
+  if (!Array.isArray(profile.outputSchemaHashes) || profile.outputSchemaHashes.length === 0
+    || profile.outputSchemaHashes.length > 4
+    || !profile.outputSchemaHashes.every(h => typeof h === 'string' && SHA256_HEX_RE.test(h))
+    || !profile.outputSchemaHashes.includes(profile.outputSchemaHash)) return null;
+  return Object.freeze([...new Set(profile.outputSchemaHashes)]);
+}
 
 const SERVICE_LABELS = Object.freeze({
   'extract-v2': 'Aigora Web Extract',
@@ -62,6 +73,8 @@ export function listFirstPartyProfiles(profiles = PROFILES) {
       && typeof q.registryAgentId === 'string' && AGENT_ID_RE.test(q.registryAgentId)
       && typeof q.amountAtomic === 'string' && POSITIVE_ATOMIC_RE.test(q.amountAtomic));
     if (!provider) continue;
+    const outputSchemaHashes = allowedProfileOutputHashes(profile);
+    if (!outputSchemaHashes) continue;
     const payTo = String(provider.payTo).toLowerCase();
     const identityRegistry = String(provider.identityRegistry).toLowerCase();
     const agentDocId = `${FIRST_PARTY_CHAIN_ID}_${identityRegistry}_${provider.registryAgentId}`;
@@ -73,6 +86,7 @@ export function listFirstPartyProfiles(profiles = PROFILES) {
       path: profile.path,
       inputSchemaHash: profile.inputSchemaHash,
       outputSchemaHash: profile.outputSchemaHash,
+      outputSchemaHashes,
       maxTimeoutSeconds: profile.maxTimeoutSeconds,
       deliveryPolicy: profile.deliveryPolicy,
       recoveryProfile: profile.recoveryProfile,
@@ -185,7 +199,10 @@ function verifyCandidateAgainstPin(selected, item, perCallCap) {
   if (typeof c.amount !== 'string' || !POSITIVE_ATOMIC_RE.test(c.amount)) return 'amount_invalid';
   if (c.amount !== item.amountAtomic || selected.listedPriceAtomic !== item.amountAtomic) return 'price_drifted';
   if (BigInt(c.amount) > perCallCap) return 'over_per_call_cap';
-  if (c.inputSchemaHash !== item.inputSchemaHash || c.outputSchemaHash !== item.outputSchemaHash) return 'schema_drifted';
+  const allowedOutputHashes = Array.isArray(item.outputSchemaHashes) && item.outputSchemaHashes.length > 0
+    ? item.outputSchemaHashes
+    : [item.outputSchemaHash];
+  if (c.inputSchemaHash !== item.inputSchemaHash || !allowedOutputHashes.includes(c.outputSchemaHash)) return 'schema_drifted';
   if (c.deliveryPolicy !== item.deliveryPolicy || c.recoveryProfile !== item.recoveryProfile) return 'policy_drifted';
   if (!Number.isSafeInteger(c.maxTimeoutSeconds) || c.maxTimeoutSeconds < 1 || c.maxTimeoutSeconds > item.maxTimeoutSeconds) {
     return 'timeout_drifted';

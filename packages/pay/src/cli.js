@@ -1,5 +1,5 @@
-// Human CLI (spine AD-2, AD-10 + Provisional AD-405): status, log and freeze are ungated; unfreeze and
-// caps pass the AD-10 gate. Wallet create makes a fresh <= 5 USDC burner key in memory (mainWallet: null);
+// Human CLI: status, log and freeze are ungated; unfreeze and caps pass the presence gate.
+// Wallet create makes a fresh <= 5 USDC burner key in memory (mainWallet: null);
 // wallet use-existing and trial-mainnet are retired.
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -24,7 +24,7 @@ const iso = ms => new Date(ms).toISOString();
 const shell = value => /^[\w./-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
 const BIN = fileURLToPath(new URL('../bin/aigora-pay.js', import.meta.url));
 
-/** Pinned pay entries per host (AD-12 + Provisional AD-408 P2): each host's own entry, run or added by the human
+/** Pinned pay entries per host: each host's own entry, run or added by the human
  * after the wallet exists. Nothing writes a permission or approval rule, and nothing ever suggests a main wallet. */
 const HOSTS = {
   'claude-code': { argv: bin => ['claude', 'mcp', 'add', '--transport', 'stdio', '--scope', 'user', 'aigora-pay', '--', 'node', '--disable-sigusr1', bin, 'serve'],
@@ -114,7 +114,7 @@ async function detectMountKind(io, targetPath = undefined) {
   return 'persistent';
 }
 
-/** AD-10 / OA-770 presence gate: null when it passes, else the refusal code. */
+/** Presence gate: null when it passes, else the refusal code. */
 export async function gate(io, wallet, item, opts = {}) {
   const effectiveOpts = opts?.humanOnly === true ? { ...opts, headless: false, allowAssistant: false } : opts;
   const effectiveIo = opts?.humanOnly === true && io ? { ...io, headless: false, allowAssistant: false } : io;
@@ -124,7 +124,7 @@ export async function gate(io, wallet, item, opts = {}) {
   if (await effectiveIo.presence(wallet, item).catch(() => false) !== true) return 'presence_denied';
   return null;
 }
-/** Pre-prompt terminal, filesystem, and marker environment checks (OA-770 replaces ssh/no-GUI/generic-container hard blocks). */
+/** Pre-prompt terminal, filesystem, and marker environment checks (allows persistent SSH/headless/container setups while blocking ephemeral filesystems). */
 export async function terminalEnvGate(io, { headless = false, allowAssistant = false, targetDir = undefined, humanOnly = false } = {}) {
   if (!PLATFORMS.includes(io.platform)) return 'platform_unsupported';
   const isHeadless = !humanOnly && (headless === true || io.headless === true);
@@ -300,7 +300,7 @@ function isCapsTighteningOnly(base, changes) {
   }
   return true;
 }
-/** `aigora-pay caps [--per-call U] [--daily U] [--total U] [--days N] [--burst-count N] [--burst-window S] [--renew] [--tier2-policy model_confirm|allowlist] [--tier3|--no-tier3] [--approval-mode auto|browser] [--headless] [--allow-assistant]` (Provisional AD-425: headless/assistant permitted only when strictly tightening rules) */
+/** `aigora-pay caps [--per-call U] [--daily U] [--total U] [--days N] [--burst-count N] [--burst-window S] [--renew] [--tier2-policy model_confirm|allowlist] [--tier3|--no-tier3] [--approval-mode auto|browser] [--headless] [--allow-assistant]` (headless/assistant permitted only when strictly tightening rules) */
 export async function caps({ argv = [], dir = payDir(), out = process.stdout, now = Date.now, env = undefined, io = terminal(env ?? {}, dir) } = {}) {
   let changes, requestedHeadless = false, requestedAllowAssistant = false;
   try {
@@ -372,7 +372,7 @@ const ALLOW_FLAGS = /** @type {import('node:util').ParseArgsOptionsConfig} */ ({
   'allow-assistant': { type: 'boolean' },
 });
 
-/** `aigora-pay allow --add <serviceKey> [--label <text>] | --remove <serviceKey> [--headless] [--allow-assistant] | --list` (Provisional AD-425: --add always requires a human TTY) */
+/** `aigora-pay allow --add <serviceKey> [--label <text>] | --remove <serviceKey> [--headless] [--allow-assistant] | --list` (--add always requires a human TTY) */
 export async function allow({ argv = [], dir = payDir(), out = process.stdout, now = Date.now, env = undefined, io = terminal(env ?? {}, dir) } = {}) {
   let action, serviceKey, label, gateOpts;
   try {
@@ -413,7 +413,7 @@ export async function allow({ argv = [], dir = payDir(), out = process.stdout, n
   });
 }
 
-/** Honest risk disclosure (OA-453 Rule 5, English-only per Provisional AD-408 P1). */
+/** Honest risk disclosure (English-only). */
 export const R5 = [
   'Honest risk disclosure',
   'The model can run commands under your user account. Software rules are not a hard security wall.',
@@ -423,11 +423,11 @@ export const R5 = [
   'That Aigora is non-custodial is research opinion and has not been legally verified.',
 ].join('\n');
 const NO_BACKUP = 'Aigora does not back up this key. Without your own backup, funds in this wallet cannot be recovered if this computer is lost.';
-/** Honest non-darwin isolation disclosure (OA-453 Rule 5 + Provisional AD-405 + Provisional AD-408 P1). */
+/** Honest non-darwin isolation disclosure. */
 export const NON_DARWIN_DISCLOSURE = 'Non-macOS keystores (Linux secret-tool, Windows DPAPI, or the 0600 AES-256-GCM file keystore) have no per-process OS approval prompt. Other programs running as your user (including assistant commands) can read the key silently. If the key is compromised, the entire actual balance deposited into this wallet is at risk. We recommend keeping at most 5 USDC in this wallet.';
-/** Honest headless unencrypted 0600 keyfile disclosure (Provisional AD-420 / OA-770). */
+/** Honest headless unencrypted 0600 keyfile disclosure. */
 export const FILE_AUTO_DISCLOSURE = 'Automatic local keyfile (~/.aigora/pay/keystore.key.json, 0600 permissions, unencrypted): other programs running as your user (including assistant commands) can read this key silently without a browser prompt or passphrase. Keep at most 5 USDC in this wallet.';
-/** R5, then the no-backup and macOS Keychain lines (Provisional AD-408 P1). */
+/** R5, then the no-backup and macOS Keychain lines. */
 export const RISK = [R5,
   NO_BACKUP,
   'macOS Keychain prompts for your password on your first payment (not at startup) and on each required approval. It does not prompt on auto-approved payments while the server stays running.',
@@ -747,7 +747,7 @@ const formatCelo = wei => {
   return frac ? `${whole}.${frac}` : `${whole}`;
 };
 
-/** `aigora-pay wallet retire [--force]` (AD-10 gated, Provisional AD-410 Q3):
+/** `aigora-pay wallet retire [--force]` (presence-gated):
  * requires BOTH zero USDC and zero native CELO balances unless `--force`, records `closed` in `ledger.sqlite`,
  * archives `~/.aigora/pay` to `~/.aigora/pay-retired-<timestamp>` BEFORE removing any key, and deletes file/DPAPI
  * keystore inside the archive ONLY when `!force && verifiedZeroBalance` (keeping encrypted keystore safe in the
@@ -974,7 +974,7 @@ export async function retire({ argv = [], dir = payDir(), out = process.stdout, 
   return 0;
 }
 
-/** `aigora-pay wallet sweep --to <0xAddress> [--amount <n>] [--asset USDC|USDT|USAT]` (AD-10 human-TTY gated, Provisional AD-410 Q3 + AD-418 + AD-425, AD-188 user-funded gas):
+/** `aigora-pay wallet sweep --to <0xAddress> [--amount <n>] [--asset USDC|USDT|USAT]` (human-TTY gated, user-funded gas):
  * transfers USDC, USD₮, or USA₮ from the local burner to `--to` using native CELO gas if funded, or Mainnet CIP-64 `feeCurrency` adapter. */
 export async function sweep({ argv = [], dir = payDir(), out = process.stdout, now = Date.now, env = undefined, io = undefined,
   rpc = undefined, keyStore = undefined, sweepImpl = sweepToken } = {}) {

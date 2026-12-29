@@ -72,6 +72,10 @@
     "path": "/tube/summary",
     "inputSchemaHash": "41977e91c11996eb58b6809afe34838de06e173f400bd9977183394fc567a662",
     "outputSchemaHash": "0e26bd801acb9b704464c694aa52d9f0ef2148ce2d8c358b3531a78acc7bf4d3",
+    "outputSchemaHashes": [
+      "0e26bd801acb9b704464c694aa52d9f0ef2148ce2d8c358b3531a78acc7bf4d3",
+      "2fdc1917a6dc34b40e07c501d50edb839e182ceca511f082492b792fcaae01fe"
+    ],
     "maxTimeoutSeconds": 120,
     "deliveryPolicy": "canonical_receipt",
     "recoveryProfile": "aigora-private-get-v1",

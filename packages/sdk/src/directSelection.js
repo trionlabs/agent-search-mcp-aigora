@@ -8,6 +8,15 @@ const reject = status => { throw Object.assign(new Error(status), { selectionSta
 const address = value => typeof value === 'string' && /^0x[\da-f]{40}$/i.test(value) && !/^0x0{40}$/i.test(value);
 const decimal = value => typeof value === 'string' && /^(0|[1-9]\d{0,77})$/.test(value) && BigInt(value) < 2n ** 256n;
 const hash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+function approvedOutputSchemaHashes(approved) {
+  if (!hash(approved?.outputSchemaHash)) return null;
+  if (approved.outputSchemaHashes === undefined) return [approved.outputSchemaHash];
+  if (!Array.isArray(approved.outputSchemaHashes) || approved.outputSchemaHashes.length === 0
+    || approved.outputSchemaHashes.length > 4
+    || !approved.outputSchemaHashes.every(hash)
+    || !approved.outputSchemaHashes.includes(approved.outputSchemaHash)) return null;
+  return approved.outputSchemaHashes;
+}
 const blockHash = value => typeof value === 'string' && /^0x[\da-f]{64}$/i.test(value) && !/^0x0{64}$/.test(value);
 const equalAddress = (a, b) => address(a) && address(b) && a.toLowerCase() === b.toLowerCase();
 function scope(raw) {
@@ -170,8 +179,9 @@ export function createDirectSelectionResolver({ chain: rawChain, profiles = [], 
         const approved = supported[0];
         try { assertReviewedDirectOperation({ service: approved.operationId, version: approved.serviceVersion, path: approved.path }); }
         catch { reject('unsupported'); }
-        if (endpoint.search || !hash(approved.inputSchemaHash) || !hash(approved.outputSchemaHash)
-          || inputSchemaHash !== approved.inputSchemaHash || outputSchemaHash !== approved.outputSchemaHash
+        const allowedOutputHashes = approvedOutputSchemaHashes(approved);
+        if (endpoint.search || !hash(approved.inputSchemaHash) || !allowedOutputHashes
+          || inputSchemaHash !== approved.inputSchemaHash || !allowedOutputHashes.includes(outputSchemaHash)
           || approved.recoveryProfile !== 'aigora-private-get-v1' || !['canonical_receipt', 'finalized'].includes(approved.deliveryPolicy)
           || !Number.isSafeInteger(approved.maxTimeoutSeconds) || approved.maxTimeoutSeconds < 1 || approved.maxTimeoutSeconds > 600
           || typeof approved.serviceKey !== 'string' || !/^[\w.:-]{1,128}$/.test(approved.serviceKey)) reject('unsupported');

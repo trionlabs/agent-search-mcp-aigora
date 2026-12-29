@@ -1,8 +1,7 @@
-// Zero-dependency pure Node 7-check Celo USDC x402 endpoint validator (Provisional AD-410 @aigora/mcp@0.4.1).
+// Zero-dependency pure Node 7-check Celo USDC x402 endpoint validator.
 // NEVER imports viem, @x402/*, or standardX402Buyer.js so bundled dist/cli.js stays lightweight with zero extra deps.
 // Pure read-only: never signs, never sends PAYMENT-SIGNATURE / X-PAYMENT, never spends.
-// Shared SSRF + x402 v2 requirement + browser CORS rules are parity-tested against services/mcp/src/lib/x402Probe.js
-// and packages/agent-sdk/src/cors.js.
+// Shared SSRF, x402 v2 requirement, and browser CORS rules match Aigora's server probe and CORS helper.
 
 import https from 'node:https';
 import { lookup as nodeDnsLookup } from 'node:dns';
@@ -137,7 +136,7 @@ export function isBlockedHostname(hostname) {
   return isIP(h) ? isBlockedIp(h) : h.includes(':');
 }
 
-/** Normalize and validate an explicit browser CORS origin (matches packages/agent-sdk/src/cors.js). */
+/** Normalize and validate an explicit browser CORS origin. */
 export function normalizeBrowserOrigin(raw) {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
@@ -403,7 +402,7 @@ function decodeBase64Json(value) {
 function resolveCeloNetwork(rawNetwork, allowV1Aliases) {
   if (typeof rawNetwork !== 'string') return null;
   if (!allowV1Aliases) {
-    // Match services/mcp/src/lib/x402Probe.js:141: x402 v2 requires exact canonical lowercase `eip155:<chainId>`.
+    // x402 v2 requires exact canonical lowercase `eip155:<chainId>`.
     if (rawNetwork !== 'eip155:42220' && rawNetwork !== 'eip155:11142220') return null;
     return NETWORK_LOOKUP[rawNetwork];
   }
@@ -1000,7 +999,7 @@ export async function validateX402Endpoint(options) {
       }
     }
 
-    // Check 7: Browser CORS (OPTIONS preflight + Origin-bearing 402 Allow-Origin/Expose-Headers) — matches packages/agent-sdk/src/cors.js & x402Probe.js
+    // Check 7: Browser CORS (OPTIONS preflight + Origin-bearing 402 Allow-Origin/Expose-Headers)
     const corsProblems = [];
     const expectedMethodLower = method.toLowerCase();
     let preflight;
