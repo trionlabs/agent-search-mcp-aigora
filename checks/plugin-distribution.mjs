@@ -173,7 +173,7 @@ test('snapshot_check_is_nonmutating_and_rejects_unrelated_output', async (t) => 
   assert.deepEqual(await snapshot(f.packageRoot), withExtra);
 });
 
-const BRIDGE_BASE = 'd73da3c0709435aaa4e19262211319276e72ca28';
+const BRIDGE_BASE = '0b7d7ae5abc12ae6807702a51d876b913c8f4291';
 const NATIVE_PATHS = [
   '.agents/plugins/marketplace.json', '.claude-plugin/marketplace.json',
   'plugins/aigora/plugin.json', 'plugins/aigora/mcp.json',
