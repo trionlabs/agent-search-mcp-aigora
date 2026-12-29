@@ -1,6 +1,8 @@
 {
   "schema_version": 1,
-  "status": "candidate",
+  "status": "published",
+  "published_at": "2026-12-29T00:26:49.009Z",
+  "publish_method": "owner-2fa-no-provenance",
   "package": "@aigora/mcp@0.7.5",
   "filename": "aigora-mcp-0.7.5.tgz",
   "sha256": "39bf9e30d6663f9b0936b53a202661cd78cefd814db8798906d2450a7004d293",
@@ -9,10 +11,6 @@
   "unpacked_bytes": 2929182,
   "runtime_dependencies": 0,
   "default_mcp_url": "https://mcp.aigora.org/mcp",
-  "registry_preflight": {
-    "checked_on": "2026-12-28",
-    "result": "not_published"
-  },
   "files": [
     "LICENSE",
     "README.md",

@@ -145,18 +145,16 @@ it('the release evidence binds the default MCP URL and preserves 0.1.0..0.7.4 ev
   });
   expect(published074.unpacked_bytes).toBeLessThan(3_000_000);
 
-  const candidate075 = await read(`../release/${pkg.version}.json`);
-  expect(candidate075).toMatchObject({
+  const published075 = await read(`../release/${pkg.version}.json`);
+  expect(published075).toMatchObject({
     package: '@aigora/mcp@0.7.5',
-    status: 'candidate',
+    status: 'published',
+    published_at: '2026-12-29T00:26:49.009Z',
+    publish_method: 'owner-2fa-no-provenance',
     runtime_dependencies: 0,
     default_mcp_url: DEFAULT_MCP_URL,
-    registry_preflight: {
-      checked_on: '2026-12-28',
-      result: 'not_published',
-    },
   });
-  expect(candidate075.unpacked_bytes).toBeLessThan(3_000_000);
+  expect(published075.unpacked_bytes).toBeLessThan(3_000_000);
 
   // Built dist chunks must not leak stale version strings or the retired raw Cloud Run URL, and must carry exact third-party versions.
   const [srcPayServer, distCli, distPayServer, distPaySigner, distWalletCli, licenses] = await Promise.all([
